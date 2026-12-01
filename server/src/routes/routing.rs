@@ -1066,7 +1066,10 @@ mod tests {
             .iter()
             .find(|row| row["model_name"] == "gemini-2.5-pro" && row["category"] == "text")
             .expect("gemini text row");
-        assert_eq!(gemini["id"].as_str().expect("id").len(), 36);
+        assert_eq!(
+            gemini["id"].as_str().expect("id").len(),
+            crate::ulid::ULID_LEN
+        );
         assert_eq!(gemini["model_id"], models["gemini-2.5-pro"].as_str());
         assert_eq!(gemini["source"], "lmarena");
         assert_eq!(gemini["scale"], "elo");

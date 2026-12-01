@@ -446,7 +446,7 @@ async fn apply(
             }
             crate::model_identity::IdentityMatch::Ambiguous
             | crate::model_identity::IdentityMatch::Unknown => {
-                let id = uuid::Uuid::new_v4().to_string();
+                let id = crate::ulid::new_id();
                 sqlx::query(
                     "INSERT INTO models \
                        (id, canonical_name, modalities_input, modalities_output, \
@@ -493,7 +493,7 @@ async fn apply(
                 None
             }
             None => {
-                let new_offering_id = uuid::Uuid::new_v4().to_string();
+                let new_offering_id = crate::ulid::new_id();
                 sqlx::query(
                     "INSERT INTO offerings \
                        (id, provider_id, model_id, upstream_model_id, enabled, created_at, updated_at) \

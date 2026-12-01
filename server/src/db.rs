@@ -83,7 +83,7 @@ mod tests {
 
     #[tokio::test]
     async fn opens_and_migrates_a_fresh_database() {
-        let dir = std::env::temp_dir().join(format!("gateway-test-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("gateway-test-{}", crate::ulid::new_id()));
         let pool = open(&dir.join("gateway.db")).await.expect("open database");
         ping(&pool).await.expect("database answers ping");
 

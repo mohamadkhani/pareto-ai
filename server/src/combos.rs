@@ -1336,7 +1336,7 @@ pub async fn create(
         )));
     }
 
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = crate::ulid::new_id();
     let now = catalog::now_ts();
     sqlx::query(
         "INSERT INTO combo_models \

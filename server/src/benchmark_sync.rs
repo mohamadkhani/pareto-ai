@@ -1114,7 +1114,7 @@ async fn apply(
     duration_ms: i64,
     actor: Option<&Actor<'_>>,
 ) -> Result<Counts, SyncError> {
-    let run_id = uuid::Uuid::new_v4().to_string();
+    let run_id = crate::ulid::new_id();
     let mut tx = pool.begin().await?;
     let now = catalog::now_ts();
 
@@ -1153,7 +1153,7 @@ async fn apply(
                source_url = excluded.source_url, scale = excluded.scale, \
                fetched_at = excluded.fetched_at, updated_at = excluded.updated_at",
         )
-        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(crate::ulid::new_id())
         .bind(model_id)
         .bind(source.as_str())
         .bind(entry.category)
@@ -1228,7 +1228,7 @@ async fn record_run(
     outcome: &SourceOutcome,
     actor: Option<&Actor<'_>>,
 ) -> Result<(), SyncError> {
-    let run_id = uuid::Uuid::new_v4().to_string();
+    let run_id = crate::ulid::new_id();
     let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO benchmark_sync_runs \
@@ -2267,7 +2267,7 @@ mod tests {
                    (id, source, status, started_at, finished_at, duration_ms) \
                  VALUES (?, ?, 'success', ?, ?, 1)",
             )
-            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(crate::ulid::new_id())
             .bind(source.as_str())
             .bind(at)
             .bind(at)

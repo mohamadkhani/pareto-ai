@@ -7,17 +7,24 @@
 //! only (decision D11), paginated with the same exclusive
 //! `(occurred_at, request_id)` composite cursor as `/api/audit`.
 
+use std::convert::Infallible;
+use std::time::Duration;
+
 use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use futures_util::stream::{self, Stream, StreamExt};
 use serde::Deserialize;
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::AppState;
 use crate::auth::{AuthUser, RequireAdmin, TS_FMT};
 use crate::error::{self, ApiError, ErrorBody};
 use crate::reports::{
-    self, AttemptEntry, ErrorSummaryRow, GroupBy, LogListResponse, MyUsageReport, UsageReport,
+    self, AttemptEntry, ErrorSummaryRow, GroupBy, LiveLogEvent, LogDecisionResponse, LogFilter,
+    LogListResponse, MyUsageReport, UsageReport,
 };
 
 const DEFAULT_LIMIT: i64 = 50;
@@ -45,10 +52,17 @@ pub struct AdminUsageQuery {
 pub struct LogQuery {
     /// Maximum entries to return (1–200). Defaults to 50.
     pub limit: Option<i64>,
-    /// Exclusive cursor timestamp from `next_cursor`.
+    /// Legacy exclusive cursor timestamp from `next_cursor`.
     pub before: Option<String>,
-    /// Exclusive request id breaking ties at the `before` timestamp.
+    /// Exclusive upper-bound request id (ULID): returns entries with
+    /// `request_id < before_request_id`.
     pub before_request_id: Option<String>,
+    /// Exclusive lower-bound request id (ULID): returns entries with
+    /// `request_id > after_request_id` (used to catch up after an SSE gap).
+    pub after_request_id: Option<String>,
+    /// Case-insensitive prefix or exact match on `request_id` or
+    /// `client_request_id`.
+    pub request_id: Option<String>,
     /// Narrow to one user id.
     pub user: Option<String>,
     /// Exact settled status (for example `502`).
@@ -59,6 +73,13 @@ pub struct LogQuery {
     pub provider: Option<String>,
     /// Only requests whose resolved offering is this id.
     pub offering: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LogStreamQuery {
+    /// Optional ULID cursor: on connect, the stream replays settled logs with
+    /// `request_id > after_request_id` before switching to live events.
+    pub after_request_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,15 +197,19 @@ pub async fn usage_admin(
 }
 
 /// One page of request logs, newest first: request metadata plus its settled
-/// usage counters, never bodies (decision D11). Admin only.
+/// usage counters, never bodies (decision D11). Ordered by monotonic ULID
+/// `request_id DESC`, with `decision_json` omitted and fetched lazily via
+/// `GET /api/logs/{request_id}/decision`. Admin only.
 #[utoipa::path(
     get,
     path = "/api/logs",
     tag = "usage",
     params(
         ("limit" = Option<i64>, Query, description = "Maximum entries to return (1-200). Default 50."),
-        ("before" = Option<String>, Query, description = "RFC-3339 cursor timestamp; only strictly older entries are returned."),
-        ("before_request_id" = Option<String>, Query, description = "Cursor request id from next_cursor; breaks ties with before."),
+        ("before_request_id" = Option<String>, Query, description = "Exclusive ULID upper bound; returns entries with request_id < before_request_id."),
+        ("after_request_id" = Option<String>, Query, description = "Exclusive ULID lower bound; returns entries with request_id > after_request_id."),
+        ("before" = Option<String>, Query, description = "Legacy RFC-3339 cursor timestamp."),
+        ("request_id" = Option<String>, Query, description = "Exact or prefix match on request_id or client_request_id."),
         ("user" = Option<String>, Query, description = "narrow to one user id"),
         ("status" = Option<i64>, Query, description = "exact settled status, e.g. 502"),
         ("error_class" = Option<String>, Query, description = "taxonomy code, e.g. upstream_auth"),
@@ -218,38 +243,207 @@ pub async fn logs(
         );
     }
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let (before, before_request_id) = match (query.before, query.before_request_id) {
-        (Some(raw), before_request_id) => {
+    let before = match query.before {
+        Some(raw) => {
             let parsed = chrono::DateTime::parse_from_rfc3339(&raw).map_err(|_| {
                 ApiError::bad_request("before must be an ISO-8601 timestamp")
                     .with_request_id(rid.clone())
             })?;
-            (
-                Some(parsed.to_utc().format(TS_FMT).to_string()),
-                before_request_id,
-            )
+            Some(parsed.to_utc().format(TS_FMT).to_string())
         }
-        (None, Some(_)) => {
-            return Err(
-                ApiError::bad_request("before_request_id requires before").with_request_id(rid)
-            );
-        }
-        (None, None) => (None, None),
+        None => None,
     };
-    let report = reports::list_request_logs(
-        &state.pool,
-        query.user.as_deref(),
-        query.status,
-        query.error_class.as_deref(),
-        query.provider.as_deref(),
-        query.offering.as_deref(),
+    let request_id_prefix = match query.request_id.as_deref() {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => Some(crate::ulid::normalize_prefix(raw).ok_or_else(|| {
+            ApiError::bad_request(
+                "request_id must contain only alphanumeric characters, '-' or '_'",
+            )
+            .with_request_id(rid.clone())
+        })?),
+    };
+    let filter = LogFilter {
+        user_id: query.user.as_deref(),
+        status: query.status,
+        error_class: query.error_class.as_deref(),
+        provider_id: query.provider.as_deref(),
+        offering_id: query.offering.as_deref(),
+        request_id_prefix: request_id_prefix.as_deref(),
         limit,
-        before.as_deref(),
-        before_request_id.as_deref(),
-    )
-    .await
-    .map_err(|e| ApiError::internal("reading request logs", e).with_request_id(rid))?;
+        before: before.as_deref(),
+        before_request_id: query.before_request_id.as_deref(),
+        after_request_id: query.after_request_id.as_deref(),
+    };
+    let mut report = reports::list_request_logs(&state.pool, &filter)
+        .await
+        .map_err(|e| ApiError::internal("reading request logs", e).with_request_id(rid))?;
+
+    // On the newest page (`before` and `before_request_id` both absent),
+    // prepend any matching in-flight requests that have not yet settled into
+    // `request_logs`.
+    if filter.before.is_none() && filter.before_request_id.is_none() {
+        let mut in_flight: Vec<_> = state
+            .live_logs
+            .list_in_flight()
+            .into_iter()
+            .filter(|entry| filter.matches_entry(entry))
+            .filter(|entry| {
+                !report
+                    .entries
+                    .iter()
+                    .any(|settled| settled.request_id == entry.request_id)
+            })
+            .collect();
+        if !in_flight.is_empty() {
+            in_flight.extend(report.entries);
+            report.entries = in_flight;
+        }
+    }
+
     Ok(Json(report))
+}
+
+/// The routing decision (`decision_json`) of one request, loaded lazily when
+/// an operator opens the row's Details panel. Supports an exact `request_id`
+/// or a unique ULID prefix, and also resolves currently in-flight requests.
+/// Admin only.
+#[utoipa::path(
+    get,
+    path = "/api/logs/{request_id}/decision",
+    tag = "usage",
+    params(("request_id" = String, Path, description = "the request id or unique ULID prefix")),
+    responses(
+        (status = 200, description = "the routing decision", body = LogDecisionResponse),
+        (status = 401, description = "not authenticated", body = ErrorBody),
+        (status = 403, description = "not an admin", body = ErrorBody),
+        (status = 404, description = "request log not found", body = ErrorBody)
+    )
+)]
+pub async fn log_decision(
+    State(state): State<AppState>,
+    RequireAdmin(_admin): RequireAdmin,
+    Path(request_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<LogDecisionResponse>, ApiError> {
+    let rid = error::request_id(&headers);
+    if let Some(decision_json) = state.live_logs.in_flight_decision(&request_id) {
+        return Ok(Json(LogDecisionResponse {
+            request_id,
+            decision_json,
+        }));
+    }
+    let found = reports::get_request_decision(&state.pool, &request_id)
+        .await
+        .map_err(|e| {
+            ApiError::internal("reading request decision", e).with_request_id(rid.clone())
+        })?;
+    match found {
+        Some(res) => Ok(Json(res)),
+        None => Err(ApiError::not_found("request log not found").with_request_id(rid)),
+    }
+}
+
+/// Live Server-Sent Events stream of request logs (`started` and `settled`
+/// events). On connect, emits every currently in-flight request plus any
+/// settled rows newer than `after_request_id` before streaming live updates.
+/// Admin only.
+#[utoipa::path(
+    get,
+    path = "/api/logs/stream",
+    tag = "usage",
+    params(
+        ("after_request_id" = Option<String>, Query, description = "Replay settled entries with request_id > after_request_id on connect.")
+    ),
+    responses(
+        (status = 200, description = "SSE stream of LiveLogEvent items", content((String = "text/event-stream"))),
+        (status = 401, description = "not authenticated", body = ErrorBody),
+        (status = 403, description = "not an admin", body = ErrorBody)
+    )
+)]
+pub async fn logs_stream(
+    State(state): State<AppState>,
+    RequireAdmin(_admin): RequireAdmin,
+    headers: HeaderMap,
+    query: Result<Query<LogStreamQuery>, QueryRejection>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let rid = error::request_id(&headers);
+    let Query(query) = query.map_err(|e| {
+        tracing::debug!(error = %e, "log stream query rejected");
+        ApiError::bad_request("invalid query parameters").with_request_id(rid.clone())
+    })?;
+
+    // Subscribe before taking the in-flight snapshot and catch-up query so no
+    // transition between snapshot and live stream is missed.
+    let rx = state.live_logs.subscribe();
+    let mut initial_events: Vec<LiveLogEvent> = state
+        .live_logs
+        .list_in_flight()
+        .into_iter()
+        .rev()
+        .map(|entry| LiveLogEvent {
+            seq: 0,
+            kind: "started",
+            entry,
+        })
+        .collect();
+
+    if let Some(after_id) = query.after_request_id.as_deref()
+        && !after_id.trim().is_empty()
+    {
+        let catchup = reports::list_request_logs(
+            &state.pool,
+            &LogFilter {
+                after_request_id: Some(after_id.trim()),
+                limit: MAX_LIMIT,
+                ..LogFilter::default()
+            },
+        )
+        .await
+        .map_err(|e| ApiError::internal("catching up request logs", e).with_request_id(rid))?;
+        // Emit caught-up entries oldest-to-newest so the client prepends them
+        // in chronological order.
+        for entry in catchup.entries.into_iter().rev() {
+            initial_events.push(LiveLogEvent {
+                seq: 0,
+                kind: "settled",
+                entry,
+            });
+        }
+    }
+
+    let initial_stream = stream::iter(initial_events).filter_map(|item| async move {
+        let data = serde_json::to_string(&item).ok()?;
+        Some(Ok(Event::default().event(item.kind).data(data)))
+    });
+
+    let live_stream = stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(item) => {
+                    if let Ok(data) = serde_json::to_string(&item) {
+                        let mut ev = Event::default().event(item.kind).data(data);
+                        if item.seq > 0 {
+                            ev = ev.id(item.seq.to_string());
+                        }
+                        return Some((Ok(ev), rx));
+                    }
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    let data = serde_json::json!({ "skipped": skipped }).to_string();
+                    let ev = Event::default().event("lagged").data(data);
+                    return Some((Ok(ev), rx));
+                }
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    Ok(Sse::new(initial_stream.chain(live_stream)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keep-alive"),
+    ))
 }
 
 /// Every attempt of one request in attempt order, with the provider's own
@@ -574,7 +768,7 @@ mod tests {
         assert_eq!(entries[0]["provider_error_code"], "bad_gateway");
 
         // The provider clause really excludes the other provider's row: with no
-        // filter both rows come back, newest first.
+        // filter both rows come back, newest first (by ULID `request_id DESC`).
         let unfiltered = send(
             router.clone(),
             api_request(Method::GET, "/api/logs", None, Some(&admin_cookie), None),
@@ -583,8 +777,8 @@ mod tests {
         assert_eq!(unfiltered.status, StatusCode::OK, "{}", unfiltered.body);
         let all = unfiltered.body["entries"].as_array().expect("entries");
         assert_eq!(all.len(), 2, "{}", unfiltered.body);
-        assert_eq!(all[0]["request_id"], "r1");
-        assert_eq!(all[1]["request_id"], "r2");
+        assert_eq!(all[0]["request_id"], "r2");
+        assert_eq!(all[1]["request_id"], "r1");
 
         let wrong_status = send(
             router.clone(),
@@ -709,5 +903,223 @@ mod tests {
                 .await
                 .expect("audit count");
         assert_eq!(audited, 1, "actor {}", admin_id);
+    }
+
+    #[tokio::test]
+    async fn live_logs_track_in_flight_requests_lazy_load_decisions_and_stream_sse() {
+        use crate::reports::{LogLifecycle, RequestLogEntry};
+        use futures_util::StreamExt;
+
+        let app = TestApp::new().await;
+        let user_id = app
+            .create_user("admin@example.com", Role::Admin, true)
+            .await;
+        let router = app.router();
+        let (admin_cookie, _) = test_support::login(&router, "admin@example.com").await;
+
+        let settled_ulid = crate::ulid::new_id();
+        sqlx::query(
+            "INSERT INTO request_logs \
+             (request_id, client_request_id, occurred_at, method, path, requested_model, status, \
+              user_id, decision_json) \
+             VALUES (?, 'cli-abc-1', '2026-11-20T10:00:00.000Z', 'POST', '/v1/chat/completions', \
+                     'openai/gpt-5', 200, ?, '{\"reason\":\"settled-decision\"}')",
+        )
+        .bind(&settled_ulid)
+        .bind(&user_id)
+        .execute(&app.state.pool)
+        .await
+        .expect("insert settled log");
+
+        let inflight_ulid = crate::ulid::new_id();
+        app.state.live_logs.record_started(
+            RequestLogEntry {
+                request_id: inflight_ulid.clone(),
+                client_request_id: Some("cli-live-2".to_string()),
+                occurred_at: "2026-11-20T10:00:01.000Z".to_string(),
+                method: Some("POST".to_string()),
+                path: Some("/v1/chat/completions".to_string()),
+                requested_model: Some("openai/gpt-5".to_string()),
+                resolved_offering_id: Some("o1".to_string()),
+                provider_id: Some("p1".to_string()),
+                provider_name: Some("OpenRouter".to_string()),
+                model_id: Some("m1".to_string()),
+                model_canonical_name: Some("openai/gpt-5".to_string()),
+                model_upstream_model_id: Some("openai/gpt-5".to_string()),
+                credential_id: Some("c1".to_string()),
+                credential_name: Some("primary".to_string()),
+                decision_json: None,
+                status: None,
+                error_class: None,
+                error_detail: None,
+                upstream_status: None,
+                provider_error_code: None,
+                bytes_in: Some(42),
+                bytes_out: None,
+                user_id: Some(user_id.clone()),
+                api_key_id: None,
+                input_tokens: None,
+                output_tokens: None,
+                cost_usd: None,
+                tokens_estimated: None,
+                latency_ms: None,
+                lifecycle: LogLifecycle::InFlight,
+            },
+            Some("{\"reason\":\"in-flight-decision\"}".to_string()),
+        );
+
+        // 1. First page includes the in-flight request at the top, followed by the settled row.
+        let list = send(
+            router.clone(),
+            api_request(Method::GET, "/api/logs", None, Some(&admin_cookie), None),
+        )
+        .await;
+        assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+        let entries = list.body["entries"].as_array().expect("entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["request_id"], inflight_ulid);
+        assert_eq!(entries[0]["lifecycle"], "in_flight");
+        assert!(entries[0]["decision_json"].is_null());
+        assert_eq!(entries[1]["request_id"], settled_ulid);
+        assert_eq!(entries[1]["lifecycle"], "settled");
+        assert!(entries[1]["decision_json"].is_null());
+
+        // 2. Prefix filter works on ULID prefix and client_request_id prefix.
+        let prefix = &settled_ulid[..14];
+        let by_prefix = send(
+            router.clone(),
+            api_request(
+                Method::GET,
+                &format!("/api/logs?request_id={prefix}"),
+                None,
+                Some(&admin_cookie),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(by_prefix.status, StatusCode::OK);
+        let filtered_entries = by_prefix.body["entries"].as_array().expect("entries");
+        assert!(
+            filtered_entries
+                .iter()
+                .any(|e| e["request_id"] == settled_ulid)
+        );
+
+        let by_client = send(
+            router.clone(),
+            api_request(
+                Method::GET,
+                "/api/logs?request_id=cli-live",
+                None,
+                Some(&admin_cookie),
+                None,
+            ),
+        )
+        .await;
+        let client_entries = by_client.body["entries"].as_array().expect("entries");
+        assert_eq!(client_entries.len(), 1);
+        assert_eq!(client_entries[0]["request_id"], inflight_ulid);
+
+        // 3. Lazy decision endpoint resolves both in-flight and settled rows.
+        let live_decision = send(
+            router.clone(),
+            api_request(
+                Method::GET,
+                &format!("/api/logs/{inflight_ulid}/decision"),
+                None,
+                Some(&admin_cookie),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(live_decision.status, StatusCode::OK);
+        assert_eq!(
+            live_decision.body["decision_json"],
+            "{\"reason\":\"in-flight-decision\"}"
+        );
+
+        let settled_decision = send(
+            router.clone(),
+            api_request(
+                Method::GET,
+                &format!("/api/logs/{settled_ulid}/decision"),
+                None,
+                Some(&admin_cookie),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(settled_decision.status, StatusCode::OK);
+        assert_eq!(
+            settled_decision.body["decision_json"],
+            "{\"reason\":\"settled-decision\"}"
+        );
+
+        // 4. SSE stream emits the in-flight snapshot on connect and then live settlement events.
+        let (status, _headers, body) = test_support::send_streaming(
+            router.clone(),
+            api_request(
+                Method::GET,
+                "/api/logs/stream",
+                None,
+                Some(&admin_cookie),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let mut stream = body.into_data_stream();
+        let first_chunk = stream
+            .next()
+            .await
+            .expect("first SSE chunk")
+            .expect("bytes");
+        let first_text = String::from_utf8_lossy(&first_chunk);
+        assert!(first_text.contains("event: started"), "{first_text}");
+        assert!(first_text.contains(&inflight_ulid), "{first_text}");
+
+        // Settle the in-flight request and verify the SSE stream pushes `event: settled`.
+        app.state.live_logs.record_settled(RequestLogEntry {
+            request_id: inflight_ulid.clone(),
+            client_request_id: Some("cli-live-2".to_string()),
+            occurred_at: "2026-11-20T10:00:02.000Z".to_string(),
+            method: Some("POST".to_string()),
+            path: Some("/v1/chat/completions".to_string()),
+            requested_model: Some("openai/gpt-5".to_string()),
+            resolved_offering_id: Some("o1".to_string()),
+            provider_id: Some("p1".to_string()),
+            provider_name: Some("OpenRouter".to_string()),
+            model_id: Some("m1".to_string()),
+            model_canonical_name: Some("openai/gpt-5".to_string()),
+            model_upstream_model_id: Some("openai/gpt-5".to_string()),
+            credential_id: Some("c1".to_string()),
+            credential_name: Some("primary".to_string()),
+            decision_json: None,
+            status: Some(200),
+            error_class: None,
+            error_detail: None,
+            upstream_status: None,
+            provider_error_code: None,
+            bytes_in: Some(42),
+            bytes_out: Some(128),
+            user_id: Some(user_id),
+            api_key_id: None,
+            input_tokens: Some(10),
+            output_tokens: Some(20),
+            cost_usd: Some(0.001),
+            tokens_estimated: Some(0),
+            latency_ms: Some(950),
+            lifecycle: LogLifecycle::Settled,
+        });
+
+        let second_chunk = stream
+            .next()
+            .await
+            .expect("second SSE chunk")
+            .expect("bytes");
+        let second_text = String::from_utf8_lossy(&second_chunk);
+        assert!(second_text.contains("event: settled"), "{second_text}");
+        assert!(second_text.contains(&inflight_ulid), "{second_text}");
+        assert_eq!(app.state.live_logs.list_in_flight().len(), 0);
     }
 }

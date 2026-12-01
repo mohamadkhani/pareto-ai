@@ -289,6 +289,7 @@ fn parse_request(raw: &[u8]) -> Result<WireRequest, ChatFailure> {
 #[derive(Debug, Clone)]
 struct Credential {
     id: String,
+    label: String,
     secret_cipher: String,
     headers_json: Option<String>,
     cooled: bool,
@@ -423,7 +424,7 @@ async fn load_credentials(
     }
     let placeholders = vec!["?"; provider_ids.len()].join(", ");
     let sql = format!(
-        "SELECT id, provider_id, secret_cipher, headers_json, cooldown_until, balance_usd, \
+        "SELECT id, provider_id, label, secret_cipher, headers_json, cooldown_until, balance_usd, \
                 balance_low_threshold, balance_gate, balance_currency \
          FROM provider_credentials WHERE provider_id IN ({placeholders}) \
          ORDER BY provider_id, id"
@@ -628,6 +629,7 @@ fn demote_cooled(candidates: &mut [Candidate]) {
 struct CredentialRow {
     id: String,
     provider_id: String,
+    label: String,
     secret_cipher: String,
     headers_json: Option<String>,
     cooldown_until: Option<String>,
@@ -664,6 +666,7 @@ fn ordered_credentials(
             warn_low_balance(row);
             Credential {
                 id: row.id.clone(),
+                label: row.label.clone(),
                 secret_cipher: row.secret_cipher.clone(),
                 headers_json: row.headers_json.clone(),
                 cooled: cooled(row),
@@ -2058,6 +2061,43 @@ pub async fn execute(
         .iter()
         .map(|attempt| (attempt.candidate.offering_id.clone(), attempt.price.clone()))
         .collect();
+    let initial = &attempts[0].candidate;
+    let initial_cred = initial.credential.as_ref();
+    state.live_logs.record_started(
+        reports::RequestLogEntry {
+            request_id: meta.request_id.clone(),
+            client_request_id: meta.client_request_id.clone(),
+            occurred_at: meta.started_at.clone(),
+            method: Some(meta.method.clone()),
+            path: Some(meta.path.clone()),
+            requested_model: Some(parsed.model.clone()),
+            resolved_offering_id: Some(initial.offering_id.clone()),
+            provider_id: Some(initial.provider_id.clone()),
+            provider_name: Some(initial.provider_name.clone()),
+            model_id: Some(initial.model_id.clone()),
+            model_canonical_name: Some(initial.canonical_name.clone()),
+            model_upstream_model_id: Some(initial.upstream_model_id.clone()),
+            credential_id: initial_cred.map(|c| c.id.clone()),
+            credential_name: initial_cred.map(|c| c.label.clone()),
+            decision_json: None,
+            status: None,
+            error_class: None,
+            error_detail: None,
+            upstream_status: None,
+            provider_error_code: None,
+            bytes_in: Some(bytes_in as i64),
+            bytes_out: None,
+            user_id: Some(meta.user_id.clone()),
+            api_key_id: meta.api_key.as_ref().map(|k| k.key_id.clone()),
+            input_tokens: None,
+            output_tokens: None,
+            cost_usd: None,
+            tokens_estimated: None,
+            latency_ms: None,
+            lifecycle: reports::LogLifecycle::InFlight,
+        },
+        Some(decision.to_json().to_string()),
+    );
     let plan = Plan {
         parsed_stream: parsed.stream,
         attempts,
@@ -3959,6 +3999,44 @@ async fn settle(state: &AppState, settlement: &Settlement) {
             "usage accounting write failed"
         );
     }
+
+    let settled_entry =
+        match reports::get_request_log_entry(&state.pool, &settlement.meta.request_id).await {
+            Ok(Some(entry)) => entry,
+            _ => reports::RequestLogEntry {
+                request_id: settlement.meta.request_id.clone(),
+                client_request_id: settlement.meta.client_request_id.clone(),
+                occurred_at,
+                method: Some(settlement.meta.method.clone()),
+                path: Some(settlement.meta.path.clone()),
+                requested_model: settlement.requested_model.clone(),
+                resolved_offering_id: settlement.offering_id.clone(),
+                provider_id: None,
+                provider_name: None,
+                model_id: settlement.model_id.clone(),
+                model_canonical_name: None,
+                model_upstream_model_id: None,
+                credential_id: served_credential_id,
+                credential_name: None,
+                decision_json: None,
+                status: Some(settlement.status),
+                error_class: settlement.error_class.map(str::to_owned),
+                error_detail: settlement.error_detail.clone(),
+                upstream_status,
+                provider_error_code,
+                bytes_in: Some(settlement.bytes_in as i64),
+                bytes_out: Some(settlement.bytes_out as i64),
+                user_id: Some(settlement.meta.user_id.clone()),
+                api_key_id,
+                input_tokens: usage.as_ref().and_then(|u| u.input_tokens),
+                output_tokens: usage.as_ref().and_then(|u| u.output_tokens),
+                cost_usd: cost.cost_usd,
+                tokens_estimated: Some(i64::from(tokens_estimated)),
+                latency_ms: Some(latency_ms),
+                lifecycle: reports::LogLifecycle::Settled,
+            },
+        };
+    state.live_logs.record_settled(settled_entry);
 }
 
 /// The offerings a saved combo would actually choose from right now: the same
@@ -8125,6 +8203,7 @@ mod tests {
         let row = |id: &str, cooled: bool| CredentialRow {
             id: id.to_string(),
             provider_id: "provider".to_string(),
+            label: id.to_string(),
             secret_cipher: "cipher".to_string(),
             headers_json: None,
             cooldown_until: cooled.then(|| "2999-01-01T00:00:00Z".to_string()),
@@ -8176,6 +8255,7 @@ mod tests {
         let row = |id: &str, balance: Option<f64>, gate: &str| CredentialRow {
             id: id.to_string(),
             provider_id: "provider".to_string(),
+            label: id.to_string(),
             secret_cipher: "cipher".to_string(),
             headers_json: None,
             cooldown_until: None,

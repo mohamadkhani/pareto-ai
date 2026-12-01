@@ -116,11 +116,11 @@ describe('UsageService', () => {
     expect(url.searchParams.get('group_by')).toBe('offering');
   });
 
-  it('pages request logs with the composite before/before_request_id cursor', async () => {
+  it('pages request logs with the ULID before_request_id cursor', async () => {
     fetchMock.respond(
       jsonResponse(200, {
         entries: [logFixture()],
-        next_cursor: { before: '2026-01-01T00:00:00.000Z', before_request_id: 'r50' },
+        next_cursor: { before_request_id: 'r50' },
       }),
     );
     fetchMock.respond(jsonResponse(200, { entries: [] }));
@@ -128,18 +128,22 @@ describe('UsageService', () => {
 
     const first = await service.listLogs({ limit: 50 });
     expect(first.next_cursor).toEqual({
-      before: '2026-01-01T00:00:00.000Z',
       before_request_id: 'r50',
     });
 
-    await service.listLogs({ limit: 50, cursor: first.next_cursor ?? undefined, user: 'u1' });
+    await service.listLogs({
+      limit: 50,
+      cursor: first.next_cursor ?? undefined,
+      user: 'u1',
+      requestId: '01J',
+    });
 
     const url = new URL(fetchMock.requests[1].url, 'https://example.test');
     expect(url.pathname).toBe('/api/logs');
     expect(url.searchParams.get('limit')).toBe('50');
-    expect(url.searchParams.get('before')).toBe('2026-01-01T00:00:00.000Z');
     expect(url.searchParams.get('before_request_id')).toBe('r50');
     expect(url.searchParams.get('user')).toBe('u1');
+    expect(url.searchParams.get('request_id')).toBe('01J');
   });
 
   it('normalizes a missing next_cursor to null', async () => {

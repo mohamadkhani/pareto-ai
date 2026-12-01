@@ -117,7 +117,7 @@ pub async fn chat_completions(
 ) -> Result<Response, ApiError> {
     // The ledger key is server-generated (the middleware's stamp or a fresh
     // UUID); the client's echo goes only into `client_request_id` (review B1).
-    let rid = error::request_id(req.headers()).or_else(|| Some(uuid::Uuid::new_v4().to_string()));
+    let rid = error::request_id(req.headers()).or_else(|| Some(crate::ulid::new_id()));
     let client_rid = crate::request_id::client_request_id(req.extensions());
     let session_hint = req
         .headers()

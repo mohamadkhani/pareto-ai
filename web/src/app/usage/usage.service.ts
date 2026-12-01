@@ -2,8 +2,10 @@ import { Injectable } from '@angular/core';
 import { requestJson } from '../api';
 import type {
   ErrorSummaryRow,
+  LiveLogEvent,
   LogAttempt,
   LogCursor,
+  LogDecisionResponse,
   LogPage,
   MyUsageReport,
   RequestLogEntry,
@@ -36,8 +38,12 @@ export interface AdminUsageQuery extends UsageRange {
 export interface LogQuery {
   /** Maximum entries to return (1–200); the server defaults to 50. */
   limit: number;
-  /** The previous page's `next_cursor`. */
+  /** The previous page's `next_cursor` (`before_request_id`). */
   cursor?: LogCursor;
+  /** Catch-up lower bound: only entries with `request_id > afterRequestId`. */
+  afterRequestId?: string;
+  /** Prefix or exact filter on `request_id` or `client_request_id`. */
+  requestId?: string;
   /** Narrow to one user id. */
   user?: string;
   /** Exact settled status, e.g. `502`. */
@@ -78,17 +84,20 @@ export class UsageService {
   }
 
   /**
-   * Loads one page of request logs, newest first. `cursor` is the previous
-   * page's `next_cursor`, a composite `before`/`before_request_id` position
-   * that does not skip entries sharing one millisecond. The filters are the
-   * server's `user`, `status`, `error_class`, `provider`, and `offering`
-   * (D49). Admin only.
+   * Loads one page of request logs, newest first, ordered by monotonic ULID
+   * `request_id DESC`. `cursor` sends `before_request_id` so paging uses the
+   * primary key index directly. Admin only.
    */
   async listLogs(query: LogQuery): Promise<LogPage> {
     const params = new URLSearchParams({ limit: String(query.limit) });
     if (query.cursor !== undefined) {
-      params.set('before', query.cursor.before);
       params.set('before_request_id', query.cursor.before_request_id);
+    }
+    if (query.afterRequestId !== undefined) {
+      params.set('after_request_id', query.afterRequestId);
+    }
+    if (query.requestId !== undefined && query.requestId.trim() !== '') {
+      params.set('request_id', query.requestId.trim());
     }
     if (query.user !== undefined) {
       params.set('user', query.user);
@@ -109,9 +118,57 @@ export class UsageService {
     return { entries: response.entries, next_cursor: response.next_cursor ?? null };
   }
 
+  /** Loads the routing decision (`decision_json`) of one request on demand. Admin only. */
+  async getDecision(requestId: string): Promise<string | null> {
+    const response = await requestJson<LogDecisionResponse>(
+      `/api/logs/${encodeURIComponent(requestId)}/decision`,
+    );
+    return response.decision_json;
+  }
+
   /** Every attempt of one request, oldest first (D49). Admin only. */
   async listAttempts(requestId: string): Promise<LogAttempt[]> {
     return requestJson<LogAttempt[]>(`/api/logs/${encodeURIComponent(requestId)}/attempts`);
+  }
+
+  /**
+   * Opens a live SSE connection to `/api/logs/stream`. When `EventSource` is
+   * unavailable (for example in unit-test environments that do not stub it),
+   * returns a no-op handle.
+   */
+  streamLogs(
+    onEvent: (event: LiveLogEvent) => void,
+    options: { afterRequestId?: string; onLagged?: () => void } = {},
+  ): { close(): void } {
+    if (typeof EventSource === 'undefined') {
+      return { close: () => undefined };
+    }
+    const params = new URLSearchParams();
+    if (options.afterRequestId !== undefined && options.afterRequestId !== '') {
+      params.set('after_request_id', options.afterRequestId);
+    }
+    const qs = params.toString();
+    const url = qs === '' ? '/api/logs/stream' : `/api/logs/stream?${qs}`;
+    const source = new EventSource(url, { withCredentials: true });
+    const handle = (raw: MessageEvent<string>): void => {
+      try {
+        const parsed = JSON.parse(raw.data) as LiveLogEvent;
+        if (parsed && typeof parsed === 'object' && parsed.entry) {
+          onEvent(parsed);
+        }
+      } catch {
+        // Ignore malformed frames.
+      }
+    };
+    source.addEventListener('started', handle as EventListener);
+    source.addEventListener('settled', handle as EventListener);
+    if (options.onLagged !== undefined) {
+      const onLagged = options.onLagged;
+      source.addEventListener('lagged', () => onLagged());
+    }
+    return {
+      close: () => source.close(),
+    };
   }
 
   /** Failed attempts per provider in the last `hours` (D49). Admin only. */

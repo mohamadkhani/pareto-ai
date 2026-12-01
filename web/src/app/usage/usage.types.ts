@@ -66,6 +66,9 @@ export interface UsageReport {
   groups: UsageGroup[];
 }
 
+/** Live lifecycle state of a request-log entry. */
+export type LogLifecycle = 'in_flight' | 'settled';
+
 /**
  * One request-log entry: request metadata plus the settled usage counters
  * when a ledger row exists. Never carries request or response bodies. The
@@ -90,7 +93,10 @@ export interface RequestLogEntry {
   /** The credential that served the request (D64). */
   credential_id: string | null;
   credential_name: string | null;
-  /** JSON object with the routing decision, when one was recorded. */
+  /**
+   * JSON object with the routing decision, when inline; omitted from list and
+   * stream payloads and loaded on demand via `GET /api/logs/{id}/decision`.
+   */
   decision_json: string | null;
   status: number | null;
   error_class: string | null;
@@ -112,17 +118,32 @@ export interface RequestLogEntry {
   cost_usd: number | null;
   tokens_estimated: number | null;
   latency_ms: number | null;
+  /** Whether the request is currently in flight or settled. */
+  lifecycle?: LogLifecycle;
+}
+
+/** Response from `GET /api/logs/{request_id}/decision`. */
+export interface LogDecisionResponse {
+  request_id: string;
+  decision_json: string | null;
+}
+
+/** Live SSE payload emitted on `GET /api/logs/stream`. */
+export interface LiveLogEvent {
+  seq: number;
+  kind: 'started' | 'settled';
+  entry: RequestLogEntry;
 }
 
 /**
- * The composite paging cursor: only entries strictly older than this
- * position. `before_request_id` orders entries that share one millisecond.
+ * The ULID paging cursor: only entries strictly older than `before_request_id`
+ * (`request_id < before_request_id`).
  */
 export interface LogCursor {
-  /** Entries must be strictly older than this `occurred_at` instant. */
-  before: string;
-  /** At the same instant, only entries with a lower id are returned. */
+  /** Only entries with a lower ULID `request_id` are returned. */
   before_request_id: string;
+  /** Optional timestamp kept for backwards compatibility. */
+  before?: string;
 }
 
 /** One page of request logs, newest first. */

@@ -270,7 +270,7 @@ pub async fn create_first_admin(
     let (id, promoted) = match promoted {
         Some((id,)) => (id, true),
         None => {
-            let id = uuid::Uuid::new_v4().to_string();
+            let id = crate::ulid::new_id();
             let inserted = sqlx::query(
                 "INSERT INTO users (id, email, display_name, password_hash, role, is_active, \
                                     must_change_password) \

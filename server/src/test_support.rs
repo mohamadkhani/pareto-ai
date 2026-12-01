@@ -64,7 +64,7 @@ impl TestApp {
     }
 
     async fn build(mutate: impl FnOnce(&mut Config), log_statements: bool) -> Self {
-        let dir = std::env::temp_dir().join(format!("gateway-routes-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("gateway-routes-{}", crate::ulid::new_id()));
         Self::build_at(dir, mutate, log_statements).await
     }
 
@@ -141,6 +141,7 @@ impl TestApp {
             breaker: Arc::new(crate::breaker::BreakerRegistry::new(breaker_config)),
             benchmark_sync: Arc::new(tokio::sync::Mutex::new(())),
             tls,
+            live_logs: Arc::new(crate::reports::LiveLogHub::new()),
         };
         Self { state, dir }
     }
@@ -167,7 +168,7 @@ impl TestApp {
 
     /// Creates a user with [`TEST_PASSWORD`] and returns the new user id.
     pub async fn create_user(&self, email: &str, role: auth::Role, is_active: bool) -> String {
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = crate::ulid::new_id();
         let hash = password::hash_password(TEST_PASSWORD).expect("hash test password");
         sqlx::query(
             "INSERT INTO users (id, email, display_name, password_hash, role, is_active) \

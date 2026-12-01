@@ -460,7 +460,7 @@ mod tests {
     }
 
     async fn model(app: &TestApp, name: &str, modalities: Option<&str>) -> String {
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = crate::ulid::new_id();
         sqlx::query(
             "INSERT INTO models (id, canonical_name, modalities_input, created_at, updated_at) \
              VALUES (?, ?, ?, ?, ?)",
@@ -477,7 +477,7 @@ mod tests {
     }
 
     async fn offering(app: &TestApp, provider_id: &str, model_id: &str, upstream: &str) -> String {
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = crate::ulid::new_id();
         sqlx::query(
             "INSERT INTO offerings \
                (id, provider_id, model_id, upstream_model_id, enabled, created_at, updated_at) \

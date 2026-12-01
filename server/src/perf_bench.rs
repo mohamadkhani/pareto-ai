@@ -308,7 +308,7 @@ async fn seed(app: &TestApp, base_url: &str) -> Bench {
         "INSERT INTO prices (id, offering_id, input_per_m, output_per_m, currency, source) \
          VALUES (?, ?, 1.0, 2.0, 'USD', 'manual')",
     )
-    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(crate::ulid::new_id())
     .bind(&offering.id)
     .execute(&app.state.pool)
     .await
@@ -436,7 +436,7 @@ async fn hot_path_performance_probe() {
         let base = std::env::var_os("GATEWAY_PERF_DB_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                std::env::temp_dir().join(format!("gateway-perf-{}", uuid::Uuid::new_v4()))
+                std::env::temp_dir().join(format!("gateway-perf-{}", crate::ulid::new_id()))
             });
         println!("\n== environment\ndatabase directory: {}", base.display());
         TestApp::with_config_logging_at(base, |_| {}).await
@@ -832,7 +832,7 @@ async fn hot_path_performance_probe() {
                           created_at, status) \
                          VALUES (?, ?, ?, ?, 100, 0.001, ?, 'open')",
                     )
-                    .bind(uuid::Uuid::new_v4().to_string())
+                    .bind(crate::ulid::new_id())
                     .bind(&request_id)
                     .bind(&user)
                     .bind(&offering)
@@ -918,7 +918,7 @@ async fn wal_growth_under_sustained_writes() {
         let base = std::env::var_os("GATEWAY_PERF_DB_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                std::env::temp_dir().join(format!("gateway-wal-{}", uuid::Uuid::new_v4()))
+                std::env::temp_dir().join(format!("gateway-wal-{}", crate::ulid::new_id()))
             });
         println!("\n== WAL growth\ndatabase directory: {}", base.display());
         TestApp::with_config_logging_at(base, |_| {}).await
@@ -937,7 +937,7 @@ async fn wal_growth_under_sustained_writes() {
                   created_at, status) \
                  VALUES (?, ?, ?, ?, 1200, 0.01, ?, 'open')",
             )
-            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(crate::ulid::new_id())
             .bind(&request_id)
             .bind(&bench.user_id)
             .bind(&bench.offering_id)
@@ -1055,13 +1055,13 @@ async fn settle_bench(app: &TestApp, bench: &Bench, n: usize, sample_wal: bool) 
     let mut samples = Vec::with_capacity(n);
     let (mut wal_first, mut wal_peak, mut wal_last) = (0u64, 0u64, 0u64);
     for i in 0..n {
-        let request_id = format!("settle-bench-{}-{i}", uuid::Uuid::new_v4());
+        let request_id = format!("settle-bench-{}-{i}", crate::ulid::new_id());
         sqlx::query(
             "INSERT INTO reservations \
              (id, request_id, user_id, offering_id, estimated_tokens, estimated_usd, created_at, status) \
              VALUES (?, ?, ?, ?, 1200, 0.01, ?, 'open')",
         )
-        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(crate::ulid::new_id())
         .bind(&request_id)
         .bind(&bench.user_id)
         .bind(&bench.offering_id)
@@ -1218,7 +1218,7 @@ async fn password_hash_probe() {
         password::PBKDF2_ITERATIONS,
     )
     .expect("legacy hash");
-    let legacy_id = uuid::Uuid::new_v4().to_string();
+    let legacy_id = crate::ulid::new_id();
     sqlx::query(
         "INSERT INTO users (id, email, display_name, password_hash, role, is_active) \
          VALUES (?, 'legacy@example.com', 'legacy@example.com', ?, 'user', 1)",

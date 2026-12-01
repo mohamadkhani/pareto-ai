@@ -255,7 +255,7 @@ pub async fn create_user(
     let must_change = input.must_change_password.unwrap_or(true);
     let password_hash = password::hash_password_offload(input.password.clone()).await?;
 
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = crate::ulid::new_id();
     let now = ts(chrono::Utc::now());
     let mut tx = pool.begin().await?;
     let result = sqlx::query(
@@ -607,7 +607,7 @@ mod tests {
     }
 
     async fn pool() -> (std::path::PathBuf, SqlitePool) {
-        let dir = std::env::temp_dir().join(format!("gateway-users-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("gateway-users-{}", crate::ulid::new_id()));
         let pool = crate::db::open(&dir.join("gateway.db"))
             .await
             .expect("open");
@@ -638,7 +638,7 @@ mod tests {
     async fn created_users_are_flagged_for_rotation_and_audited() {
         password::set_test_cost(8 * 1024, 1, 1);
         let (dir, pool) = pool().await;
-        let admin = uuid::Uuid::new_v4().to_string();
+        let admin = crate::ulid::new_id();
         sqlx::query(
             "INSERT INTO users (id, email, display_name, password_hash, role, is_active, must_change_password) \
              VALUES (?, 'admin@example.com', 'Admin', 'x', 'admin', 1, 1)",
@@ -737,7 +737,7 @@ mod tests {
     async fn patch_resets_passwords_flags_rotation_and_deactivates() {
         password::set_test_cost(8 * 1024, 1, 1);
         let (dir, pool) = pool().await;
-        let admin = uuid::Uuid::new_v4().to_string();
+        let admin = crate::ulid::new_id();
         sqlx::query(
             "INSERT INTO users (id, email, display_name, password_hash, role, is_active, must_change_password) \
              VALUES (?, 'admin@example.com', 'Admin', 'x', 'admin', 1, 0)",
@@ -830,8 +830,8 @@ mod tests {
     async fn the_last_active_administrator_cannot_be_demoted_or_deactivated() {
         password::set_test_cost(8 * 1024, 1, 1);
         let (dir, pool) = pool().await;
-        let first = uuid::Uuid::new_v4().to_string();
-        let second = uuid::Uuid::new_v4().to_string();
+        let first = crate::ulid::new_id();
+        let second = crate::ulid::new_id();
         for (id, email) in [
             (&first, "first@example.com"),
             (&second, "second@example.com"),
@@ -952,7 +952,7 @@ mod tests {
     async fn change_password_requires_the_current_one_and_clears_the_flag() {
         password::set_test_cost(8 * 1024, 1, 1);
         let (dir, pool) = pool().await;
-        let admin = uuid::Uuid::new_v4().to_string();
+        let admin = crate::ulid::new_id();
         sqlx::query(
             "INSERT INTO users (id, email, display_name, password_hash, role, is_active, must_change_password) \
              VALUES (?, 'admin@example.com', 'Admin', 'x', 'admin', 1, 1)",
@@ -1062,7 +1062,7 @@ mod tests {
     async fn admin_password_reset_revokes_api_keys_but_self_change_keeps_them() {
         password::set_test_cost(8 * 1024, 1, 1);
         let (dir, pool) = pool().await;
-        let admin = uuid::Uuid::new_v4().to_string();
+        let admin = crate::ulid::new_id();
         sqlx::query(
             "INSERT INTO users (id, email, display_name, password_hash, role, is_active, must_change_password) \
              VALUES (?, 'admin@example.com', 'Admin', 'x', 'admin', 1, 0)",
@@ -1153,7 +1153,7 @@ mod tests {
     async fn operator_reset_revokes_keys_and_sessions_and_audits_without_an_actor() {
         password::set_test_cost(8 * 1024, 1, 1);
         let (dir, pool) = pool().await;
-        let user_id = uuid::Uuid::new_v4().to_string();
+        let user_id = crate::ulid::new_id();
         let old_hash = password::hash_password("old-password-1").expect("hash");
         sqlx::query(
             "INSERT INTO users (id, email, display_name, password_hash, role, is_active) \

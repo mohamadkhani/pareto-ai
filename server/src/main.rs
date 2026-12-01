@@ -43,6 +43,7 @@ mod telemetry;
 mod test_support;
 mod throttle;
 mod tls;
+mod ulid;
 mod upstream;
 mod users;
 
@@ -93,6 +94,8 @@ pub struct AppState {
     /// Automatic TLS state and the status reported by `/api/setup/status`
     /// (D54). Always present; inert when the decision kept TLS off.
     pub tls: Arc<tls::TlsRuntime>,
+    /// Live in-flight request-log tracker and SSE broadcast hub.
+    pub live_logs: Arc<reports::LiveLogHub>,
 }
 
 #[tokio::main]
@@ -243,6 +246,7 @@ async fn main() -> Result<()> {
         })),
         benchmark_sync: Arc::new(tokio::sync::Mutex::new(())),
         tls: tls_runtime,
+        live_logs: Arc::new(reports::LiveLogHub::new()),
     };
 
     // Warm the telemetry cache from `telemetry_snapshots` before the first

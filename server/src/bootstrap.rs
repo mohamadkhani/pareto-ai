@@ -89,7 +89,7 @@ pub async fn ensure_admin_with(
         ),
     };
 
-    let user_id = uuid::Uuid::new_v4().to_string();
+    let user_id = crate::ulid::new_id();
     let password_hash =
         password::hash_password(&admin_password).context("hashing the bootstrap admin password")?;
 
@@ -182,7 +182,7 @@ mod tests {
 
     async fn test_pool() -> (std::path::PathBuf, SqlitePool) {
         password::set_test_cost(8 * 1024, 1, 1);
-        let dir = std::env::temp_dir().join(format!("gateway-bootstrap-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("gateway-bootstrap-{}", crate::ulid::new_id()));
         let pool = crate::db::open(&dir.join("gateway.db"))
             .await
             .expect("open database");
