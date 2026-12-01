@@ -19,6 +19,8 @@ pub(crate) mod overview;
 pub(crate) mod registry;
 pub(crate) mod types;
 
+pub mod capabilities;
+pub use capabilities::reasoning_for_offerings;
 pub use discovery::{DiscoveryInput, DiscoverySummary};
 pub use identity::repair_duplicate_models;
 pub use overview::{
@@ -1757,41 +1759,86 @@ pub async fn list_v1_models(pool: &sqlx::SqlitePool) -> Result<Vec<V1ModelEntry>
     .fetch_all(pool)
     .await?;
 
+    let offering_ids: Vec<String> = rows.iter().map(|row| row.offering_id.clone()).collect();
+    let mut reasoning = capabilities::reasoning_for_offerings(pool, &offering_ids).await?;
     Ok(rows
         .iter()
-        .map(|row| V1ModelEntry {
-            model_id: row.model_id.clone(),
-            offering_id: row.offering_id.clone(),
-            model: build_v1_model(row),
+        .map(|row| {
+            let mut model = build_v1_model(row);
+            // D67: capability belongs to the offering. A provider that never
+            // stated anything leaves this `None`, which is "unknown".
+            model.reasoning = reasoning.remove(&row.offering_id);
+            V1ModelEntry {
+                model_id: row.model_id.clone(),
+                offering_id: row.offering_id.clone(),
+                model,
+            }
         })
         .collect())
 }
 
 fn build_v1_model(row: &V1Row) -> V1Model {
-    {
-        let price = row.currency.as_deref().map(|currency| V1Price {
-            input_per_m: row.input_per_m,
-            output_per_m: row.output_per_m,
-            cache_read_per_m: row.cache_read_per_m,
-            cache_write_per_m: row.cache_write_per_m,
-            reasoning_per_m: row.reasoning_per_m,
-            request_fee: row.request_fee,
-            currency: currency.to_string(),
-        });
-        V1Model {
-            id: row.upstream_model_id.clone(),
-            name: types::display_name(row.capabilities_json.as_deref())
-                .unwrap_or_else(|| row.canonical_name.clone()),
-            context_length: row.context_override.or(row.context_length),
-            max_output_tokens: row.max_output_override.or(row.max_output_tokens),
-            modalities: V1Modalities {
-                input: types::parse_modalities(row.modalities_input.as_deref()).unwrap_or_default(),
-                output: types::parse_modalities(row.modalities_output.as_deref())
-                    .unwrap_or_default(),
-            },
-            price,
-        }
+    let price = row.currency.as_deref().map(|currency| V1Price {
+        input_per_m: row.input_per_m,
+        output_per_m: row.output_per_m,
+        cache_read_per_m: row.cache_read_per_m,
+        cache_write_per_m: row.cache_write_per_m,
+        reasoning_per_m: row.reasoning_per_m,
+        request_fee: row.request_fee,
+        currency: currency.to_string(),
+    });
+    V1Model {
+        id: row.upstream_model_id.clone(),
+        name: types::display_name(row.capabilities_json.as_deref())
+            .unwrap_or_else(|| row.canonical_name.clone()),
+        context_length: row.context_override.or(row.context_length),
+        max_output_tokens: row.max_output_override.or(row.max_output_tokens),
+        modalities: V1Modalities {
+            input: types::parse_modalities(row.modalities_input.as_deref()).unwrap_or_default(),
+            output: types::parse_modalities(row.modalities_output.as_deref()).unwrap_or_default(),
+        },
+        price,
+        // Filled by `list_v1_models` from the offering's own claims (D67).
+        reasoning: None,
     }
+}
+
+/// Replaces the operator's capability claim for one offering (D67) and
+/// returns the resulting effective claim. Audited as
+/// `offering.capabilities.update`. Failure mode:
+/// [`CatalogError::NotFound`] for an unknown offering.
+pub async fn set_offering_capabilities(
+    pool: &sqlx::SqlitePool,
+    actor: &Actor<'_>,
+    offering_id: &str,
+    reasoning: Option<V1Reasoning>,
+) -> Result<OfferingCapabilitiesView, CatalogError> {
+    let mut tx = pool.begin().await?;
+    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM offerings WHERE id = ?")
+        .bind(offering_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if exists.is_none() {
+        return Err(CatalogError::NotFound("offering"));
+    }
+    capabilities::set_manual(&mut tx, offering_id, reasoning.as_ref()).await?;
+    audit(
+        &mut tx,
+        actor,
+        "offering.capabilities.update",
+        "offering",
+        offering_id,
+        &serde_json::json!({ "reasoning": reasoning }),
+    )
+    .await?;
+    tx.commit().await?;
+    let owned = offering_id.to_string();
+    let mut merged =
+        capabilities::reasoning_for_offerings(pool, std::slice::from_ref(&owned)).await?;
+    Ok(OfferingCapabilitiesView {
+        offering_id: owned.clone(),
+        reasoning: merged.remove(&owned),
+    })
 }
 
 #[cfg(test)]

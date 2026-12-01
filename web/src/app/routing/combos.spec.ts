@@ -86,6 +86,10 @@ function comboFixture(overrides: Partial<Combo> = {}): Combo {
     pool: 'members',
     min_quality: null,
     max_mix_price_per_m: null,
+    require_reasoning: null,
+    required_efforts: null,
+    min_context_length: null,
+    default_effort: null,
     members: [{ offering_id: 'off1', weight: 1 }],
     enabled: true,
     rr_cursor: 0,
@@ -343,6 +347,10 @@ describe('Combos', () => {
       pool: 'members',
       min_quality: null,
       max_mix_price_per_m: null,
+      require_reasoning: null,
+      required_efforts: null,
+      min_context_length: null,
+      default_effort: null,
       mix_profile: null,
       stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto' },
     });
@@ -382,6 +390,10 @@ describe('Combos', () => {
       pool: 'members',
       min_quality: null,
       max_mix_price_per_m: null,
+      require_reasoning: null,
+      required_efforts: null,
+      min_context_length: null,
+      default_effort: null,
       mix_profile: null,
       stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto' },
     });
@@ -462,6 +474,10 @@ describe('Combos', () => {
       pool: 'members',
       min_quality: null,
       max_mix_price_per_m: null,
+      require_reasoning: null,
+      required_efforts: null,
+      min_context_length: null,
+      default_effort: null,
       mix_profile: null,
       stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto' },
     });
@@ -554,6 +570,78 @@ describe('Combos', () => {
     expect(root.querySelector('dialog form')).not.toBeNull();
   });
 
+  it('sends the capability filters the operator sets (D66)', async () => {
+    queueLoad(fetchMock);
+    fetchMock.respond(jsonResponse(201, comboFixture({ pool: 'all', min_quality: 1400 })));
+    queueLoad(fetchMock, [comboFixture({ pool: 'all', min_quality: 1400 })]);
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    buttonByText(root, 'New combo').click();
+    fixture.detectChanges();
+    typeInto(root, '#combo-name', 'reasoning-only');
+    buttonByText(root, 'All models with constraints').click();
+    fixture.detectChanges();
+    typeInto(root, '#combo-min-quality', '1400');
+
+    // Require reasoning, accept two effort labels, floor the window, and pick
+    // a default effort.
+    const reasoning = Array.from(
+      root.querySelectorAll<HTMLButtonElement>('button[role="switch"]'),
+    ).find((button) => button.getAttribute('aria-label') === 'Require reasoning support');
+    if (reasoning === undefined) {
+      throw new Error('no reasoning switch');
+    }
+    reasoning.click();
+    fixture.detectChanges();
+
+    const effortBox = (label: string) => {
+      const box = Array.from(root.querySelectorAll<HTMLElement>('.effort-row ui-checkbox')).find(
+        (element) => (element.textContent ?? '').trim() === label,
+      );
+      if (box === undefined) {
+        throw new Error(`no effort checkbox for ${label}`);
+      }
+      box.querySelector<HTMLInputElement>('input')?.click();
+      fixture.detectChanges();
+    };
+    effortBox('off');
+    effortBox('high');
+
+    typeInto(root, '#combo-min-context', '128000');
+    selectInto(root, '#combo-default-effort', 'medium');
+    fixture.detectChanges();
+
+    submit(root);
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const call = fetchMock.requests.filter(
+      (request) => request.method === 'POST' && request.url === '/api/combos',
+    );
+    expect(call).toHaveLength(1);
+    expect(call[0].method).toBe('POST');
+    const body = call[0].body as Record<string, unknown>;
+    expect(body['require_reasoning']).toBe(true);
+    expect(body['required_efforts']).toEqual(['off', 'high']);
+    expect(body['min_context_length']).toBe(128000);
+    expect(body['default_effort']).toBe('medium');
+  });
+
+  it('rejects a non-positive minimum context window', async () => {
+    queueLoad(fetchMock);
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    buttonByText(root, 'New combo').click();
+    fixture.detectChanges();
+    typeInto(root, '#combo-name', 'ctx');
+    typeInto(root, '#combo-min-context', '-5');
+    fixture.detectChanges();
+
+    expect(root.textContent).toContain('min_context_length must be a whole number');
+  });
+
   it('creates an all-models combo with constraints, a mix profile, and stickiness', async () => {
     queueLoad(fetchMock);
     fetchMock.respond(jsonResponse(201, comboFixture({ pool: 'all', min_quality: 1400 })));
@@ -614,6 +702,10 @@ describe('Combos', () => {
       pool: 'all',
       min_quality: 1400,
       max_mix_price_per_m: 2.5,
+      require_reasoning: null,
+      required_efforts: null,
+      min_context_length: null,
+      default_effort: null,
       mix_profile: 'mix-chat',
       stickiness: { enabled: true, ttl_seconds: 3600, key_source: 'header' },
     });

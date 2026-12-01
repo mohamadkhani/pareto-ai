@@ -10,6 +10,7 @@ import { UiBadge, type BadgeTone } from '../ui/badge';
 import { UiBanner } from '../ui/banner';
 import { UiButton } from '../ui/button';
 import { UiCard } from '../ui/card';
+import { UiCheckbox } from '../ui/checkbox';
 import { type ComboboxOption, UiCombobox } from '../ui/combobox';
 import { UiDialog } from '../ui/dialog';
 import { UiEmpty } from '../ui/empty';
@@ -57,12 +58,20 @@ interface ComboDraft {
   /** Constraint inputs stay strings until saved; blank means unconstrained. */
   minQuality: string;
   maxMixPrice: string;
+  /** Capability filters (D66); blank/empty means off. */
+  requireReasoning: boolean;
+  requiredEfforts: string[];
+  minContextLength: string;
+  defaultEffort: string;
   /** A mix profile id, or '' for the global default. */
   mixProfile: string;
   stickinessEnabled: boolean;
   stickinessTtl: number;
   stickinessKeySource: StickinessKeySource;
 }
+
+/** The effort labels the server accepts (D66), lowest effort first. */
+export const EFFORT_LABELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'] as const;
 
 /** The four custom weight inputs, in form order. */
 const WEIGHT_FIELDS: readonly WeightComponent[] = ['price', 'speed', 'quality', 'reliability'];
@@ -120,6 +129,7 @@ type PreviewSource = { kind: 'draft'; input: ComboInput } | { kind: 'saved'; com
     UiBanner,
     UiButton,
     UiCard,
+    UiCheckbox,
     UiCombobox,
     UiDialog,
     UiEmpty,
@@ -238,6 +248,15 @@ export class Combos {
     }
     if (price !== '' && (!Number.isFinite(Number(price)) || Number(price) <= 0)) {
       return 'max_mix_price_per_m must be a finite number greater than zero';
+    }
+    return '';
+  });
+
+  /** The capability filters are validated for both pool kinds (D66). */
+  protected readonly capabilityError = computed(() => {
+    const context = this.draft().minContextLength.trim();
+    if (context !== '' && (!Number.isInteger(Number(context)) || Number(context) <= 0)) {
+      return 'min_context_length must be a whole number of tokens above zero';
     }
     return '';
   });
@@ -375,6 +394,18 @@ export class Combos {
     if (combo.max_mix_price_per_m !== null) {
       parts.push(`mix ≤ $${combo.max_mix_price_per_m}/M`);
     }
+    if (combo.require_reasoning === true) {
+      parts.push('reasoning required');
+    }
+    if (combo.required_efforts !== null && combo.required_efforts.length > 0) {
+      parts.push(`efforts ${combo.required_efforts.join('/')}`);
+    }
+    if (combo.min_context_length !== null) {
+      parts.push(`context ≥ ${combo.min_context_length}`);
+    }
+    if (combo.default_effort !== null) {
+      parts.push(`default effort ${combo.default_effort}`);
+    }
     return parts.join(' · ') || 'no constraint';
   }
 
@@ -418,6 +449,10 @@ export class Combos {
       pool: combo.pool,
       minQuality: combo.min_quality === null ? '' : String(combo.min_quality),
       maxMixPrice: combo.max_mix_price_per_m === null ? '' : String(combo.max_mix_price_per_m),
+      requireReasoning: combo.require_reasoning === true,
+      requiredEfforts: [...(combo.required_efforts ?? [])],
+      minContextLength: combo.min_context_length === null ? '' : String(combo.min_context_length),
+      defaultEffort: combo.default_effort ?? '',
       mixProfile: combo.mix_profile ?? '',
       stickinessEnabled: combo.stickiness.enabled,
       stickinessTtl: combo.stickiness.ttl_seconds,
@@ -483,6 +518,31 @@ export class Combos {
 
   protected setMaxMixPrice(value: string): void {
     this.draft.update((draft) => ({ ...draft, maxMixPrice: value }));
+  }
+
+  protected setRequireReasoning(value: boolean): void {
+    this.draft.update((draft) => ({ ...draft, requireReasoning: value }));
+  }
+
+  /** The effort labels the form offers (D66). */
+  protected readonly effortLabels = EFFORT_LABELS;
+
+  /** Toggles one effort label in the required set. */
+  protected toggleRequiredEffort(label: string, on: boolean): void {
+    this.draft.update((draft) => ({
+      ...draft,
+      requiredEfforts: on
+        ? [...draft.requiredEfforts.filter((item) => item !== label), label]
+        : draft.requiredEfforts.filter((item) => item !== label),
+    }));
+  }
+
+  protected setMinContextLength(value: string): void {
+    this.draft.update((draft) => ({ ...draft, minContextLength: value }));
+  }
+
+  protected setDefaultEffort(value: string): void {
+    this.draft.update((draft) => ({ ...draft, defaultEffort: value }));
   }
 
   protected setMixProfile(value: string): void {
@@ -722,6 +782,7 @@ export class Combos {
       this.nameError() !== '' ||
       this.membersError() !== '' ||
       this.constraintError() !== '' ||
+      this.capabilityError() !== '' ||
       (membersPool && this.memberWeightsInvalid()) ||
       (this.draft().weightsMode === 'custom' && this.customWeightsInvalid())
     );
@@ -746,6 +807,12 @@ export class Combos {
       pool,
       min_quality: pool === 'all' ? nullableNumber(this.draft().minQuality) : null,
       max_mix_price_per_m: pool === 'all' ? nullableNumber(this.draft().maxMixPrice) : null,
+      // Capability filters apply to both pool kinds (D66).
+      require_reasoning: this.draft().requireReasoning ? true : null,
+      required_efforts:
+        this.draft().requiredEfforts.length === 0 ? null : [...this.draft().requiredEfforts],
+      min_context_length: nullableNumber(this.draft().minContextLength),
+      default_effort: this.draft().defaultEffort === '' ? null : this.draft().defaultEffort,
       mix_profile: this.draft().mixProfile === '' ? null : this.draft().mixProfile,
       stickiness: {
         enabled: this.draft().stickinessEnabled,
@@ -782,6 +849,10 @@ function emptyDraft(): ComboDraft {
     pool: 'members',
     minQuality: '',
     maxMixPrice: '',
+    requireReasoning: false,
+    requiredEfforts: [],
+    minContextLength: '',
+    defaultEffort: '',
     mixProfile: '',
     stickinessEnabled: false,
     stickinessTtl: 1800,
