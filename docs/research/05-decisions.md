@@ -1463,53 +1463,6 @@ the authority that overrides per-offering flags — and `routable_offerings`
 never rewrites any flag; it is a read-only count for the view. Two wire fields
 are added (`routable_offerings`, `provider_enabled`), an additive change.
 
-## Open questions
-
-1. **Where does the money actually come from?** Team-paid central account, or
-   per-user keys with individual billing? This changes whether budgets are soft
-   alarms or hard gates.
-2. **Should prompts be stored?** Default no. If yes: retention, encryption, and
-   who may read them.
-3. **Which providers are needed on day one?** Pick the five that cover real
-   usage; provider breadth is the main cost driver.
-4. **Is reselling access a goal?** If yes, provider terms and invoicing change
-   the design early.
-5. **How strict is "cheapest"?** Price can be 10x different for the same model
-   with different quantization or uptime. Is degradation acceptable?
-6. **Budget boundary timezone** and week start.
-7. **Quality source:** is a paid Artificial Analysis subscription acceptable, or
-   only free LMArena data?
-8. **Deployment target:** one VM, a NAS, or Kubernetes? Affects packaging and
-   metrics.
-9. **Do users bring their own provider keys?** If yes, credential ownership and
-   spend attribution change.
-10. **SSO later?** If the team already has an identity provider, OIDC may beat
-    local passwords even for v1.
-
-## Risks
-
-| Risk                                            | Impact                        | Mitigation                                                |
-| ----------------------------------------------- | ----------------------------- | --------------------------------------------------------- |
-| Provider prices and model IDs change constantly | Wrong routing, wrong bills    | Provenance, staleness limits, manual overrides, sync jobs |
-| Benchmarks are noisy and model-level            | Misleading "best"             | Confidence weighting, show source and date, allow weights |
-| Speed telemetry is sparse at first              | Bad decisions                 | Neutral default, minimum sample count, explore/exploit    |
-| Budget races                                    | Overspend                     | Reservations + reconciler                                 |
-| Streaming failover complexity                   | Hangs, duplicate output       | Strict "no failover after first byte" rule                |
-| Secret leakage                                  | Compromised upstream accounts | Encryption at rest, hashing, redaction, audit             |
-| Scope creep toward OmniRoute                    | Never ships                   | Fixed P0/P1 list, explicit non-goals                      |
-
-## Next actions
-
-1. Free disk space and move this research log into `docs/research/`.
-2. Answer the open questions above, starting with money flow and day-one
-   providers.
-3. Write a one-page API contract for `/v1/chat/completions` behaviour, including
-   streaming and error shapes.
-4. Sketch the SQLite schema and the routing formula in a design doc, then build
-   the P0 skeleton.
-5. Pick five providers and convert their OmniRoute registry entries into the new
-   declarative format with attribution.
-
 ### D66. A combo can filter its members by capability, with every filter off by default
 
 **Decision (2026-11-29):** a combo carries four optional filters that narrow
@@ -1647,3 +1600,133 @@ Rows without a price now behave differently in one place: a free-only pool
 excludes them even when no price cap is set. The admin console exposes the
 choice as a segmented control in the Pool section, built on the new
 `ui-segmented` primitive.
+### D70. Connector fields are numeric expressions, not JSON Pointers
+
+**Decision (user, 2026-11-28):** every connector field that used to hold a JSON
+Pointer now holds a **numeric expression**. A lone path is the common case; the
+language also allows arithmetic, so one field can be scaled, offset by a
+constant, or read from two paths at once:
+
+```
+$.pricing.prompt                        a path
+$.pricing.prompt * 1000000              a scale factor
+$.totals.credits - $.totals.usage       a difference of two paths
+max($.balance, 0)                       a function
+```
+
+- **Grammar.** `$` is the document root (one catalog entry, or the whole balance
+  response). A path is `$.key`, `$.key.key2`, `$.data[0].id`; keys use letters,
+  digits, `_`, and `-`, and an array index uses `[n]`. Operators are `+ - * /`,
+  unary minus, and parentheses; functions are `min`, `max`, `abs`, `round`,
+  `floor`, `ceil`. There is **no** comparison, logic, or assignment: the
+  language answers "what number is here", nothing more.
+- **A hyphen is a key character, so subtraction needs a space.** `-` is legal
+  inside a key, and provider keys commonly use it. `$.a-1` therefore reads the
+  key `a-1`; write `$.a - 1` to subtract. A price field may also be a bare
+  number literal (`0`, `0.5`, `-1`) when a provider publishes a constant
+  price; a lone-path field may not.
+- **Lone-path fields.** `entries`, `model_id`, `modalities_input`,
+  `modalities_output`, `context_length`, `max_output`, `available`, and
+  `ok_pointer` accept a single path only; arithmetic in one of them is refused
+  with the field name and column. They are read for their raw JSON value
+  (string, array, boolean), never as a number.
+- **Numbers from text.** A JSON number is a number. A string is a number after
+  `trim`, a dropped leading or trailing currency symbol, valid `,`/`_`/`'`
+  thousands grouping, and accounting parentheses read as negative (`(5)` is
+  `-5`). `null`, a boolean, an array, an object, and text that is not an amount
+  are **errors**, never zero (D10/D37).
+- **No `default`.** A field either produces a number or fails; a free model's
+  price comes from the provider's own `0`, or from a literal `0` in the
+  expression. There is no second way to spell a constant.
+- **`unit` is unchanged.** The expression only says which number to read;
+  `unit.source`, `unit.multiplier`, and `fx_to_usd` apply afterwards (D44), so
+  a per-token price is read as a path and the engine multiplies by `1e6`.
+- **Negative results follow D37.** A negative component is `NULL` with
+  `variable_price = 1`, the UI shows `variable`, and routing imputes the neutral
+  0.5 price score. A negative *balance* is refused outright: a remaining amount
+  cannot be negative.
+- **Failures are per field.** A division by zero, a missing path, or a
+  non-numeric value fails that field: a required price or the balance skips that
+  entry and is counted; an optional price or spend field is `NULL` with a
+  warning. The rest of the document still applies.
+- **`balance.subtract` is removed.** A subtraction inside the `balance`
+  expression says the same thing without a second field that could silently
+  disagree with the first.
+- **Retired syntax.** The `/path` JSON-Pointer form is refused with a message
+  naming the field and column. `connectors::migrate_pointer_fields` rewrites
+  every stored document mechanically at the migration boundary (`/a/b` ->
+  `$.a.b`, `/a/0/b` -> `$.a[0].b`, folding a stored `subtract` into `balance`),
+  guarded by `db_meta.connector_expression_fields_v1`; a document that does not
+  validate after the rewrite is left untouched and retried on the next start
+  rather than aborting startup.
+- **Bounds.** An expression is at most 512 characters and nests at most 32
+  parentheses (unary minus counts), enforced by the parser.
+
+**Why:** providers that publish prices under a shape a mapping can reach still
+express them in ways a bare path cannot: dollars-per-token strings, a separate
+total and usage, an amount quoted with a currency suffix, or a field that is
+simply absent and must stay absent rather than become a fake zero. A bare path
+forced the engine to grow one special case per shape (`subtract`, `multiplier`,
+a non-numeric branch); an expression makes the shape the operator's explicit
+statement and keeps the engine uniform. Rejecting `default` and the `/path` form
+keeps one behaviour per input: absent is absent, unreadable is an error, and
+there is one syntax to read, test, and document.
+
+**Consequences, accepted deliberately:** the mapping is more powerful than a
+pointer, so the preview must show the raw value and the converted value for each
+sample (it already does) for the operator to confirm a `* 1000000`; the parser
+lives in `server/src/expression.rs`, and the dialog re-implements only a shallow
+check (illegal character, unbalanced parenthesis, malformed path, operator in a
+lone-path field) while the server stays authoritative on save and in preview;
+`context_length` stays a lone path, so a provider that publishes `"1M"` (a
+string) leaves that field empty rather than converting it; and every test
+fixture, template, and preset moved to `$.` in the same change, so the retired
+syntax has no remaining caller.
+
+## Open questions
+
+1. **Where does the money actually come from?** Team-paid central account, or
+   per-user keys with individual billing? This changes whether budgets are soft
+   alarms or hard gates.
+2. **Should prompts be stored?** Default no. If yes: retention, encryption, and
+   who may read them.
+3. **Which providers are needed on day one?** Pick the five that cover real
+   usage; provider breadth is the main cost driver.
+4. **Is reselling access a goal?** If yes, provider terms and invoicing change
+   the design early.
+5. **How strict is "cheapest"?** Price can be 10x different for the same model
+   with different quantization or uptime. Is degradation acceptable?
+6. **Budget boundary timezone** and week start.
+7. **Quality source:** is a paid Artificial Analysis subscription acceptable, or
+   only free LMArena data?
+8. **Deployment target:** one VM, a NAS, or Kubernetes? Affects packaging and
+   metrics.
+9. **Do users bring their own provider keys?** If yes, credential ownership and
+   spend attribution change.
+10. **SSO later?** If the team already has an identity provider, OIDC may beat
+    local passwords even for v1.
+
+## Risks
+
+| Risk                                            | Impact                        | Mitigation                                                |
+| ----------------------------------------------- | ----------------------------- | --------------------------------------------------------- |
+| Provider prices and model IDs change constantly | Wrong routing, wrong bills    | Provenance, staleness limits, manual overrides, sync jobs |
+| Benchmarks are noisy and model-level            | Misleading "best"             | Confidence weighting, show source and date, allow weights |
+| Speed telemetry is sparse at first              | Bad decisions                 | Neutral default, minimum sample count, explore/exploit    |
+| Budget races                                    | Overspend                     | Reservations + reconciler                                 |
+| Streaming failover complexity                   | Hangs, duplicate output       | Strict "no failover after first byte" rule                |
+| Secret leakage                                  | Compromised upstream accounts | Encryption at rest, hashing, redaction, audit             |
+| Scope creep toward OmniRoute                    | Never ships                   | Fixed P0/P1 list, explicit non-goals                      |
+
+## Next actions
+
+1. Free disk space and move this research log into `docs/research/`.
+2. Answer the open questions above, starting with money flow and day-one
+   providers.
+3. Write a one-page API contract for `/v1/chat/completions` behaviour, including
+   streaming and error shapes.
+4. Sketch the SQLite schema and the routing formula in a design doc, then build
+   the P0 skeleton.
+5. Pick five providers and convert their OmniRoute registry entries into the new
+   declarative format with attribution.
+

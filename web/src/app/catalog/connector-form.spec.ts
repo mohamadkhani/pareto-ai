@@ -8,6 +8,8 @@ import {
   detectTier,
   entryRelativePointer,
   formatConverted,
+  isPath,
+  expressionIssue,
   pointerFromPath,
   resolvePointer,
   rewriteTier,
@@ -28,31 +30,91 @@ function unit(overrides: Partial<PriceUnit> = {}): PriceUnit {
   };
 }
 
-describe('JSON pointers', () => {
-  it('builds and splits RFC 6901 pointers, escaping ~ and /', () => {
-    const path = ['data', 0, 'a/b~c'];
-    expect(pointerFromPath(path)).toBe('/data/0/a~1b~0c');
-    expect(splitPointer('/data/0/a~1b~0c')).toEqual(['data', '0', 'a/b~c']);
-    expect(pointerFromPath([])).toBe('');
+describe('paths (D70)', () => {
+  it('builds and splits $. paths with bracket indexes', () => {
+    expect(pointerFromPath(['data', 0, 'pricing', 'input'])).toBe('$.data[0].pricing.input');
+    expect(splitPointer('$.data[0].pricing.input')).toEqual(['data', '0', 'pricing', 'input']);
+    expect(pointerFromPath([])).toBe('$');
+    expect(splitPointer('$')).toEqual([]);
+    expect(splitPointer('/data/0/id')).toEqual([]);
   });
 
   it('resolves objects and array indexes and rejects bad steps', () => {
     const document = { data: [{ id: 'm1', pricing: { input: 0.5 } }] };
-    expect(resolvePointer(document, '/data/0/id')).toBe('m1');
-    expect(resolvePointer(document, '/data/0/pricing/input')).toBe(0.5);
-    expect(resolvePointer(document, '/data/9/id')).toBeUndefined();
-    expect(resolvePointer(document, '/data/x/id')).toBeUndefined();
+    expect(resolvePointer(document, '$.data[0].id')).toBe('m1');
+    expect(resolvePointer(document, '$.data[0].pricing.input')).toBe(0.5);
+    expect(resolvePointer(document, '$')).toBe(document);
+    expect(resolvePointer(document, '$.data[9].id')).toBeUndefined();
+    expect(resolvePointer(document, '$.data[x].id')).toBeUndefined();
+    expect(resolvePointer(document, '/data/0/id')).toBeUndefined();
+    expect(resolvePointer(document, '$.data[0].id * 2')).toBeUndefined();
+  });
+
+  it('flags an arithmetic expression as not a lone path', () => {
+    expect(isPath('$.pricing.prompt')).toBe(true);
+    expect(isPath('$.pricing.prompt * 1000000')).toBe(true);
+    expect(resolvePointer({ pricing: { prompt: 1 } }, '$.pricing.prompt * 2')).toBeUndefined();
   });
 });
 
-describe('entry-relative pointers', () => {
-  it('drops the entries prefix so a price pointer is relative to one model', () => {
-    expect(entryRelativePointer('/data', '/data/0/pricing/input')).toBe('/pricing/input');
+describe('entry-relative paths', () => {
+  it('drops the entries prefix so a price path is relative to one model', () => {
+    expect(entryRelativePointer('$.data', '$.data[0].pricing.input')).toBe('$.pricing.input');
   });
 
-  it('drops a direct entry prefix and leaves unrelated pointers alone', () => {
-    expect(entryRelativePointer('/data/0', '/data/0/pricing/input')).toBe('/pricing/input');
-    expect(entryRelativePointer('/data', '/pricing/input')).toBe('/pricing/input');
+  it('drops a direct entry prefix and leaves unrelated paths alone', () => {
+    expect(entryRelativePointer('$.data[0]', '$.data[0].pricing.input')).toBe('$.pricing.input');
+    expect(entryRelativePointer('$.data', '$.pricing.input')).toBe('$.pricing.input');
+    expect(entryRelativePointer('$.data', '$.id')).toBe('$.id');
+  });
+});
+
+describe('client-side field checks (D70)', () => {
+  it('accepts the documented forms and flags the obvious mistakes', () => {
+    expect(expressionIssue('')).toBeNull();
+    expect(expressionIssue('$.pricing.prompt')).toBeNull();
+    expect(expressionIssue('$.pricing.prompt * 1000000')).toBeNull();
+    expect(expressionIssue('($.a - $.b) * 0.01')).toBeNull();
+    expect(expressionIssue('max($.balance, 0)')).toBeNull();
+
+    expect(expressionIssue('/pricing/prompt')).toContain('not /');
+    expect(expressionIssue('$.')).toContain('needs a key');
+    expect(expressionIssue('$')).toContain('needs a key');
+    expect(expressionIssue('$.a * (1 + 2')).toContain('not closed');
+    expect(expressionIssue('$.a + 1)')).toContain('no opening');
+    expect(expressionIssue('$.a % 2')).toContain('not part of an expression');
+  });
+
+  it('rejects an operator in a field that takes one path only', () => {
+    expect(expressionIssue('$.data', true)).toBeNull();
+    expect(expressionIssue('$.data[0].id', true)).toBeNull();
+    expect(expressionIssue('$.a + 1', true)).toContain('one path only');
+  });
+
+  it('accepts a literal number in a price field but not in a lone-path one', () => {
+    expect(expressionIssue('0')).toBeNull();
+    expect(expressionIssue('0.5')).toBeNull();
+    expect(expressionIssue('-1')).toBeNull();
+    expect(expressionIssue('0', true)).not.toBeNull();
+    expect(expressionIssue('-1', true)).not.toBeNull();
+    expect(expressionIssue('1.2.3')).not.toBeNull();
+    expect(expressionIssue('1e3')).toBeNull();
+    expect(expressionIssue('2E-2')).toBeNull();
+  });
+
+  it('keeps a hyphen inside a key and needs a space to subtract', () => {
+    // D70: `$.a-1` is one key, `$.a - 1` is a subtraction. The server test
+    // `a_hyphen_before_a_digit_stays_part_of_the_key` pins the value.
+    expect(splitPointer('$.a-1')).toEqual(['a-1']);
+    expect(splitPointer('$.a - 1')).toEqual([]);
+    expect(resolvePointer({ 'a-1': 7, a: 7 }, '$.a-1')).toBe(7);
+    expect(expressionIssue('$.a-1')).toBeNull();
+    expect(expressionIssue('$.a - 1')).toBeNull();
+  });
+
+  it('blocks the retired defaults the form used to prefill', () => {
+    expect(expressionIssue('/data')).not.toBeNull();
+    expect(expressionIssue('/balance')).not.toBeNull();
   });
 });
 
@@ -92,63 +154,63 @@ describe('tier helper', () => {
 
   it('finds the shared tier segment and its siblings in the sample', () => {
     const info = detectTier(sample, [
-      '/pricing_usd_per_million_tokens/balanced/input',
-      '/pricing_usd_per_million_tokens/balanced/output',
+      '$.pricing_usd_per_million_tokens.balanced.input',
+      '$.pricing_usd_per_million_tokens.balanced.output',
     ]);
     expect(info).not.toBeNull();
     expect(info?.index).toBe(1);
-    expect(info?.parentPointer).toBe('/pricing_usd_per_million_tokens');
+    expect(info?.parentPointer).toBe('$.pricing_usd_per_million_tokens');
     expect(info?.current).toBe('balanced');
     expect(info?.options).toEqual(['asap', 'balanced', 'flex']);
   });
 
   it('rewrites only the shared segment on every matching pointer', () => {
     const info = detectTier(sample, [
-      '/pricing_usd_per_million_tokens/balanced/input',
-      '/pricing_usd_per_million_tokens/balanced/output',
-      '/id',
+      '$.pricing_usd_per_million_tokens.balanced.input',
+      '$.pricing_usd_per_million_tokens.balanced.output',
+      '$.id',
     ]);
     if (info === null) {
       throw new Error('expected a tier');
     }
     const rewritten = rewriteTier(
       [
-        { field: 'input', pointer: '/pricing_usd_per_million_tokens/balanced/input' },
-        { field: 'output', pointer: '/pricing_usd_per_million_tokens/balanced/output' },
-        { field: 'model_id', pointer: '/id' },
+        { field: 'input', pointer: '$.pricing_usd_per_million_tokens.balanced.input' },
+        { field: 'output', pointer: '$.pricing_usd_per_million_tokens.balanced.output' },
+        { field: 'model_id', pointer: '$.id' },
       ],
       info,
       'flex',
     );
     expect(rewritten.map((assignment) => assignment.pointer)).toEqual([
-      '/pricing_usd_per_million_tokens/flex/input',
-      '/pricing_usd_per_million_tokens/flex/output',
-      '/id',
+      '$.pricing_usd_per_million_tokens.flex.input',
+      '$.pricing_usd_per_million_tokens.flex.output',
+      '$.id',
     ]);
   });
 
   it('falls back to the known tiers when no sample is loaded', () => {
-    const info = detectTier(undefined, ['/pricing/balanced/input', '/pricing/balanced/output']);
+    const info = detectTier(undefined, ['$.pricing.balanced.input', '$.pricing.balanced.output']);
     expect(info?.current).toBe('balanced');
     expect(info?.options).toEqual(['asap', 'balanced', 'flex']);
   });
 });
 
 describe('template detection', () => {
-  const sail: ConnectorTemplate = {
-    id: 'sailresearch',
-    label: 'SailResearch',
+  const template: ConnectorTemplate = {
+    id: 'cents_quoted',
+    label: 'Cents-quoted prices',
     description: '',
     configs: {
       catalog: {
-        url: 'https://api.sailresearch.com/v1/models',
+        url: 'https://api.example.com/v1/models',
         headers: {},
         allow_private: false,
         catalog: {
-          entries: '/data',
-          model_id: '/id',
-          input: '/pricing_usd_per_million_tokens/balanced/input',
-          output: '/pricing_usd_per_million_tokens/balanced/output',
+          entries: '$.data',
+          model_id: '$.id',
+          input: '$.pricing.balanced.input',
+          output: '$.pricing.balanced.output',
           cache_read: null,
           cache_write: null,
           reasoning: null,
@@ -165,18 +227,18 @@ describe('template detection', () => {
   };
 
   it('detects the template whose pointers resolve against the sample', () => {
-    const sample = {
+    const document = {
       data: [
         {
           id: 'm1',
-          pricing_usd_per_million_tokens: {
+          pricing: {
             balanced: { input: 1, output: 2 },
           },
         },
       ],
     };
-    expect(detectTemplateId([sail], 'catalog', sample)).toBe('sailresearch');
-    expect(detectTemplateId([sail], 'catalog', { data: [] })).toBeNull();
+    expect(detectTemplateId([template], 'catalog', document)).toBe('cents_quoted');
+    expect(detectTemplateId([template], 'catalog', { data: [] })).toBeNull();
   });
 });
 
@@ -194,9 +256,9 @@ describe('balance unit conversion (D52)', () => {
 
   it('applies the multiplier before any FX rate', () => {
     const unit = balanceUnit({ multiplier: 0.01 });
-    expect(convertBalance(136_275, unit)).toBeCloseTo(1362.75, 9);
-    expect(balanceExample(unit)).toBe('raw 136275 → $1362.75');
-    expect(balanceExample(balanceUnit())).toBe('raw 136275 → $136275.00');
+    expect(convertBalance(1_234_500, unit)).toBeCloseTo(12345.0, 9);
+    expect(balanceExample(unit)).toBe('raw 1234500 → $12345.00');
+    expect(balanceExample(balanceUnit())).toBe('raw 1234500 → $1234500.00');
   });
 
   it('uses FX only for a non-USD currency and ignores a non-positive rate', () => {
@@ -204,6 +266,6 @@ describe('balance unit conversion (D52)', () => {
     expect(balanceFactor(balanceUnit({ currency: 'EUR', fx_to_usd: 0 }))).toBe(1);
     expect(balanceFactor(balanceUnit({ currency: 'eur', fx_to_usd: -2 }))).toBe(1);
     expect(balanceFactor(balanceUnit({ multiplier: 0 }))).toBe(0);
-    expect(BALANCE_EXAMPLE_RAW).toBe(136_275);
+    expect(BALANCE_EXAMPLE_RAW).toBe(1_234_500);
   });
 });

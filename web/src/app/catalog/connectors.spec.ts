@@ -69,20 +69,20 @@ function credentialFixture(overrides: Partial<Credential> = {}): Credential {
   };
 }
 
-const sailTemplate: ConnectorTemplate = {
-  id: 'sailresearch',
-  label: 'SailResearch',
-  description: 'SailResearch prices per million, quoted in cents.',
+const sampleTemplate: ConnectorTemplate = {
+  id: 'cents_quoted',
+  label: 'Cents-quoted prices',
+  description: 'Prices per million tokens, quoted in cents.',
   configs: {
     catalog: {
       url: '/models',
       headers: { authorization: 'Bearer {{secret}}' },
       allow_private: false,
       catalog: {
-        entries: '/data',
-        model_id: '/id',
-        input: '/pricing/balanced/input',
-        output: '/pricing/balanced/output',
+        entries: '$.data',
+        model_id: '$.id',
+        input: '$.pricing.balanced.input',
+        output: '$.pricing.balanced.output',
         cache_read: null,
         cache_write: null,
         reasoning: null,
@@ -107,9 +107,8 @@ const sailTemplate: ConnectorTemplate = {
       headers: {},
       allow_private: false,
       balance: {
-        balance: '/balance',
-        subtract: null,
-        available: '/available',
+        balance: '$.balance',
+        available: '$.available',
         currency: 'USD',
         period_spend: null,
         burn_rate: null,
@@ -133,7 +132,7 @@ function catalogView(overrides: Partial<ConnectorView> = {}): ConnectorView {
     kind: 'catalog',
     configured: true,
     enabled: true,
-    config: sailTemplate.configs.catalog ?? null,
+    config: sampleTemplate.configs.catalog ?? null,
     updated_at: '2026-01-01T00:00:00.000Z',
     updated_by: 'u1',
     ...overrides,
@@ -290,7 +289,7 @@ describe('Connectors', () => {
   });
 
   function queueLoad(credentials: Credential[] = [credentialFixture()]): void {
-    fetchMock.respond(jsonResponse(200, [sailTemplate]));
+    fetchMock.respond(jsonResponse(200, [sampleTemplate]));
     fetchMock.respond(jsonResponse(200, catalogView()));
     fetchMock.respond(jsonResponse(200, emptyView('balance')));
     fetchMock.respond(jsonResponse(200, emptyView('health')));
@@ -319,7 +318,7 @@ describe('Connectors', () => {
     const root = fixture.nativeElement as HTMLElement;
 
     expect(root.textContent).toContain('Provider setup — sail');
-    expect(root.textContent).toContain('SailResearch');
+    expect(root.textContent).toContain('Cents-quoted prices');
     expect(tabByText(root, 'Prices').getAttribute('aria-selected')).toBe('true');
     expect(fetchMock.requests.map((call) => call.url)).toEqual([
       '/api/providers/p1/connectors/templates',
@@ -344,7 +343,7 @@ describe('Connectors', () => {
 
     typeInto(root, '#connector-balance-unit-multiplier', '0.01');
     fixture.detectChanges();
-    expect(root.textContent).toContain('Example: raw 136275 → $1362.75');
+    expect(root.textContent).toContain('Example: raw 1234500 → $12345.00');
 
     typeInto(root, '#connector-balance-unit-multiplier', '0');
     fixture.detectChanges();
@@ -371,10 +370,10 @@ describe('Connectors', () => {
             kind: 'balance',
             balance: {
               available: true,
-              balance_usd: 1362.75,
+              balance_usd: 12345.0,
               currency: 'USD',
-              raw: 136275,
-              converted: 1362.75,
+              raw: 1234500,
+              converted: 12345.0,
               routable: true,
               period_spend: 12.5,
               burn_rate: null,
@@ -388,8 +387,8 @@ describe('Connectors', () => {
     buttonByText(root, 'Test balance').click();
     await settle(fixture);
 
-    expect(root.textContent).toContain('136275');
-    expect(root.textContent).toContain('$1362.75');
+    expect(root.textContent).toContain('1234500');
+    expect(root.textContent).toContain('$12345.00');
   });
 
   it('fetches a sample, then a picked tree value fills the active pointer', async () => {
@@ -410,7 +409,7 @@ describe('Connectors', () => {
     pointerRow(root, 'Input price').querySelector('button')?.click();
     fixture.detectChanges();
     const pick = root.querySelector<HTMLButtonElement>(
-      '[aria-label="Pick /data/0/pricing/asap/input"]',
+      '[aria-label="Pick $.data[0].pricing.asap.input"]',
     );
     if (pick === null) {
       throw new Error('the sample leaf is not pickable');
@@ -419,7 +418,7 @@ describe('Connectors', () => {
     fixture.detectChanges();
 
     const input = root.querySelector<HTMLInputElement>('#connector-catalog-input');
-    expect(input?.value).toBe('/pricing/asap/input');
+    expect(input?.value).toBe('$.pricing.asap.input');
   });
 
   it('rewrites the shared tier segment from the sample', async () => {
@@ -431,11 +430,11 @@ describe('Connectors', () => {
     await settle(fixture);
 
     // Working pointers that share the balanced tier.
-    typeInto(root, '#connector-catalog-input', '/data/0/pricing/balanced/input');
-    typeInto(root, '#connector-catalog-output', '/data/0/pricing/balanced/output');
+    typeInto(root, '#connector-catalog-input', '$.pricing.balanced.input');
+    typeInto(root, '#connector-catalog-output', '$.pricing.balanced.output');
     fixture.detectChanges();
 
-    expect(root.textContent).toContain('/data/0/pricing');
+    expect(root.textContent).toContain('$.pricing');
     const flex = Array.from(root.querySelectorAll<HTMLButtonElement>('.tier-options button')).find(
       (candidate) => candidate.textContent?.trim() === 'flex',
     );
@@ -446,10 +445,10 @@ describe('Connectors', () => {
     fixture.detectChanges();
 
     expect(root.querySelector<HTMLInputElement>('#connector-catalog-input')?.value).toBe(
-      '/data/0/pricing/flex/input',
+      '$.pricing.flex.input',
     );
     expect(root.querySelector<HTMLInputElement>('#connector-catalog-output')?.value).toBe(
-      '/data/0/pricing/flex/output',
+      '$.pricing.flex.output',
     );
   });
 
@@ -495,7 +494,7 @@ describe('Connectors', () => {
 
     typeInto(root, '#connector-url-catalog', '/v1/models');
     fetchMock.respond(
-      jsonResponse(200, catalogView({ config: sailTemplate.configs.catalog ?? null })),
+      jsonResponse(200, catalogView({ config: sampleTemplate.configs.catalog ?? null })),
     );
     buttonByText(root, 'Save prices connector').click();
     await settle(fixture);
@@ -510,7 +509,7 @@ describe('Connectors', () => {
     };
     expect(body.enabled).toBe(true);
     expect(body.config.url).toBe('/v1/models');
-    expect(body.config.catalog.input).toBe('/pricing/balanced/input');
+    expect(body.config.catalog.input).toBe('$.pricing.balanced.input');
     expect(root.textContent).toContain('Prices connector saved.');
   });
 
@@ -552,7 +551,7 @@ describe('Connectors', () => {
   });
 
   it('renders an unavailable balance as unavailable, never zero', async () => {
-    fetchMock.respond(jsonResponse(200, [sailTemplate]));
+    fetchMock.respond(jsonResponse(200, [sampleTemplate]));
     fetchMock.respond(jsonResponse(200, catalogView()));
     fetchMock.respond(jsonResponse(200, emptyView('balance')));
     fetchMock.respond(jsonResponse(200, emptyView('health')));

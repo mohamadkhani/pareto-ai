@@ -649,6 +649,12 @@ mod tests {
         .execute(&app.state.pool)
         .await
         .expect("offering");
+        // The summary below filters by a window relative to now, so the rows
+        // are dated relative to now too; a pinned date makes the test fail as
+        // the calendar moves past the window.
+        let occurred_at = (chrono::Utc::now() - chrono::Duration::hours(1))
+            .format("%Y-%m-%dT%H:%M:%fZ")
+            .to_string();
         sqlx::query(
             "INSERT INTO provider_credentials (id, provider_id, label, secret_cipher) \
              VALUES ('c1', 'p1', 'primary', 'sealed')",
@@ -660,9 +666,10 @@ mod tests {
             "INSERT INTO request_logs \
              (request_id, occurred_at, method, path, resolved_offering_id, status, error_class, \
               error_detail, credential_id, upstream_status, provider_error_code) \
-             VALUES ('r1', '2026-11-19T10:00:00.000Z', 'POST', '/v1/chat/completions', 'o1', \
+             VALUES ('r1', ?, 'POST', '/v1/chat/completions', 'o1', \
                      502, 'upstream_error', 'the provider exploded', 'c1', 502, 'bad_gateway')",
         )
+        .bind(&occurred_at)
         .execute(&app.state.pool)
         .await
         .expect("log row");
@@ -709,14 +716,14 @@ mod tests {
                 "INSERT INTO telemetry_attempts \
                  (id, request_id, offering_id, outcome, upstream_status, provider_error_code, \
                   error_detail, occurred_at) \
-                 VALUES (?, 'r1', 'o1', ?, ?, ?, ?, \
-                         strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour'))",
+                 VALUES (?, 'r1', 'o1', ?, ?, ?, ?, ?)",
             )
             .bind(id)
             .bind(outcome)
             .bind(status)
             .bind(code)
             .bind(detail)
+            .bind(&occurred_at)
             .execute(&app.state.pool)
             .await
             .expect("attempt");
