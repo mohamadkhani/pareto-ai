@@ -728,6 +728,12 @@ async fn apply_success(
         let Some(offering_id) = offering_id else {
             continue;
         };
+        // D67: the model document is a statement about *this provider's*
+        // offering, so its capability claim is stored on the offering.
+        let declared = catalog::capabilities::declared_from_params(Some(
+            &serde_json::json!({ "supported_parameters": model.supported_parameters }),
+        ));
+        catalog::capabilities::replace_declared(&mut tx, &offering_id, declared.as_ref()).await?;
         let outcome = catalog::apply_sync_price(
             &mut tx,
             &offering_id,

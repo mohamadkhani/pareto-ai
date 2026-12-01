@@ -151,6 +151,11 @@ pub struct CatalogConfig {
     pub context_length: Option<String>,
     #[serde(default)]
     pub max_output: Option<String>,
+    /// Pointer to the accepted-parameter names of an entry (an array such as
+    /// `supported_parameters`; D67). Its presence on an offering is what a
+    /// provider *declares* about reasoning; absent means it declares nothing.
+    #[serde(default)]
+    pub supported_parameters: Option<String>,
     /// Run the price refresh after a successful discovery **apply**.
     #[serde(default)]
     pub apply_on_discovery: bool,
@@ -676,6 +681,7 @@ pub fn templates() -> Vec<ConnectorTemplate> {
             modalities_output: Some("/output_modalities".to_string()),
             context_length: Some("/context_length".to_string()),
             max_output: Some("/max_output_tokens".to_string()),
+            supported_parameters: None,
             apply_on_discovery: true,
             refresh_seconds: None,
         }),
@@ -746,6 +752,7 @@ pub fn templates() -> Vec<ConnectorTemplate> {
             modalities_output: Some("/architecture/output_modalities".to_string()),
             context_length: Some("/context_length".to_string()),
             max_output: Some("/top_provider/max_completion_tokens".to_string()),
+            supported_parameters: None,
             apply_on_discovery: false,
             refresh_seconds: None,
         }),
@@ -789,6 +796,7 @@ pub fn templates() -> Vec<ConnectorTemplate> {
             modalities_output: None,
             context_length: None,
             max_output: None,
+            supported_parameters: None,
             apply_on_discovery: false,
             refresh_seconds: None,
         }),
@@ -1542,6 +1550,9 @@ pub struct DiscoveryEntry {
     pub modalities_output: Option<Vec<String>>,
     pub context_length: Option<i64>,
     pub max_output_tokens: Option<i64>,
+    /// The entry's accepted-parameter names, when the connector points at
+    /// them (D67). `None` means the provider stated nothing.
+    pub supported_parameters: Option<Vec<String>>,
 }
 
 /// Reads the catalog entries discovery should create, ignoring prices.
@@ -1590,6 +1601,18 @@ pub fn extract_discovery_entries(
                 .as_deref()
                 .and_then(|pointer| resolve_pointer(entry, pointer))
                 .and_then(integer),
+            supported_parameters: config
+                .supported_parameters
+                .as_deref()
+                .and_then(|pointer| resolve_pointer(entry, pointer))
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                }),
         });
     }
     Ok(out)
@@ -3354,6 +3377,7 @@ mod tests {
             modalities_output: None,
             context_length: None,
             max_output: None,
+            supported_parameters: None,
             apply_on_discovery: false,
             refresh_seconds: None,
         };
@@ -3398,6 +3422,7 @@ mod tests {
             modalities_output: None,
             context_length: None,
             max_output: None,
+            supported_parameters: None,
             apply_on_discovery: false,
             refresh_seconds: None,
         };
@@ -3449,6 +3474,7 @@ mod tests {
             modalities_output: None,
             context_length: None,
             max_output: None,
+            supported_parameters: None,
             apply_on_discovery: false,
             refresh_seconds: None,
         }

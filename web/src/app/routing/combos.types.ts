@@ -73,6 +73,14 @@ export interface Combo {
   min_quality: number | null;
   /** Inclusive maximum mix price per million tokens (`pool = all` only). */
   max_mix_price_per_m: number | null;
+  /** Only members that report reasoning support (D66); null is off. */
+  require_reasoning: boolean | null;
+  /** Effort labels every member must accept (D66); null is off. */
+  required_efforts: string[] | null;
+  /** The smallest effective context window a member must have; null is off. */
+  min_context_length: number | null;
+  /** `reasoning_effort` sent when the request names none; null leaves it alone. */
+  default_effort: string | null;
   /** Stored order: the fallback chain for `ordered`, the rotation for `round_robin`. */
   members: ComboMember[];
   enabled: boolean;
@@ -110,6 +118,14 @@ export interface ComboInput {
   min_quality?: number | null;
   /** Inclusive maximum mix price per million tokens for a catalog pool. */
   max_mix_price_per_m?: number | null;
+  /** Only members that report reasoning support (D66). */
+  require_reasoning?: boolean | null;
+  /** Effort labels every member must accept (D66). */
+  required_efforts?: string[] | null;
+  /** The smallest effective context window a member must have. */
+  min_context_length?: number | null;
+  /** `reasoning_effort` sent when the request names none. */
+  default_effort?: string | null;
   /** A mix profile id or name; null uses the global default (D34). */
   mix_profile?: string | null;
   /** Session stickiness; absent means disabled with the defaults. */

@@ -15,8 +15,9 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::auth::{ClientIp, RequireAdmin};
 use crate::catalog::{
-    self, Actor, ModelInput, ModelPatch, ModelView, ModelsOverview, OfferingInput, OfferingPatch,
-    OfferingView, OverviewQuery, PriceInput, PriceView, V1Model, V1ModelList,
+    self, Actor, ModelInput, ModelPatch, ModelView, ModelsOverview, OfferingCapabilitiesInput,
+    OfferingCapabilitiesView, OfferingInput, OfferingPatch, OfferingView, OverviewQuery,
+    PriceInput, PriceView, V1Model, V1ModelList,
 };
 use crate::error::{self, ApiError, ErrorBody};
 use crate::routes::bad_body;
@@ -495,7 +496,6 @@ pub async fn v1_models(
     let grants = crate::access::Grants::load(&state.pool, &caller.user_id, api_key_id)
         .await
         .map_err(|e| ApiError::internal("loading grants", e).with_request_id(rid.clone()))?;
-    let mut any_offering_allowed = false;
     let mut data: Vec<V1Model> = Vec::new();
     for entry in entries {
         if grants.allows(
@@ -506,32 +506,120 @@ pub async fn v1_models(
             &entry.offering_id,
             None,
         ) {
-            any_offering_allowed = true;
             data.push(entry.model);
         }
     }
-    let combos = crate::combos::list_v1_entries(&state.pool)
-        .await
-        .map_err(|e| e.into_api_error(rid.clone()))?;
+    let app_state = state.clone();
+    let combos = crate::combos::list_v1_entries_with(&state.pool, move |combo| {
+        let state = app_state.clone();
+        Box::pin(async move {
+            crate::chat::combo_effective_members(&state, combo)
+                .await
+                .ok()
+        })
+            as std::pin::Pin<
+                Box<dyn std::future::Future<Output = Option<Vec<(String, String)>>> + Send>,
+            >
+    })
+    .await
+    .map_err(|e| e.into_api_error(rid.clone()))?;
     for combo in combos {
-        let shown = match combo.pool {
-            crate::combos::Pool::All => any_offering_allowed,
-            crate::combos::Pool::Members => combo.members.iter().any(|(model_id, offering_id)| {
-                grants.allows(
-                    caller.role,
-                    &caller.user_id,
-                    api_key_id,
-                    model_id,
-                    offering_id,
-                    None,
-                )
-            }),
-        };
+        // `members` already holds exactly the offerings the router would choose
+        // from, so any usable one makes the combo usable. With none,
+        // advertising it would show a model that always fails.
+        let shown = combo.members.iter().any(|(model_id, offering_id)| {
+            grants.allows(
+                caller.role,
+                &caller.user_id,
+                api_key_id,
+                model_id,
+                offering_id,
+                None,
+            )
+        });
         if shown {
             data.push(combo.model);
         }
     }
     Ok(Json(V1ModelList { data }))
+}
+
+// ---------------------------------------------------------------------------
+// GET/PUT /api/offerings/{id}/capabilities  (D67)
+// ---------------------------------------------------------------------------
+
+/// The capability claim this offering advertises, and where each part of it
+/// came from. `reasoning` is null when no source states anything, which is
+/// different from "the offering cannot reason".
+#[utoipa::path(
+    get,
+    path = "/api/offerings/{id}/capabilities",
+    tag = "catalog",
+    params(("id" = String, Path, description = "offering id")),
+    responses(
+        (status = 200, description = "the effective capability claim", body = OfferingCapabilitiesView),
+        (status = 401, description = "not authenticated", body = ErrorBody),
+        (status = 403, description = "not an admin", body = ErrorBody),
+        (status = 404, description = "no such offering", body = ErrorBody)
+    )
+)]
+pub async fn get_offering_capabilities(
+    State(state): State<AppState>,
+    RequireAdmin(_admin): RequireAdmin,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<OfferingCapabilitiesView>, ApiError> {
+    let rid = error::request_id(&headers);
+    let exists = catalog::get_offering(&state.pool, &id)
+        .await
+        .map_err(|e| e.into_api_error(rid.clone()))?;
+    if exists.is_none() {
+        return Err(ApiError::not_found("offering").with_request_id(rid));
+    }
+    let mut merged = catalog::reasoning_for_offerings(&state.pool, std::slice::from_ref(&id))
+        .await
+        .map_err(|e| e.into_api_error(rid.clone()))?;
+    Ok(Json(OfferingCapabilitiesView {
+        offering_id: id.clone(),
+        reasoning: merged.remove(&id),
+    }))
+}
+
+/// States what this offering accepts, overriding what its provider declared
+/// (`source = manual`). Sending `{"reasoning": null}` clears the manual claim
+/// and hands the decision back to the other sources.
+#[utoipa::path(
+    put,
+    path = "/api/offerings/{id}/capabilities",
+    tag = "catalog",
+    params(("id" = String, Path, description = "offering id")),
+    request_body = OfferingCapabilitiesInput,
+    responses(
+        (status = 200, description = "the effective capability claim", body = OfferingCapabilitiesView),
+        (status = 400, description = "malformed body", body = ErrorBody),
+        (status = 401, description = "not authenticated", body = ErrorBody),
+        (status = 403, description = "not an admin", body = ErrorBody),
+        (status = 404, description = "no such offering", body = ErrorBody)
+    )
+)]
+pub async fn set_offering_capabilities(
+    State(state): State<AppState>,
+    RequireAdmin(admin): RequireAdmin,
+    ip: ClientIp,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<OfferingCapabilitiesInput>, JsonRejection>,
+) -> Result<Json<OfferingCapabilitiesView>, ApiError> {
+    let rid = error::request_id(&headers);
+    let Json(input) = bad_body(body, "offering capabilities", &rid)?;
+    let actor = Actor {
+        user_id: &admin.user_id,
+        ip: &ip.0,
+    };
+    let view = catalog::set_offering_capabilities(&state.pool, &actor, &id, input.reasoning)
+        .await
+        .map_err(|e| e.into_api_error(rid.clone()))?;
+    Ok(Json(view))
 }
 
 #[cfg(test)]
@@ -586,6 +674,26 @@ mod tests {
         .await;
         assert_eq!(model.status, StatusCode::CREATED, "{}", model.body);
         let model_id = model.body["id"].as_str().expect("model id").to_string();
+        // `GET /v1/models` describes combos from the offerings the router would
+        // really pick, and an offering without a credential is never one of
+        // them.
+        let credential = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                &format!("/api/providers/{provider_id}/credentials"),
+                Some(json!({ "label": "primary", "secret": "sk-live-secret" })),
+                Some(cookie),
+                Some(csrf),
+            ),
+        )
+        .await;
+        assert_eq!(
+            credential.status,
+            StatusCode::CREATED,
+            "{}",
+            credential.body
+        );
         (provider_id, model_id)
     }
 
@@ -1329,7 +1437,8 @@ mod tests {
             })
         );
 
-        // The shape is exactly the spec's: id, name, limits, modalities, price.
+        // The shape is the spec's: id, name, limits, modalities, price, plus
+        // the reasoning metadata (null when nothing is known).
         let mut keys: Vec<&str> = entry
             .as_object()
             .expect("object")
@@ -1345,8 +1454,13 @@ mod tests {
                 "max_output_tokens",
                 "modalities",
                 "name",
-                "price"
+                "price",
+                "reasoning"
             ]
+        );
+        assert!(
+            entry["reasoning"].is_null(),
+            "a model with no stated capabilities reports unknown reasoning"
         );
 
         // Disabling the provider removes the offering too.
@@ -1705,6 +1819,434 @@ mod tests {
             combo["context_length"].is_null(),
             "a catalog pool has no explicit members to take a minimum over"
         );
+        assert_eq!(
+            combo["modalities"],
+            json!({ "input": ["text", "image"], "output": ["text"] }),
+            "the single visible offering's modalities carry over"
+        );
+    }
+
+    #[tokio::test]
+    async fn v1_models_advertises_reasoning_from_the_offering_capabilities() {
+        let app = TestApp::new().await;
+        app.create_user("admin@example.com", Role::Admin, true)
+            .await;
+        let router = app.router();
+        let (cookie, csrf) = test_support::login(&router, "admin@example.com").await;
+        let (provider_id, model_id) = provider_and_model(&router, &cookie, &csrf).await;
+        let offering_id =
+            create_offering(&router, &cookie, &csrf, &provider_id, &model_id, "brain-1").await;
+
+        let before = send(
+            router.clone(),
+            api_request(Method::GET, "/v1/models", None, Some(&cookie), None),
+        )
+        .await;
+        assert!(
+            before.body["data"][0]["reasoning"].is_null(),
+            "an offering nobody described stays unknown: {}",
+            before.body
+        );
+
+        // D67: the claim is stated for the offering, not the model row.
+        let patched = send(
+            router.clone(),
+            api_request(
+                Method::PUT,
+                &format!("/api/offerings/{offering_id}/capabilities"),
+                Some(json!({ "reasoning": { "supported": true, "efforts": ["off"] } })),
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(patched.status, StatusCode::OK, "{}", patched.body);
+
+        let after = send(
+            router.clone(),
+            api_request(Method::GET, "/v1/models", None, Some(&cookie), None),
+        )
+        .await;
+        assert_eq!(
+            after.body["data"][0]["reasoning"],
+            json!({ "supported": true, "efforts": ["off"] }),
+            "{}",
+            after.body
+        );
+    }
+
+    #[tokio::test]
+    async fn a_combo_only_claims_reasoning_every_member_supports() {
+        // A combo may route to any member, so it advertises a reasoning
+        // capability only when all of them have it. The disabled member's
+        // missing reasoning capability must not sink the combo after it is
+        // switched off.
+        let app = TestApp::new().await;
+        app.create_user("admin@example.com", Role::Admin, true)
+            .await;
+        let router = app.router();
+        let (cookie, csrf) = test_support::login(&router, "admin@example.com").await;
+        let (cookie, csrf) = (cookie.as_str(), csrf.as_str());
+        let provider = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                "/api/providers",
+                Some(json!({ "name": "acme", "base_url": "https://api.acme.example/v1" })),
+                Some(cookie),
+                Some(csrf),
+            ),
+        )
+        .await;
+        let provider_id = provider.body["id"]
+            .as_str()
+            .expect("provider id")
+            .to_string();
+        // The router only picks offerings whose provider has a credential.
+        let credential = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                &format!("/api/providers/{provider_id}/credentials"),
+                Some(json!({ "label": "primary", "secret": "sk-live-secret" })),
+                Some(cookie),
+                Some(csrf),
+            ),
+        )
+        .await;
+        assert_eq!(
+            credential.status,
+            StatusCode::CREATED,
+            "{}",
+            credential.body
+        );
+
+        let mut offering_ids = Vec::new();
+        let mut model_ids = Vec::new();
+        for (name, reasoning) in [
+            (
+                "acme/reasoner",
+                Some(json!({ "supported": true, "efforts": ["off"] })),
+            ),
+            ("acme/plain", None),
+        ] {
+            let model = send(
+                router.clone(),
+                api_request(
+                    Method::POST,
+                    "/api/models",
+                    Some(json!({
+                        "canonical_name": name,
+                        "modalities_input": ["text"],
+                        "modalities_output": ["text"],
+                    })),
+                    Some(cookie),
+                    Some(csrf),
+                ),
+            )
+            .await;
+            assert_eq!(model.status, StatusCode::CREATED, "{}", model.body);
+            let model_id = model.body["id"].as_str().expect("model id").to_string();
+            let offering_id =
+                create_offering(&router, cookie, csrf, &provider_id, &model_id, name).await;
+            // D67: the reasoning claim belongs to the offering.
+            let stated = send(
+                router.clone(),
+                api_request(
+                    Method::PUT,
+                    &format!("/api/offerings/{offering_id}/capabilities"),
+                    Some(json!({ "reasoning": reasoning })),
+                    Some(cookie),
+                    Some(csrf),
+                ),
+            )
+            .await;
+            assert_eq!(stated.status, StatusCode::OK, "{}", stated.body);
+            offering_ids.push(offering_id);
+            model_ids.push(model_id);
+        }
+
+        let created = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                "/api/combos",
+                Some(json!({
+                    "name": "mix",
+                    "strategy": "ordered",
+                    "members": [
+                        { "offering_id": offering_ids[0] },
+                        { "offering_id": offering_ids[1] },
+                    ],
+                })),
+                Some(cookie),
+                Some(csrf),
+            ),
+        )
+        .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+        async fn combo(router: &axum::Router, cookie: &str) -> serde_json::Value {
+            let listing = send(
+                router.clone(),
+                api_request(Method::GET, "/v1/models", None, Some(cookie), None),
+            )
+            .await;
+            assert_eq!(listing.status, StatusCode::OK, "{}", listing.body);
+            listing.body["data"]
+                .as_array()
+                .expect("data")
+                .iter()
+                .find(|entry| entry["id"] == "combo:mix")
+                .expect("combo entry")
+                .clone()
+        }
+
+        let entry = combo(&router, cookie).await;
+        assert!(
+            entry["reasoning"].is_null(),
+            "one non-reasoning member makes the combo advertise none: {entry}"
+        );
+        assert_eq!(
+            entry["modalities"],
+            json!({ "input": ["text"], "output": ["text"] }),
+            "modalities every member shares are advertised"
+        );
+
+        // Once the non-reasoning member is ineligible, the remaining member
+        // decides: the combo now advertises its reasoning support.
+        let disabled = send(
+            router.clone(),
+            api_request(
+                Method::PATCH,
+                &format!("/api/models/{}", model_ids[1]),
+                Some(json!({ "enabled": false })),
+                Some(cookie),
+                Some(csrf),
+            ),
+        )
+        .await;
+        assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.body);
+        assert_eq!(
+            combo(&router, cookie).await["reasoning"],
+            json!({ "supported": true, "efforts": ["off"] }),
+            "an ineligible member does not restrict the combo"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_catalog_combo_advertises_reasoning_from_its_surviving_members() {
+        // The case the operator hit: a `pool = all` combo whose `min_quality`
+        // and `max_mix_price` cut the catalog down to a single reasoning
+        // model. The combo must report that model's reasoning instead of
+        // hiding it because the offerings the constraints excluded do not
+        // reason.
+        let app = TestApp::new().await;
+        app.create_user("admin@example.com", Role::Admin, true)
+            .await;
+        let router = app.router();
+        let (cookie, csrf) = test_support::login(&router, "admin@example.com").await;
+        let (cookie, csrf) = (cookie.as_str(), csrf.as_str());
+
+        let provider = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                "/api/providers",
+                Some(json!({ "name": "acme", "base_url": "https://api.acme.example/v1" })),
+                Some(cookie),
+                Some(csrf),
+            ),
+        )
+        .await;
+        let provider_id = provider.body["id"]
+            .as_str()
+            .expect("provider id")
+            .to_string();
+        let credential = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                &format!("/api/providers/{provider_id}/credentials"),
+                Some(json!({ "label": "primary", "secret": "sk-live-secret" })),
+                Some(cookie),
+                Some(csrf),
+            ),
+        )
+        .await;
+        assert_eq!(
+            credential.status,
+            StatusCode::CREATED,
+            "{}",
+            credential.body
+        );
+
+        // One reasoning model and one plain model, both priced and enabled.
+        let mut reasoner_model_id = String::new();
+        for (name, reasoning) in [
+            (
+                "acme/reasoner",
+                Some(json!({ "supported": true, "efforts": ["off"] })),
+            ),
+            ("acme/plain", None),
+        ] {
+            let model = send(
+                router.clone(),
+                api_request(
+                    Method::POST,
+                    "/api/models",
+                    Some(json!({
+                        "canonical_name": name,
+                        "modalities_input": ["text"],
+                        "modalities_output": ["text"],
+                    })),
+                    Some(cookie),
+                    Some(csrf),
+                ),
+            )
+            .await;
+            assert_eq!(model.status, StatusCode::CREATED, "{}", model.body);
+            let model_id = model.body["id"].as_str().expect("model id").to_string();
+            if name == "acme/reasoner" {
+                reasoner_model_id = model_id.clone();
+            }
+            let offering_id =
+                create_offering(&router, cookie, csrf, &provider_id, &model_id, name).await;
+            // D67: reasoning is a claim about the offering.
+            let stated = send(
+                router.clone(),
+                api_request(
+                    Method::PUT,
+                    &format!("/api/offerings/{offering_id}/capabilities"),
+                    Some(json!({ "reasoning": reasoning })),
+                    Some(cookie),
+                    Some(csrf),
+                ),
+            )
+            .await;
+            assert_eq!(stated.status, StatusCode::OK, "{}", stated.body);
+            let priced = send(
+                router.clone(),
+                api_request(
+                    Method::PUT,
+                    &format!("/api/offerings/{offering_id}/price"),
+                    Some(json!({
+                        "input_per_m": 0.1,
+                        "output_per_m": 0.2,
+                        "currency": "USD",
+                    })),
+                    Some(cookie),
+                    Some(csrf),
+                ),
+            )
+            .await;
+            assert_eq!(priced.status, StatusCode::OK, "{}", priced.body);
+        }
+
+        // A quality only the reasoning model meets: the plain model falls
+        // below `min_quality`, so it must not decide what the combo advertises.
+        let override_score = send(
+            router.clone(),
+            api_request(
+                Method::PUT,
+                &format!("/api/models/{reasoner_model_id}/quality-override"),
+                Some(json!({ "score": 1650.0 })),
+                Some(cookie),
+                Some(csrf),
+            ),
+        )
+        .await;
+        assert_eq!(
+            override_score.status,
+            StatusCode::OK,
+            "{}",
+            override_score.body
+        );
+
+        let created = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                "/api/combos",
+                Some(json!({
+                    "name": "pro",
+                    "strategy": "weighted",
+                    "pool": "all",
+                    "min_quality": 1600,
+                    "max_mix_price_per_m": 1.0,
+                    "members": [],
+                })),
+                Some(cookie),
+                Some(csrf),
+            ),
+        )
+        .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+        let listing = send(
+            router.clone(),
+            api_request(Method::GET, "/v1/models", None, Some(cookie), None),
+        )
+        .await;
+        assert_eq!(listing.status, StatusCode::OK, "{}", listing.body);
+        let entries = listing.body["data"].as_array().expect("data");
+        let combo = entries
+            .iter()
+            .find(|entry| entry["id"] == "combo:pro")
+            .unwrap_or_else(|| panic!("the combo is advertised: {}", listing.body));
+        assert_eq!(
+            combo["reasoning"],
+            json!({ "supported": true, "efforts": ["off"] }),
+            "the surviving reasoning member decides: {}",
+            listing.body
+        );
+        assert_eq!(
+            combo["modalities"],
+            json!({ "input": ["text"], "output": ["text"] })
+        );
+
+        // The plain model is still enabled, so the difference comes only from
+        // `min_quality`: without it, both members count and the combo claims no
+        // reasoning. This is the regression the old rule would also pass, so
+        // it proves the assertion above is not vacuous.
+        let loosened = send(
+            router.clone(),
+            api_request(
+                Method::PUT,
+                &format!(
+                    "/api/combos/{}",
+                    created.body["id"].as_str().expect("combo id")
+                ),
+                Some(json!({
+                    "name": "pro",
+                    "strategy": "weighted",
+                    "pool": "all",
+                    "min_quality": 0.0,
+                    "max_mix_price_per_m": 1.0,
+                    "members": [],
+                })),
+                Some(cookie),
+                Some(csrf),
+            ),
+        )
+        .await;
+        assert_eq!(loosened.status, StatusCode::OK, "{}", loosened.body);
+        let listing = send(
+            router.clone(),
+            api_request(Method::GET, "/v1/models", None, Some(cookie), None),
+        )
+        .await;
+        assert_eq!(listing.status, StatusCode::OK, "{}", listing.body);
+        let entries = listing.body["data"].as_array().expect("data");
+        let combo = entries
+            .iter()
+            .find(|entry| entry["id"] == "combo:pro")
+            .expect("combo entry");
+        assert!(
+            combo["reasoning"].is_null(),
+            "with both members eligible one lacks reasoning, so the combo claims none: {}",
+            listing.body
+        );
     }
 
     #[tokio::test]
@@ -1735,6 +2277,24 @@ mod tests {
             .as_str()
             .expect("provider id")
             .to_string();
+        // The router only picks offerings whose provider has a credential.
+        let credential = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                &format!("/api/providers/{provider_id}/credentials"),
+                Some(json!({ "label": "primary", "secret": "sk-live-secret" })),
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(
+            credential.status,
+            StatusCode::CREATED,
+            "{}",
+            credential.body
+        );
 
         let mut offering_ids = Vec::new();
         let mut model_ids = Vec::new();
@@ -1820,23 +2380,23 @@ mod tests {
             "an ineligible member does not count toward the minimum"
         );
 
-        // The offering override wins over the model value, like /v1/models.
-        let overridden = send(
+        // A smaller window on the remaining member lowers the minimum again.
+        let shrunk = send(
             router.clone(),
             api_request(
                 Method::PATCH,
-                &format!("/api/offerings/{}", offering_ids[0]),
-                Some(json!({ "context_override": 64000 })),
+                &format!("/api/models/{}", model_ids[0]),
+                Some(json!({ "context_length": 64000 })),
                 Some(&cookie),
                 Some(&csrf),
             ),
         )
         .await;
-        assert_eq!(overridden.status, StatusCode::OK, "{}", overridden.body);
+        assert_eq!(shrunk.status, StatusCode::OK, "{}", shrunk.body);
         assert_eq!(
             combo_context(&router, &cookie).await,
             json!(64000),
-            "the offering override is the effective context"
+            "the remaining member's window is the effective context"
         );
     }
 }

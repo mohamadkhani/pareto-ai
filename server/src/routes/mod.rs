@@ -253,6 +253,11 @@ fn api_surface(state: AppState) -> Router<AppState> {
             "/offerings/{id}/price",
             get(catalog::get_price).put(catalog::override_price),
         )
+        // Per-offering capability claim (D67).
+        .route(
+            "/offerings/{id}/capabilities",
+            get(catalog::get_offering_capabilities).put(catalog::set_offering_capabilities),
+        )
         // OpenRouter sync.
         .route("/sync/openrouter", axum::routing::post(sync::trigger))
         .route("/sync/openrouter/status", get(sync::status))

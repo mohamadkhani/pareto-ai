@@ -1509,3 +1509,53 @@ are added (`routable_offerings`, `provider_enabled`), an additive change.
    the P0 skeleton.
 5. Pick five providers and convert their OmniRoute registry entries into the new
    declarative format with attribution.
+
+### D66. A combo can filter its members by capability, with every filter off by default
+
+**Decision (2026-11-29):** a combo carries four optional filters that narrow
+which members it may route to:
+
+- `require_reasoning` — only members whose capability claim says they reason;
+- `required_efforts` — only members that accept every listed effort label
+  (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`);
+- `min_context_length` — only members whose effective context window is at
+  least this large;
+- `default_effort` — the `reasoning_effort` added to a request that names none.
+
+`default_effort` is the only one that changes the request body; it never
+overwrites an effort the caller sent, and it skips a body that already carries
+a `reasoning` object. Every column is `NULL` by default, so a filter nobody
+set excludes nobody, and the four apply to both `pool = members` and
+`pool = all` combos. The filters run inside `combos::resolve_pool`, so the
+runtime choice, `POST /api/combos/preview`, and `GET /v1/models` all see the
+same members. A model that states no effort labels never satisfies
+`required_efforts`: unknown is not taken for yes.
+
+### D67. Capability facts belong to the offering, not the model
+
+**Decision (2026-11-30):** a capability claim is stored per offering in
+`offering_capabilities`, one row per `(offering_id, source)`, and never read
+from `models.capabilities_json`. A model reached through two providers is two
+different things to call: one provider may publish
+`"supported_parameters": []` for a model while its own deployment
+demonstrably accepts `reasoning_effort` (verified by calling it: 4 completion
+tokens with no effort, 74 with `high`). The model-level column was written by
+the OpenRouter sync and describes only OpenRouter offerings, so reading it for
+another provider's offering told the client about the wrong provider.
+
+Three sources, strongest last: `declared` (the provider's own `GET /models`,
+rewritten on every discovery run), `manual` (an operator's `PUT
+/api/offerings/{id}/capabilities`, which discovery never touches), and
+`observed` (a settled request that carried an effort and came back with
+reasoning tokens — additive only, never a removal). Reading merges them with
+`observed > manual > declared` for `supported` and `default_effort`, and
+takes the union of `efforts`, because each label is separate evidence that
+the label was accepted. When no source states anything the answer is `null`:
+unknown, never "cannot reason".
+
+`models.capabilities_json` stays, but only for the display name the model
+list shows; it is no longer a source for any reasoning decision. Migration
+`0023` backfills the OpenRouter offerings' `declared` row from it so an
+existing setup keeps advertising what it advertised before, and leaves every
+other provider's offerings with no claim — the honest state, since their
+provider never said anything.

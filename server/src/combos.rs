@@ -17,7 +17,7 @@
 //!
 //! An unknown or disabled combo answers `404 model_not_found`, exactly like an
 //! unknown model. Enabled combos are advertised by `GET /v1/models` as
-//! `combo:<name>` entries ([`list_v1_entries`]) so clients can discover them.
+//! `combo:<name>` entries ([`list_v1_entries_with`]) so clients can discover them.
 
 use std::collections::HashMap;
 
@@ -157,6 +157,17 @@ pub struct Combo {
     /// The maximum mix price per million tokens for a `pool = all` combo
     /// (inclusive).
     pub max_mix_price_per_m: Option<f64>,
+    /// Only models that can produce reasoning (D66). `None` is off.
+    pub require_reasoning: Option<bool>,
+    /// Effort labels a member must all accept (D66), lowercased. A member that
+    /// does not state its labels does not qualify. `None` is off.
+    pub required_efforts: Option<Vec<String>>,
+    /// The smallest effective context window a member must have (D66). `None`
+    /// is off.
+    pub min_context_length: Option<i64>,
+    /// The `reasoning_effort` sent upstream when the request names none (D66).
+    /// `None` leaves the request untouched.
+    pub default_effort: Option<String>,
     pub members: Vec<ComboMember>,
     pub enabled: bool,
     /// The persisted round-robin rotation counter.
@@ -206,6 +217,19 @@ pub struct ComboInput {
     pub min_quality: Option<f64>,
     /// Maximum mix price per million tokens for `pool = all` (inclusive).
     pub max_mix_price_per_m: Option<f64>,
+    /// Only members that can produce reasoning (D66). `null` leaves the filter
+    /// off, which is what every existing combo does.
+    pub require_reasoning: Option<bool>,
+    /// Effort labels every member must accept, e.g. `["high"]` (D66). A member
+    /// whose capabilities do not state its labels does not qualify. `null`
+    /// leaves the filter off.
+    pub required_efforts: Option<Vec<String>>,
+    /// The smallest effective context window a member must have (D66). `null`
+    /// leaves the filter off.
+    pub min_context_length: Option<i64>,
+    /// The `reasoning_effort` added to a request that names none (D66). Must
+    /// be one of [`EFFORT_LABELS`]; `null` leaves the request untouched.
+    pub default_effort: Option<String>,
     /// The token-mix profile id or name (D34).
     pub mix_profile: Option<String>,
     /// Session stickiness (D35).
@@ -247,6 +271,16 @@ pub struct ComboView {
     pub min_quality: Option<f64>,
     /// The inclusive maximum mix price for a catalog pool.
     pub max_mix_price_per_m: Option<f64>,
+    /// Only members that can produce reasoning (D66); `null` is off.
+    pub require_reasoning: Option<bool>,
+    /// Effort labels every member must accept (D66); `null` is off.
+    pub required_efforts: Option<Vec<String>>,
+    /// The smallest effective context window a member must have (D66);
+    /// `null` is off.
+    pub min_context_length: Option<i64>,
+    /// The `reasoning_effort` sent upstream when the request names none (D66);
+    /// `null` leaves the request untouched.
+    pub default_effort: Option<String>,
     pub members: Vec<MemberView>,
     pub enabled: bool,
     /// The persisted round-robin rotation counter.
@@ -266,6 +300,10 @@ impl From<&Combo> for ComboView {
             pool: combo.pool.as_str().to_string(),
             min_quality: combo.min_quality,
             max_mix_price_per_m: combo.max_mix_price_per_m,
+            require_reasoning: combo.require_reasoning,
+            required_efforts: combo.required_efforts.clone(),
+            min_context_length: combo.min_context_length,
+            default_effort: combo.default_effort.clone(),
             members: combo
                 .members
                 .iter()
@@ -283,6 +321,61 @@ impl From<&Combo> for ComboView {
             },
         }
     }
+}
+
+/// The effort labels a combo may require and a model may advertise (D66).
+pub const EFFORT_LABELS: [&str; 6] = ["off", "minimal", "low", "medium", "high", "xhigh"];
+
+/// Canonicalises one effort label, or rejects it.
+fn validate_effort(value: Option<&str>) -> Result<Option<String>, ComboError> {
+    let Some(label) = value.map(str::trim).filter(|label| !label.is_empty()) else {
+        return Ok(None);
+    };
+    let label = label.to_ascii_lowercase();
+    if !EFFORT_LABELS.contains(&label.as_str()) {
+        return Err(ComboError::Invalid(format!(
+            "default_effort {:?} is not one of {}",
+            label,
+            EFFORT_LABELS.join(", ")
+        )));
+    }
+    Ok(Some(label))
+}
+
+/// Canonicalises a required-effort list: trimmed, lowercased, de-duplicated,
+/// and rejected when empty or when a label is unknown. `None` when not given.
+fn validate_required_efforts(values: Option<&[String]>) -> Result<Option<Vec<String>>, ComboError> {
+    let Some(values) = values.filter(|values| !values.is_empty()) else {
+        return Ok(None);
+    };
+    let mut labels = Vec::with_capacity(values.len());
+    for value in values {
+        let label = value.trim().to_ascii_lowercase();
+        if !EFFORT_LABELS.contains(&label.as_str()) {
+            return Err(ComboError::Invalid(format!(
+                "required_efforts entry {:?} is not one of {}",
+                value,
+                EFFORT_LABELS.join(", ")
+            )));
+        }
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    Ok(Some(labels))
+}
+
+/// `required_efforts_json` for storage: a JSON array or NULL.
+pub(crate) fn efforts_json(labels: Option<&[String]>) -> Option<String> {
+    let labels = labels?;
+    serde_json::to_string(labels).ok()
+}
+
+/// Parses `required_efforts_json`; malformed storage degrades to "filter off"
+/// rather than failing every listing.
+pub(crate) fn parse_efforts(raw: Option<&str>) -> Option<Vec<String>> {
+    let labels: Vec<String> = serde_json::from_str(raw?).ok()?;
+    (!labels.is_empty()).then_some(labels)
 }
 
 /// Parses `members_json`: `[{"offering_id": "...", "weight": 1.0}, ...]`.
@@ -382,6 +475,10 @@ struct Validated {
     pool: Pool,
     min_quality: Option<f64>,
     max_mix_price_per_m: Option<f64>,
+    require_reasoning: Option<bool>,
+    required_efforts: Option<Vec<String>>,
+    min_context_length: Option<i64>,
+    default_effort: Option<String>,
     members: Vec<ComboMember>,
     enabled: bool,
     stickiness_enabled: bool,
@@ -459,6 +556,15 @@ async fn validate(pool: &SqlitePool, input: &ComboInput) -> Result<Validated, Co
     )?;
     let (stickiness_enabled, stickiness_ttl_seconds, stickiness_key_source) =
         validate_stickiness(input.stickiness.as_ref())?;
+    let required_efforts = validate_required_efforts(input.required_efforts.as_deref())?;
+    if let Some(length) = input.min_context_length
+        && length <= 0
+    {
+        return Err(ComboError::Invalid(
+            "min_context_length must be a positive token count".to_string(),
+        ));
+    }
+    let default_effort = validate_effort(input.default_effort.as_deref())?;
     let mix_profile =
         validate_mix_profile(pool, input.mix_profile.as_deref(), input.weights.as_ref()).await?;
     // Canonicalise the stored selector to the profile id so a profile rename
@@ -507,6 +613,10 @@ async fn validate(pool: &SqlitePool, input: &ComboInput) -> Result<Validated, Co
         pool: pool_kind,
         min_quality: input.min_quality,
         max_mix_price_per_m: input.max_mix_price_per_m,
+        require_reasoning: input.require_reasoning,
+        required_efforts,
+        min_context_length: input.min_context_length,
+        default_effort,
         members,
         enabled: input.enabled.unwrap_or(true),
         stickiness_enabled,
@@ -594,6 +704,10 @@ pub async fn validate_config(pool: &SqlitePool, input: &ComboInput) -> Result<Co
         pool: validated.pool,
         min_quality: validated.min_quality,
         max_mix_price_per_m: validated.max_mix_price_per_m,
+        require_reasoning: validated.require_reasoning,
+        required_efforts: validated.required_efforts,
+        min_context_length: validated.min_context_length,
+        default_effort: validated.default_effort,
         members: validated.members,
         enabled: validated.enabled,
         rr_cursor: 0,
@@ -609,10 +723,17 @@ pub async fn validate_config(pool: &SqlitePool, input: &ComboInput) -> Result<Co
 
 /// The constraints that turn the catalog into a `pool = all` candidate set.
 /// Both are inclusive; `None` means "not constrained".
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PoolConstraints {
     pub min_quality: Option<f64>,
     pub max_mix_price_per_m: Option<f64>,
+    /// Only members that can produce reasoning (D66). `None` is off.
+    pub require_reasoning: Option<bool>,
+    /// Effort labels every member must accept (D66). `None` is off.
+    pub required_efforts: Option<Vec<String>>,
+    /// The smallest effective context window a member must have (D66). `None`
+    /// is off.
+    pub min_context_length: Option<i64>,
 }
 
 impl PoolConstraints {
@@ -621,6 +742,9 @@ impl PoolConstraints {
         Self {
             min_quality: combo.min_quality,
             max_mix_price_per_m: combo.max_mix_price_per_m,
+            require_reasoning: combo.require_reasoning,
+            required_efforts: combo.required_efforts.clone(),
+            min_context_length: combo.min_context_length,
         }
     }
 }
@@ -636,6 +760,11 @@ pub struct PoolItem {
     pub quality: routing::QualityScore,
     pub mix_price: Option<crate::mix::MixPrice>,
     pub signal: routing::CandidateSignal,
+    /// What the model declares about reasoning (D66), from its
+    /// `capabilities_json`. `None` when it states nothing.
+    pub reasoning: Option<catalog::V1Reasoning>,
+    /// The effective context window (the offering override wins), when known.
+    pub context_length: Option<i64>,
 }
 
 /// Why a catalog pool excluded an offering (D35's one-line vocabulary).
@@ -652,6 +781,12 @@ pub enum PoolReason {
     Unpriced,
     BelowMinQuality,
     AboveMaxPrice,
+    /// The combo requires reasoning and this model does not report it (D66).
+    NoReasoning,
+    /// The model does not accept every effort the combo requires (D66).
+    EffortUnsupported,
+    /// The model's context window is smaller than the combo requires (D66).
+    ContextTooSmall,
 }
 
 impl PoolReason {
@@ -669,6 +804,9 @@ impl PoolReason {
             Self::Unpriced => "unpriced",
             Self::BelowMinQuality => "below_min_quality",
             Self::AboveMaxPrice => "above_max_price",
+            Self::NoReasoning => "no_reasoning",
+            Self::EffortUnsupported => "effort_unsupported",
+            Self::ContextTooSmall => "context_too_small",
         }
     }
 }
@@ -779,6 +917,14 @@ fn pool_exclusion(item: &PoolItem, constraints: &PoolConstraints) -> Option<(Poo
             "the offering or its provider is disabled".to_string(),
         ));
     }
+    // An offering with no credential can never serve a call, so describing it
+    // would advertise a member that always fails.
+    if !signal.has_credential {
+        return Some((
+            PoolReason::NoCredential,
+            "no usable credential for the provider".to_string(),
+        ));
+    }
     if !signal.granted {
         return Some((
             PoolReason::NoAccess,
@@ -827,6 +973,60 @@ fn pool_exclusion(item: &PoolItem, constraints: &PoolConstraints) -> Option<(Poo
                 mix.per_m
             ),
         ));
+    }
+    if let Some(smallest) = constraints.min_context_length {
+        match item.context_length {
+            Some(context) if context >= smallest => {}
+            Some(context) => {
+                return Some((
+                    PoolReason::ContextTooSmall,
+                    format!("context window {context} is below the required {smallest}"),
+                ));
+            }
+            None => {
+                return Some((
+                    PoolReason::ContextTooSmall,
+                    format!("context window is unknown; the combo requires at least {smallest}"),
+                ));
+            }
+        }
+    }
+    if constraints.require_reasoning == Some(true) {
+        let supported = item
+            .reasoning
+            .as_ref()
+            .is_some_and(|reasoning| reasoning.supported);
+        if !supported {
+            return Some((
+                PoolReason::NoReasoning,
+                "the model does not report reasoning support".to_string(),
+            ));
+        }
+    }
+    if let Some(required) = &constraints.required_efforts {
+        // A model that states no labels does not qualify: unknown is never
+        // taken for yes.
+        let stated = item
+            .reasoning
+            .as_ref()
+            .map(|reasoning| reasoning.efforts.as_slice())
+            .unwrap_or_default();
+        if let Some(missing) = required
+            .iter()
+            .find(|label| !stated.iter().any(|stated| stated == *label))
+        {
+            return Some((
+                PoolReason::EffortUnsupported,
+                format!(
+                    "the model does not accept reasoning_effort {missing:?} (accepts: {})",
+                    if stated.is_empty() {
+                        "none stated".to_string()
+                    } else {
+                        stated.join(", ")
+                    }
+                ),
+            ));
+        }
     }
     None
 }
@@ -1143,8 +1343,9 @@ pub async fn create(
            (id, name, strategy, weights_json, members_json, enabled, rr_cursor, \
             pool, min_quality, max_mix_price_per_m, mix_profile, \
             stickiness_enabled, stickiness_ttl_seconds, stickiness_key_source, \
+            require_reasoning, required_efforts_json, min_context_length, default_effort, \
             created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&validated.name)
@@ -1159,6 +1360,10 @@ pub async fn create(
     .bind(i64::from(validated.stickiness_enabled))
     .bind(validated.stickiness_ttl_seconds)
     .bind(validated.stickiness_key_source.as_str())
+    .bind(validated.require_reasoning.map(i64::from))
+    .bind(efforts_json(validated.required_efforts.as_deref()))
+    .bind(validated.min_context_length)
+    .bind(&validated.default_effort)
     .bind(&now)
     .bind(&now)
     .execute(&mut *tx)
@@ -1188,6 +1393,10 @@ pub async fn create(
         pool: validated.pool,
         min_quality: validated.min_quality,
         max_mix_price_per_m: validated.max_mix_price_per_m,
+        require_reasoning: validated.require_reasoning,
+        required_efforts: validated.required_efforts,
+        min_context_length: validated.min_context_length,
+        default_effort: validated.default_effort,
         members: validated.members,
         enabled: validated.enabled,
         rr_cursor: 0,
@@ -1197,65 +1406,59 @@ pub async fn create(
     })
 }
 
-type ComboRow = (
-    String,
-    String,
-    String,
-    Option<String>,
-    String,
-    i64,
-    i64,
-    String,
-    Option<f64>,
-    Option<f64>,
-    Option<String>,
-    i64,
-    i64,
-    String,
-);
+#[derive(Debug, sqlx::FromRow)]
+struct ComboRow {
+    id: String,
+    name: String,
+    strategy: String,
+    weights_json: Option<String>,
+    members_json: String,
+    enabled: i64,
+    rr_cursor: i64,
+    pool: String,
+    min_quality: Option<f64>,
+    max_mix_price_per_m: Option<f64>,
+    mix_profile: Option<String>,
+    stickiness_enabled: i64,
+    stickiness_ttl_seconds: i64,
+    stickiness_key_source: String,
+    require_reasoning: Option<i64>,
+    required_efforts_json: Option<String>,
+    min_context_length: Option<i64>,
+    default_effort: Option<String>,
+}
 
 const SELECT_COMBO_COLUMNS: &str = "id, name, strategy, weights_json, members_json, enabled, \
      rr_cursor, pool, min_quality, max_mix_price_per_m, mix_profile, stickiness_enabled, \
-     stickiness_ttl_seconds, stickiness_key_source";
+     stickiness_ttl_seconds, stickiness_key_source, require_reasoning, required_efforts_json, \
+     min_context_length, default_effort";
 
 /// Parses one combo row (storage shape → [`Combo`]).
 fn parse_row(row: ComboRow) -> Result<Combo, ComboError> {
-    let (
-        id,
-        name,
-        strategy,
-        weights_json,
-        members_json,
-        enabled,
-        rr_cursor,
-        pool,
-        min_quality,
-        max_mix_price_per_m,
-        mix_profile,
-        stickiness_enabled,
-        stickiness_ttl_seconds,
-        stickiness_key_source,
-    ) = row;
-    let strategy = Strategy::parse(&strategy)?;
-    let pool = Pool::parse(&pool)?;
-    let (weights, preset) = Weights::from_json(weights_json.as_deref())?;
-    let members = parse_members(&members_json)?;
+    let strategy = Strategy::parse(&row.strategy)?;
+    let pool = Pool::parse(&row.pool)?;
+    let (weights, preset) = Weights::from_json(row.weights_json.as_deref())?;
+    let members = parse_members(&row.members_json)?;
     Ok(Combo {
-        id,
-        name,
+        id: row.id,
+        name: row.name,
         strategy,
         weights,
         preset,
-        mix_profile,
+        mix_profile: row.mix_profile,
         pool,
-        min_quality,
-        max_mix_price_per_m,
+        min_quality: row.min_quality,
+        max_mix_price_per_m: row.max_mix_price_per_m,
+        require_reasoning: row.require_reasoning.map(|value| value == 1),
+        required_efforts: parse_efforts(row.required_efforts_json.as_deref()),
+        min_context_length: row.min_context_length,
+        default_effort: row.default_effort,
         members,
-        enabled: enabled == 1,
-        rr_cursor,
-        stickiness_enabled: stickiness_enabled == 1,
-        stickiness_ttl_seconds,
-        stickiness_key_source: KeySource::parse(&stickiness_key_source)?,
+        enabled: row.enabled == 1,
+        rr_cursor: row.rr_cursor,
+        stickiness_enabled: row.stickiness_enabled == 1,
+        stickiness_ttl_seconds: row.stickiness_ttl_seconds,
+        stickiness_key_source: KeySource::parse(&row.stickiness_key_source)?,
     })
 }
 
@@ -1304,7 +1507,8 @@ pub async fn update(
         "UPDATE combo_models SET strategy = ?, weights_json = ?, members_json = ?, \
          enabled = ?, pool = ?, min_quality = ?, max_mix_price_per_m = ?, mix_profile = ?, \
          stickiness_enabled = ?, stickiness_ttl_seconds = ?, stickiness_key_source = ?, \
-         updated_at = ? WHERE id = ?",
+         require_reasoning = ?, required_efforts_json = ?, min_context_length = ?, \
+         default_effort = ?, updated_at = ? WHERE id = ?",
     )
     .bind(validated.strategy.as_str())
     .bind(&validated.weights_raw)
@@ -1317,6 +1521,10 @@ pub async fn update(
     .bind(i64::from(validated.stickiness_enabled))
     .bind(validated.stickiness_ttl_seconds)
     .bind(validated.stickiness_key_source.as_str())
+    .bind(validated.require_reasoning.map(i64::from))
+    .bind(efforts_json(validated.required_efforts.as_deref()))
+    .bind(validated.min_context_length)
+    .bind(&validated.default_effort)
     .bind(catalog::now_ts())
     .bind(id)
     .execute(&mut *tx)
@@ -1346,6 +1554,10 @@ pub async fn update(
         pool: validated.pool,
         min_quality: validated.min_quality,
         max_mix_price_per_m: validated.max_mix_price_per_m,
+        require_reasoning: validated.require_reasoning,
+        required_efforts: validated.required_efforts,
+        min_context_length: validated.min_context_length,
+        default_effort: validated.default_effort,
         members: validated.members,
         enabled: validated.enabled,
         rr_cursor: current.rr_cursor,
@@ -1414,87 +1626,231 @@ pub async fn advance_cursor(pool: &SqlitePool, combo_id: &str) -> Result<i64, Co
 #[derive(Debug)]
 pub struct ComboV1Entry {
     pub model: catalog::V1Model,
-    /// Where the candidates come from (D35).
-    pub pool: Pool,
-    /// `(model_id, offering_id)` of every member that still exists. Empty for
-    /// [`Pool::All`], whose candidates are the whole catalog.
+    /// `(model_id, offering_id)` of the members the combo would really choose
+    /// from: the stored members for a [`Pool::Members`] combo (every one that
+    /// still exists), the effective catalog candidates for a [`Pool::All`] one.
+    /// The route filters these against the caller's grants.
     pub members: Vec<(String, String)>,
 }
 
 /// One member offering as joined for the `GET /v1/models` combo entry: the
-/// row ids access control needs plus the effective context and enabled flags
-/// that decide whether it may lower the advertised combo context.
+/// row ids access control needs plus the effective context, modalities, and
+/// reasoning metadata that decide what the combo advertises.
 #[derive(Debug, sqlx::FromRow)]
 struct ComboMemberRow {
     offering_id: String,
     model_id: String,
     context_override: Option<i64>,
     context_length: Option<i64>,
+    modalities_input: Option<String>,
+    modalities_output: Option<String>,
     offering_enabled: i64,
     provider_enabled: i64,
     model_enabled: i64,
 }
 
-/// The enabled combos as advertised by `GET /v1/models`: one `combo:<name>`
-/// entry per enabled combo. `context_length` is the minimum effective context
-/// (the offering override wins over the model value, like [`catalog::V1Model`])
-/// over the combo's **eligible** members — an enabled offering, provider, and
-/// model — so a client sizes its prompt for the smallest window it may be
-/// routed to; members with an unknown context are ignored, and when none is
-/// known the field stays null. `max_output_tokens` and price are null — they
-/// vary per member and the chat pipeline checks them per candidate. A
-/// [`Pool::All`] combo has no explicit members, so its context stays null; it
-/// is advertised with an empty `members` list and the route decides its
-/// visibility against the caller's catalog-wide access. Failure mode:
-/// [`ComboError`].
-pub async fn list_v1_entries(pool: &SqlitePool) -> Result<Vec<ComboV1Entry>, ComboError> {
+/// One `combo:<name>` entry per enabled combo: the `combo:<name>` id, the
+/// name, and the traits of the members listed in [`ComboV1Entry::members`].
+///
+/// A combo's member list comes from `effective`: the `(model_id,
+/// offering_id)` pairs it would really choose from right now, resolved by the
+/// caller through the same engine the router and the preview use. `None` falls
+/// back to the raw stored members (or the whole routable catalog), which is
+/// what a caller without the routing inputs gets.
+///
+/// A described combo reports the traits every one of *those* members shares,
+/// so a constraint such as `min_quality` cannot hide a capability of the one
+/// member the combo would actually route to. Failure mode: [`ComboError`].
+pub async fn list_v1_entries_with<F>(
+    pool: &SqlitePool,
+    effective: F,
+) -> Result<Vec<ComboV1Entry>, ComboError>
+where
+    F: for<'a> Fn(
+        &'a Combo,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<Vec<(String, String)>>> + Send + 'a>,
+    >,
+{
     let mut entries = Vec::new();
     for combo in list(pool).await? {
         if !combo.enabled {
             continue;
         }
-        let mut members = Vec::with_capacity(combo.members.len());
+        let resolved = effective(&combo).await;
+        let described: Vec<(String, String)> = match &resolved {
+            Some(members) => members.clone(),
+            None if combo.pool == Pool::All => every_routable_offering(pool).await?,
+            None => combo
+                .members
+                .iter()
+                .map(|member| (String::new(), member.offering_id.clone()))
+                .collect(),
+        };
+        let mut described_members = Vec::with_capacity(described.len());
         let mut min_context: Option<i64> = None;
-        for member in &combo.members {
-            let row: Option<ComboMemberRow> = sqlx::query_as(
-                "SELECT o.id AS offering_id, o.model_id, o.context_override, m.context_length, \
-                        o.enabled AS offering_enabled, pr.enabled AS provider_enabled, \
-                        m.enabled AS model_enabled \
-                 FROM offerings o \
-                 JOIN models m ON m.id = o.model_id \
-                 JOIN providers pr ON pr.id = o.provider_id \
-                 WHERE o.id = ?",
-            )
-            .bind(&member.offering_id)
-            .fetch_optional(pool)
-            .await?;
-            let Some(row) = row else {
+        let mut per_member: Vec<(Vec<String>, Vec<String>, Option<catalog::V1Reasoning>)> =
+            Vec::new();
+        let offering_ids: Vec<String> = described
+            .iter()
+            .map(|(_, offering_id)| offering_id.clone())
+            .collect();
+        // D67: the reasoning facts come from each offering's own claims.
+        let mut reasoning_by_offering =
+            catalog::capabilities::reasoning_for_offerings(pool, &offering_ids).await?;
+        for (_, offering_id) in &described {
+            let Some(row) = member_row(pool, offering_id).await? else {
                 continue;
             };
-            members.push((row.model_id.clone(), row.offering_id.clone()));
+            described_members.push((row.model_id.clone(), row.offering_id.clone()));
             let eligible =
                 row.offering_enabled == 1 && row.provider_enabled == 1 && row.model_enabled == 1;
-            if eligible && let Some(context) = row.context_override.or(row.context_length) {
+            if !eligible {
+                continue;
+            }
+            if let Some(context) = row.context_override.or(row.context_length)
+                && combo.pool != Pool::All
+            {
                 min_context = Some(min_context.map_or(context, |current| current.min(context)));
             }
+            per_member.push((
+                catalog::types::parse_modalities(row.modalities_input.as_deref())
+                    .unwrap_or_default(),
+                catalog::types::parse_modalities(row.modalities_output.as_deref())
+                    .unwrap_or_default(),
+                // The offering's own claim, or none at all. The model row is
+                // the OpenRouter sync's view and does not describe this
+                // provider (D67).
+                reasoning_by_offering.remove(&row.offering_id),
+            ));
         }
+        let (modalities, reasoning) = common_member_traits(&per_member);
+        let model = catalog::V1Model {
+            id: format!("{NAMESPACE}{}", combo.name),
+            name: combo.name.clone(),
+            context_length: min_context,
+            max_output_tokens: None,
+            modalities,
+            price: None,
+            reasoning,
+        };
         entries.push(ComboV1Entry {
-            pool: combo.pool,
-            model: catalog::V1Model {
-                id: format!("{NAMESPACE}{}", combo.name),
-                name: combo.name.clone(),
-                context_length: min_context,
-                max_output_tokens: None,
-                modalities: catalog::V1Modalities {
-                    input: Vec::new(),
-                    output: Vec::new(),
-                },
-                price: None,
-            },
-            members,
+            model,
+            members: described_members,
         });
     }
     Ok(entries)
+}
+
+/// `(model_id, offering_id)` of every offering that is routable right now —
+/// its offering, provider, and model are all enabled — sorted by offering id.
+/// A [`Pool::All`] combo draws its candidates from this set, and the route
+/// filters it against the caller's grants.
+pub async fn every_routable_offering(
+    pool: &SqlitePool,
+) -> Result<Vec<(String, String)>, ComboError> {
+    let rows: Vec<ComboMemberRow> = sqlx::query_as(
+        "SELECT o.id AS offering_id, o.model_id, o.context_override, m.context_length, \
+                m.modalities_input, m.modalities_output, \
+                o.enabled AS offering_enabled, pr.enabled AS provider_enabled, \
+                m.enabled AS model_enabled \
+         FROM offerings o \
+         JOIN models m ON m.id = o.model_id \
+         JOIN providers pr ON pr.id = o.provider_id \
+         WHERE o.enabled = 1 AND pr.enabled = 1 AND m.enabled = 1 \
+         ORDER BY o.id",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.model_id, row.offering_id))
+        .collect())
+}
+
+async fn member_row(
+    pool: &SqlitePool,
+    offering_id: &str,
+) -> Result<Option<ComboMemberRow>, ComboError> {
+    Ok(sqlx::query_as(
+        "SELECT o.id AS offering_id, o.model_id, o.context_override, m.context_length, \
+                m.modalities_input, m.modalities_output, \
+                o.enabled AS offering_enabled, pr.enabled AS provider_enabled, \
+                m.enabled AS model_enabled \
+         FROM offerings o \
+         JOIN models m ON m.id = o.model_id \
+         JOIN providers pr ON pr.id = o.provider_id \
+         WHERE o.id = ?",
+    )
+    .bind(offering_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// What a combo may advertise about its members: a modality is kept only
+/// when every eligible member declares it, and reasoning only when every
+/// member reports reasoning support (with the labels all of them accept and
+/// the default they share). Empty member lists advertise nothing.
+fn common_member_traits(
+    per_member: &[(Vec<String>, Vec<String>, Option<catalog::V1Reasoning>)],
+) -> (catalog::V1Modalities, Option<catalog::V1Reasoning>) {
+    let Some((first_input, first_output, _)) = per_member.first() else {
+        return (
+            catalog::V1Modalities {
+                input: Vec::new(),
+                output: Vec::new(),
+            },
+            None,
+        );
+    };
+    let input: Vec<String> = first_input
+        .iter()
+        .filter(|modality| {
+            per_member
+                .iter()
+                .all(|(modalities, _, _)| modalities.contains(modality))
+        })
+        .cloned()
+        .collect();
+    let output: Vec<String> = first_output
+        .iter()
+        .filter(|modality| {
+            per_member
+                .iter()
+                .all(|(_, modalities, _)| modalities.contains(modality))
+        })
+        .cloned()
+        .collect();
+
+    let reasoning: Vec<&catalog::V1Reasoning> = per_member
+        .iter()
+        .filter_map(|(_, _, reasoning)| reasoning.as_ref())
+        .collect();
+    let reasoning = if reasoning.len() != per_member.len() || reasoning.iter().any(|r| !r.supported)
+    {
+        None
+    } else {
+        let Some(first) = reasoning.first().copied() else {
+            return (catalog::V1Modalities { input, output }, None);
+        };
+        let efforts: Vec<String> = first
+            .efforts
+            .iter()
+            .filter(|effort| reasoning.iter().all(|r| r.efforts.contains(effort)))
+            .cloned()
+            .collect();
+        let default_effort = first.default_effort.clone().filter(|effort| {
+            reasoning
+                .iter()
+                .all(|r| r.default_effort.as_ref() == Some(effort))
+        });
+        Some(catalog::V1Reasoning {
+            supported: true,
+            efforts,
+            default_effort,
+        })
+    };
+    (catalog::V1Modalities { input, output }, reasoning)
 }
 
 #[cfg(test)]
@@ -1609,6 +1965,10 @@ mod tests {
             pool: None,
             min_quality: None,
             max_mix_price_per_m: None,
+            require_reasoning: None,
+            required_efforts: None,
+            min_context_length: None,
+            default_effort: None,
             mix_profile: None,
             stickiness: None,
         }
@@ -1880,6 +2240,8 @@ mod tests {
             },
             mix_price: per_m.map(mix_at),
             signal,
+            reasoning: None,
+            context_length: None,
         }
     }
 
@@ -1902,12 +2264,182 @@ mod tests {
             &PoolConstraints {
                 min_quality: Some(0.5),
                 max_mix_price_per_m: Some(1.0),
+                require_reasoning: None,
+                required_efforts: None,
+                min_context_length: None,
             },
             &Weights::default(),
         );
         assert_eq!(pool_ids(&outcome), ["at"], ">= quality and <= price");
         assert_eq!(outcome.excluded.len(), 1);
         assert_eq!(outcome.excluded[0].reason, PoolReason::BelowMinQuality);
+    }
+
+    /// A pool item that states reasoning support and a context window (D66).
+    fn capable_item(
+        id: &str,
+        reasoning: Option<catalog::V1Reasoning>,
+        context_length: Option<i64>,
+    ) -> PoolItem {
+        let mut item = pool_item(id, 0.6, Some(1.0));
+        item.reasoning = reasoning;
+        item.context_length = context_length;
+        item
+    }
+
+    fn reasoning_with(efforts: &[&str]) -> Option<catalog::V1Reasoning> {
+        Some(catalog::V1Reasoning {
+            supported: true,
+            efforts: efforts.iter().map(|label| (*label).to_string()).collect(),
+            default_effort: None,
+        })
+    }
+
+    #[test]
+    fn require_reasoning_keeps_only_models_that_report_it() {
+        let items = || {
+            vec![
+                capable_item("reasons", reasoning_with(&["off", "high"]), Some(128_000)),
+                capable_item("silent", None, Some(128_000)),
+                capable_item(
+                    "opts_out",
+                    Some(catalog::V1Reasoning {
+                        supported: false,
+                        efforts: Vec::new(),
+                        default_effort: None,
+                    }),
+                    Some(128_000),
+                ),
+            ]
+        };
+        // NULL means the filter is off: nobody is excluded.
+        let off = resolve_pool(items(), &PoolConstraints::default(), &Weights::default());
+        assert_eq!(off.ordered.len(), 3);
+        assert!(off.excluded.is_empty());
+
+        let on = resolve_pool(
+            items(),
+            &PoolConstraints {
+                require_reasoning: Some(true),
+                ..PoolConstraints::default()
+            },
+            &Weights::default(),
+        );
+        assert_eq!(pool_ids(&on), ["reasons"]);
+        assert!(
+            on.excluded
+                .iter()
+                .all(|excluded| excluded.reason == PoolReason::NoReasoning)
+        );
+
+        // Explicitly false is the same as off.
+        let explicitly_off = resolve_pool(
+            items(),
+            &PoolConstraints {
+                require_reasoning: Some(false),
+                ..PoolConstraints::default()
+            },
+            &Weights::default(),
+        );
+        assert_eq!(explicitly_off.ordered.len(), 3);
+    }
+
+    #[test]
+    fn required_efforts_needs_every_label_and_never_guesses() {
+        let items = || {
+            vec![
+                capable_item("ladder", reasoning_with(&["low", "medium", "high"]), None),
+                capable_item("minimal_only", reasoning_with(&["minimal"]), None),
+                capable_item("unstated", None, None),
+            ]
+        };
+        let wants_high = resolve_pool(
+            items(),
+            &PoolConstraints {
+                required_efforts: Some(vec!["high".to_string()]),
+                ..PoolConstraints::default()
+            },
+            &Weights::default(),
+        );
+        assert_eq!(pool_ids(&wants_high), ["ladder"]);
+        assert_eq!(
+            wants_high.excluded.len(),
+            2,
+            "a model that states no labels does not qualify"
+        );
+        assert!(
+            wants_high
+                .excluded
+                .iter()
+                .all(|excluded| excluded.reason == PoolReason::EffortUnsupported)
+        );
+
+        // Every requested label must be accepted.
+        let wants_two = resolve_pool(
+            items(),
+            &PoolConstraints {
+                required_efforts: Some(vec!["low".to_string(), "high".to_string()]),
+                ..PoolConstraints::default()
+            },
+            &Weights::default(),
+        );
+        assert_eq!(pool_ids(&wants_two), ["ladder"]);
+    }
+
+    #[test]
+    fn min_context_length_drops_small_and_unknown_windows() {
+        let items = || {
+            vec![
+                capable_item("large", None, Some(200_000)),
+                capable_item("small", None, Some(8_000)),
+                capable_item("unknown", None, None),
+            ]
+        };
+        let off = resolve_pool(items(), &PoolConstraints::default(), &Weights::default());
+        assert_eq!(off.ordered.len(), 3, "NULL means the filter is off");
+
+        let on = resolve_pool(
+            items(),
+            &PoolConstraints {
+                min_context_length: Some(128_000),
+                ..PoolConstraints::default()
+            },
+            &Weights::default(),
+        );
+        assert_eq!(pool_ids(&on), ["large"]);
+        assert!(
+            on.excluded
+                .iter()
+                .all(|excluded| excluded.reason == PoolReason::ContextTooSmall)
+        );
+    }
+
+    #[test]
+    fn the_filters_compose_and_each_has_its_own_reason() {
+        let outcome = resolve_pool(
+            vec![
+                capable_item("passes", reasoning_with(&["high"]), Some(200_000)),
+                capable_item("too_small", reasoning_with(&["high"]), Some(4_000)),
+                capable_item("no_reasoning", None, Some(200_000)),
+            ],
+            &PoolConstraints {
+                require_reasoning: Some(true),
+                required_efforts: Some(vec!["high".to_string()]),
+                min_context_length: Some(128_000),
+                ..PoolConstraints::default()
+            },
+            &Weights::default(),
+        );
+        assert_eq!(pool_ids(&outcome), ["passes"]);
+        let reasons: Vec<PoolReason> = outcome
+            .excluded
+            .iter()
+            .map(|excluded| excluded.reason)
+            .collect();
+        assert_eq!(
+            reasons,
+            [PoolReason::ContextTooSmall, PoolReason::NoReasoning]
+        );
     }
 
     #[test]
@@ -1920,6 +2452,9 @@ mod tests {
             &PoolConstraints {
                 min_quality: None,
                 max_mix_price_per_m: Some(2.0),
+                require_reasoning: None,
+                required_efforts: None,
+                min_context_length: None,
             },
             &Weights::default(),
         );
@@ -1934,6 +2469,9 @@ mod tests {
             &PoolConstraints {
                 min_quality: Some(0.5),
                 max_mix_price_per_m: None,
+                require_reasoning: None,
+                required_efforts: None,
+                min_context_length: None,
             },
             &Weights::default(),
         );
@@ -1954,6 +2492,9 @@ mod tests {
             &PoolConstraints {
                 min_quality: Some(0.5),
                 max_mix_price_per_m: None,
+                require_reasoning: None,
+                required_efforts: None,
+                min_context_length: None,
             },
             &Weights::default(),
         );
@@ -1988,6 +2529,9 @@ mod tests {
         let constraints = PoolConstraints {
             min_quality: Some(0.3),
             max_mix_price_per_m: Some(5.0),
+            require_reasoning: None,
+            required_efforts: None,
+            min_context_length: None,
         };
         let build = |reverse: bool| {
             let mut items = vec![

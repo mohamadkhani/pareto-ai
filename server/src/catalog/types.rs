@@ -433,6 +433,20 @@ impl From<&PriceRow> for PriceView {
     }
 }
 
+/// The capability claim one offering advertises (D67). `reasoning` is null
+/// when no source states anything: unknown, not "cannot reason".
+#[derive(Debug, Serialize, ToSchema)]
+pub struct OfferingCapabilitiesView {
+    pub offering_id: String,
+    pub reasoning: Option<V1Reasoning>,
+}
+
+/// The admin's claim for one offering. `reasoning: null` clears it.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct OfferingCapabilitiesInput {
+    pub reasoning: Option<V1Reasoning>,
+}
+
 /// One enabled offering as advertised by `GET /v1/models`.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct V1Model {
@@ -448,6 +462,26 @@ pub struct V1Model {
     /// Absent when the offering has no priced row yet; unknown components
     /// inside are null and never 0.
     pub price: Option<V1Price>,
+    /// Null when nothing is known about the model's reasoning support; never
+    /// an empty `efforts` list for a model whose labels are unknown.
+    pub reasoning: Option<V1Reasoning>,
+}
+
+/// The reasoning metadata a model advertises on `GET /v1/models`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct V1Reasoning {
+    /// True when the model can produce reasoning tokens (or exposes an
+    /// effort parameter the gateway forwards).
+    pub supported: bool,
+    /// The effort labels the model accepts, when the source stated them.
+    /// `off` marks "do not reason" (`reasoning_effort: "none"` or
+    /// `reasoning.exclude: true`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    /// The label the model uses when a request names none, when the source
+    /// stated it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -886,5 +920,16 @@ mod tests {
             "no cipher material: {printed}"
         );
         assert!(!printed.contains(HEADER_VALUE), "{printed}");
+    }
+
+    #[test]
+    fn empty_reasoning_lists_are_not_serialized() {
+        let text = serde_json::to_string(&V1Reasoning {
+            supported: true,
+            efforts: Vec::new(),
+            default_effort: None,
+        })
+        .expect("serialize");
+        assert_eq!(text, r#"{"supported":true}"#);
     }
 }

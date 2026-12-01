@@ -248,6 +248,7 @@ pub(crate) async fn discover_models_with_timeout(
                 modalities_output: None,
                 context_length: None,
                 max_output_tokens: None,
+                supported_parameters: None,
             })
             .collect();
     }
@@ -471,7 +472,10 @@ async fn apply(
             }
         };
 
-        match existing {
+        let resolved_offering = existing
+            .as_ref()
+            .map(|(offering_id, _)| offering_id.to_string());
+        let inserted_offering = match existing {
             Some((offering_id, existing_model_id)) if existing_model_id != model_id => {
                 // The only offering field discovery owns: keep overrides,
                 // headers, enabled, and prices exactly as configured.
@@ -482,15 +486,20 @@ async fn apply(
                     .execute(&mut *tx)
                     .await?;
                 summary.updated_offerings += 1;
+                None
             }
-            Some(_) => summary.unchanged += 1,
+            Some(_) => {
+                summary.unchanged += 1;
+                None
+            }
             None => {
+                let new_offering_id = uuid::Uuid::new_v4().to_string();
                 sqlx::query(
                     "INSERT INTO offerings \
                        (id, provider_id, model_id, upstream_model_id, enabled, created_at, updated_at) \
                      VALUES (?, ?, ?, ?, 1, ?, ?)",
                 )
-                .bind(uuid::Uuid::new_v4().to_string())
+                .bind(&new_offering_id)
                 .bind(provider_id)
                 .bind(&model_id)
                 .bind(upstream_id)
@@ -505,7 +514,17 @@ async fn apply(
                     )
                 })?;
                 summary.created_offerings += 1;
+                Some(new_offering_id)
             }
+        };
+
+        // D67: what this provider just said about the entry is a claim about
+        // *its* offering. A provider that lists no parameters stores nothing.
+        if let Some(offering_id) = resolved_offering.or(inserted_offering) {
+            let declared = super::capabilities::declared_from_params(Some(
+                &serde_json::json!({ "supported_parameters": entry.supported_parameters }),
+            ));
+            super::capabilities::replace_declared(&mut tx, &offering_id, declared.as_ref()).await?;
         }
     }
 

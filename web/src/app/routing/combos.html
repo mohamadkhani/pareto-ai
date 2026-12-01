@@ -206,6 +206,71 @@
           }
         </ui-tabs>
 
+        <!-- Capability filters (D66). They apply to both pool kinds, so they
+             sit outside the pool tabs. Every one is off unless the operator
+             sets it, and off means it excludes nobody. -->
+        <section class="form-section">
+          <header class="section-head">
+            <h3>Capability filters</h3>
+            <p class="section-hint">
+              Narrow the members by what they can do. Nothing is filtered until you set it.
+            </p>
+          </header>
+
+          <ui-switch
+            [checked]="draft().requireReasoning"
+            label="Require reasoning support"
+            (checkedChange)="setRequireReasoning($event)"
+          />
+
+          <ui-field
+            label="Required effort labels"
+            controlId="combo-required-efforts"
+            hint="A member must accept every label you check. Members that never stated their labels do not qualify."
+          >
+            <div class="effort-row">
+              @for (label of effortLabels; track label) {
+                <ui-checkbox
+                  [label]="label"
+                  [checked]="draft().requiredEfforts.includes(label)"
+                  (checkedChange)="toggleRequiredEffort(label, $event)"
+                />
+              }
+            </div>
+          </ui-field>
+
+          @if (capabilityError()) {
+            <p class="field-error" role="alert">{{ capabilityError() }}</p>
+          }
+          <div class="constraint-grid">
+            <ui-field
+              label="Minimum context window (tokens)"
+              controlId="combo-min-context"
+              hint="Blank means no floor. Members whose window is unknown do not qualify."
+            >
+              <ui-input
+                type="number"
+                inputmode="numeric"
+                [value]="draft().minContextLength"
+                placeholder="unconstrained"
+                (valueChange)="setMinContextLength($event)"
+              />
+            </ui-field>
+            <ui-field
+              label="Default effort"
+              controlId="combo-default-effort"
+              hint="Sent when the caller names no reasoning effort. Blank leaves the request alone."
+            >
+              <ui-select [value]="draft().defaultEffort" (valueChange)="setDefaultEffort($event)">
+                <option value="">Leave the request unchanged</option>
+                @for (label of effortLabels; track label) {
+                  <option [value]="label">{{ label }}</option>
+                }
+              </ui-select>
+            </ui-field>
+          </div>
+        </section>
+
         <ui-field
           label="Mix profile"
           controlId="combo-mix-profile"

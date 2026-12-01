@@ -302,7 +302,7 @@ struct Credential {
 
 /// One offering with everything needed to serve a request from it.
 #[derive(Debug)]
-struct Candidate {
+pub(crate) struct Candidate {
     offering_id: String,
     model_id: String,
     canonical_name: String,
@@ -1517,6 +1517,15 @@ pub async fn execute(
                 if combo.pool == combos::Pool::All {
                     // D35: resolve the whole catalog with the combo's
                     // constraints through the same engine the preview uses.
+                    let offering_ids: Vec<String> = candidates
+                        .iter()
+                        .map(|candidate| candidate.offering_id.clone())
+                        .collect();
+                    // D67: capability facts belong to the offering.
+                    let mut reasoning_by_offering =
+                        catalog::capabilities::reasoning_for_offerings(&state.pool, &offering_ids)
+                            .await
+                            .unwrap_or_default();
                     let items: Vec<combos::PoolItem> = candidates
                         .iter()
                         .map(|candidate| {
@@ -1554,6 +1563,8 @@ pub async fn execute(
                                     .and_then(Option::as_ref)
                                     .cloned(),
                                 signal,
+                                reasoning: reasoning_by_offering.remove(&candidate.offering_id),
+                                context_length: candidate.context_length,
                             }
                         })
                         .collect();
@@ -1827,8 +1838,22 @@ pub async fn execute(
             ));
             continue;
         }
+        // D66: a combo may set the effort a client that names none gets, so
+        // its `required_efforts` filter describes what is actually sent.
+        let mut extra = parsed.extra.clone();
+        if let Some(effort) = combo
+            .as_ref()
+            .and_then(|combo| combo.default_effort.as_deref())
+            && !extra.contains_key("reasoning_effort")
+            && !extra.contains_key("reasoning")
+        {
+            extra.insert(
+                "reasoning_effort".to_string(),
+                serde_json::Value::String(effort.to_string()),
+            );
+        }
         let body = crate::upstream::build_body(
-            &parsed.extra,
+            &extra,
             &parsed.messages,
             &candidate.upstream_model_id,
             parsed.stream,
@@ -2041,6 +2066,16 @@ pub async fn execute(
         bytes_in,
         input_chars,
         has_request_body: bytes_in > 0,
+        requested_effort: parsed
+            .extra
+            .get("reasoning_effort")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_ascii_lowercase)
+            .or_else(|| {
+                combo
+                    .as_ref()
+                    .and_then(|combo| combo.default_effort.clone())
+            }),
         sticky: sticky_run,
         prices,
     };
@@ -2139,6 +2174,9 @@ struct Plan {
     /// Message-text characters, the input estimator's base (review M1).
     input_chars: usize,
     has_request_body: bool,
+    /// The effort the request carried (client-sent, or the combo's default
+    /// injected into the body), for capability observation (D67).
+    requested_effort: Option<String>,
     sticky: Option<StickyRun>,
     /// Price rows resolved before dispatch, by offering id.
     prices: HashMap<String, Option<catalog::PriceRow>>,
@@ -2219,6 +2257,93 @@ fn last_result(
     }
 }
 
+/// One offering ready for a combo's pool resolution: the routing signal plus
+/// the resolved quality and mix price the constraints are checked against.
+///
+/// Shared by the preview endpoint and `GET /v1/models`, so the combo a client
+/// is told about is the combo the router would actually pick from.
+pub(crate) async fn pool_items(
+    state: &AppState,
+    combo: &combos::Combo,
+    candidates: &[crate::chat::Candidate],
+    mix_profile: &mix::MixProfile,
+) -> Vec<combos::PoolItem> {
+    let mut model_ids: Vec<String> = candidates
+        .iter()
+        .map(|candidate| candidate.model_id.clone())
+        .collect();
+    model_ids.sort();
+    model_ids.dedup();
+    let quality = match benchmarks::quality_for_models(&state.pool, &model_ids).await {
+        Ok(quality) => quality,
+        Err(e) => {
+            tracing::error!(error = %e, "loading model quality failed");
+            HashMap::new()
+        }
+    };
+    let member_weights: HashMap<&str, f64> = combo
+        .members
+        .iter()
+        .map(|member| (member.offering_id.as_str(), member.weight))
+        .collect();
+
+    let offering_ids: Vec<String> = candidates
+        .iter()
+        .map(|candidate| candidate.offering_id.clone())
+        .collect();
+    // D67: capability facts belong to the offering, not the model row.
+    let mut reasoning_by_offering =
+        catalog::capabilities::reasoning_for_offerings(&state.pool, &offering_ids)
+            .await
+            .unwrap_or_default();
+
+    let mut items = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let price = catalog::get_price(&state.pool, &candidate.offering_id)
+            .await
+            .ok()
+            .flatten();
+        let mix_price = price
+            .as_ref()
+            .and_then(|price| mix::mix_price(price, mix_profile));
+        let quality_score =
+            quality
+                .get(&candidate.model_id)
+                .copied()
+                .unwrap_or(routing::QualityScore {
+                    score: 0.5,
+                    source: routing::QualitySource::ModelDefault,
+                    imputed: true,
+                });
+        let mut signal = signal_for(
+            state,
+            candidate,
+            price.as_ref(),
+            mix_price.as_ref(),
+            Some(quality_score),
+            member_weights
+                .get(candidate.offering_id.as_str())
+                .copied()
+                .unwrap_or(1.0),
+            0.0,
+            false,
+            true,
+        );
+        signal.enabled = candidate.enabled;
+        items.push(combos::PoolItem {
+            offering_id: candidate.offering_id.clone(),
+            model: candidate.canonical_name.clone(),
+            provider: candidate.provider_name.clone(),
+            quality: quality_score,
+            mix_price,
+            signal,
+            reasoning: reasoning_by_offering.remove(&candidate.offering_id),
+            context_length: candidate.context_length,
+        });
+    }
+    items
+}
+
 async fn runner(
     state: AppState,
     meta: RequestMeta,
@@ -2236,6 +2361,7 @@ async fn runner(
         bytes_in,
         input_chars,
         has_request_body,
+        requested_effort,
         sticky,
         prices,
     } = plan;
@@ -2315,6 +2441,7 @@ async fn runner(
             bytes_out: result.bytes_out,
             bytes_in,
             input_chars,
+            requested_effort,
             has_request_body,
             prices,
         },
@@ -3476,6 +3603,9 @@ struct Settlement {
     output_chars: usize,
     /// Message-text characters sent, for estimation (review M1).
     input_chars: usize,
+    /// The `reasoning_effort` the caller sent (or the combo's default applied
+    /// to the request), when there was one (D67).
+    requested_effort: Option<String>,
     /// A request was actually sent upstream (an attempt opened its stream);
     /// only then may tokens be estimated (review M3).
     sent: bool,
@@ -3511,6 +3641,7 @@ impl Settlement {
             usage: None,
             output_chars: 0,
             input_chars: 0,
+            requested_effort: None,
             sent: false,
             status: failure.status.as_u16() as i64,
             error_class: Some(failure.code),
@@ -3538,6 +3669,27 @@ impl Settlement {
             ..Self::rejected(meta, started, bytes_in, failure)
         }
     }
+}
+
+/// Records that `offering_id` served a request asking for `effort` and
+/// answered with reasoning tokens. A failure here is logged, not propagated
+/// as a request failure: the ledger write is what the caller depends on.
+async fn observation(
+    tx: &mut sqlx::SqliteConnection,
+    request_id: &str,
+    offering_id: &str,
+    effort: &str,
+) -> Result<(), sqlx::Error> {
+    if let Err(e) = catalog::capabilities::observe_effort(&mut *tx, offering_id, effort).await {
+        tracing::warn!(
+            error = %e,
+            request_id,
+            offering_id,
+            effort,
+            "recording an observed reasoning effort failed"
+        );
+    }
+    Ok(())
 }
 
 /// The token counts to store: upstream `usage` when present, else the `chars/4`
@@ -3765,19 +3917,40 @@ async fn settle(state: &AppState, settlement: &Settlement) {
     )
     .await;
 
+    // D67: a request that asked for an effort and came back with reasoning is
+    // positive evidence about that offering, stored with the ledger so a
+    // rollback never leaves a claim behind. Only additions, never removals.
+    let observed_result = match (
+        &settlement.requested_effort,
+        &settlement.offering_id,
+        settlement.status,
+    ) {
+        (Some(effort), Some(offering_id), 200)
+            if usage
+                .as_ref()
+                .and_then(|usage| usage.reasoning_tokens)
+                .is_some_and(|tokens| tokens > 0) =>
+        {
+            observation(&mut tx, &settlement.meta.request_id, offering_id, effort).await
+        }
+        _ => Ok(()),
+    };
+
     let outcome = match (
         usage_result,
         log_result,
         reserve_result,
         rollup_result,
         telemetry_result,
+        observed_result,
     ) {
-        (Ok(_), Ok(_), Ok(_), Ok(_), Ok(_)) => tx.commit().await.map(|_| ()),
-        (Err(e), _, _, _, _)
-        | (_, Err(e), _, _, _)
-        | (_, _, Err(e), _, _)
-        | (_, _, _, Err(e), _)
-        | (_, _, _, _, Err(e)) => Err(e),
+        (Ok(_), Ok(_), Ok(_), Ok(_), Ok(_), Ok(_)) => tx.commit().await.map(|_| ()),
+        (Err(e), _, _, _, _, _)
+        | (_, Err(e), _, _, _, _)
+        | (_, _, Err(e), _, _, _)
+        | (_, _, _, Err(e), _, _)
+        | (_, _, _, _, Err(e), _)
+        | (_, _, _, _, _, Err(e)) => Err(e),
     };
     if let Err(e) = outcome {
         tracing::error!(
@@ -3785,6 +3958,81 @@ async fn settle(state: &AppState, settlement: &Settlement) {
             request_id = %settlement.meta.request_id,
             "usage accounting write failed"
         );
+    }
+}
+
+/// The offerings a saved combo would actually choose from right now: the same
+/// catalog, the same member resolution, and the same [`combos::resolve_pool`]
+/// constraints the preview and the runtime `weighted` path use. `GET
+/// /v1/models` describes its combo entries from this, so a client is never
+/// told about a capability only an ineligible member has — and never has a
+/// capability hidden because some excluded member lacks it.
+///
+/// Returns `(model_id, offering_id)` pairs of the surviving candidates.
+/// Failure mode: `500 internal` on database errors.
+pub(crate) async fn combo_effective_members(
+    state: &AppState,
+    combo: &combos::Combo,
+) -> Result<Vec<(String, String)>, ChatFailure> {
+    let now = crate::catalog::now_ts();
+    let candidates = match combo.pool {
+        combos::Pool::All => resolve_pool_candidates(state, &now).await?,
+        combos::Pool::Members => resolve_members(&state.pool, &state.breaker, combo, &now).await?,
+    };
+    let mix_profile = resolve_combo_mix_profile(state, combo).await;
+    let items = pool_items(state, combo, &candidates, &mix_profile).await;
+    let constraints = match combo.pool {
+        combos::Pool::All => combos::PoolConstraints::of(combo),
+        combos::Pool::Members => combos::PoolConstraints::default(),
+    };
+    let outcome = combos::resolve_pool(items, &constraints, &combo.weights);
+    let mut members: Vec<(String, String)> = outcome
+        .ordered
+        .into_iter()
+        .map(|scored| {
+            let offering_id = scored.item.offering_id;
+            (offering_id.clone(), offering_id)
+        })
+        .collect();
+    // `PoolItem` carries the canonical model name, not the id; map it back
+    // through the candidates so callers get the row ids access control needs.
+    let by_offering: HashMap<&str, &str> = candidates
+        .iter()
+        .map(|candidate| (candidate.offering_id.as_str(), candidate.model_id.as_str()))
+        .collect();
+    for (model_id, offering_id) in &mut members {
+        if let Some(found) = by_offering.get(offering_id.as_str()) {
+            *model_id = (*found).to_string();
+        }
+    }
+    Ok(members)
+}
+
+/// The token-mix profile a saved combo prices against: its own selector when
+/// that resolves, else the resolved default. Failures log and fall back, so a
+/// missing profile never fails a listing.
+async fn resolve_combo_mix_profile(state: &AppState, combo: &combos::Combo) -> mix::MixProfile {
+    let default_mix = match state
+        .mix_profiles
+        .resolve_default(&state.pool, state.config.token_mix_profile.as_deref())
+        .await
+    {
+        Ok(profile) => profile,
+        Err(e) => {
+            tracing::error!(error = %e, "resolving the default mix profile failed");
+            mix::code_agent_profile()
+        }
+    };
+    match combo.mix_profile.as_deref() {
+        Some(selector) => match state
+            .mix_profiles
+            .resolve_selector(&state.pool, selector)
+            .await
+        {
+            Ok(Some(profile)) => profile,
+            Ok(None) | Err(_) => default_mix,
+        },
+        None => default_mix,
     }
 }
 
@@ -3805,90 +4053,9 @@ pub(crate) async fn preview_combo(
         combos::Pool::Members => resolve_members(&state.pool, &state.breaker, combo, &now).await?,
     };
 
-    let default_mix = match state
-        .mix_profiles
-        .resolve_default(&state.pool, state.config.token_mix_profile.as_deref())
-        .await
-    {
-        Ok(profile) => profile,
-        Err(e) => {
-            tracing::error!(error = %e, "resolving the default mix profile failed");
-            mix::code_agent_profile()
-        }
-    };
-    let mix_profile = match combo.mix_profile.as_deref() {
-        Some(selector) => match state
-            .mix_profiles
-            .resolve_selector(&state.pool, selector)
-            .await
-        {
-            Ok(Some(profile)) => profile,
-            Ok(None) | Err(_) => default_mix,
-        },
-        None => default_mix,
-    };
+    let mix_profile = resolve_combo_mix_profile(state, combo).await;
 
-    let mut model_ids: Vec<String> = candidates
-        .iter()
-        .map(|candidate| candidate.model_id.clone())
-        .collect();
-    model_ids.sort();
-    model_ids.dedup();
-    let quality = match benchmarks::quality_for_models(&state.pool, &model_ids).await {
-        Ok(quality) => quality,
-        Err(e) => {
-            tracing::error!(error = %e, "loading model quality failed");
-            HashMap::new()
-        }
-    };
-    let member_weights: HashMap<&str, f64> = combo
-        .members
-        .iter()
-        .map(|member| (member.offering_id.as_str(), member.weight))
-        .collect();
-
-    let mut items = Vec::with_capacity(candidates.len());
-    for candidate in &candidates {
-        let price = catalog::get_price(&state.pool, &candidate.offering_id)
-            .await
-            .ok()
-            .flatten();
-        let mix_price = price
-            .as_ref()
-            .and_then(|price| mix::mix_price(price, &mix_profile));
-        let quality_score =
-            quality
-                .get(&candidate.model_id)
-                .copied()
-                .unwrap_or(routing::QualityScore {
-                    score: 0.5,
-                    source: routing::QualitySource::ModelDefault,
-                    imputed: true,
-                });
-        let mut signal = signal_for(
-            state,
-            candidate,
-            price.as_ref(),
-            mix_price.as_ref(),
-            Some(quality_score),
-            member_weights
-                .get(candidate.offering_id.as_str())
-                .copied()
-                .unwrap_or(1.0),
-            0.0,
-            false,
-            true,
-        );
-        signal.enabled = candidate.enabled;
-        items.push(combos::PoolItem {
-            offering_id: candidate.offering_id.clone(),
-            model: candidate.canonical_name.clone(),
-            provider: candidate.provider_name.clone(),
-            quality: quality_score,
-            mix_price,
-            signal,
-        });
-    }
+    let items = pool_items(state, combo, &candidates, &mix_profile).await;
 
     let constraints = match combo.pool {
         combos::Pool::All => combos::PoolConstraints::of(combo),
@@ -4021,6 +4188,7 @@ pub(crate) async fn settle_for_measurement(
         }),
         output_chars: 1200,
         input_chars: 3600,
+        requested_effort: None,
         sent: true,
         status: 200,
         error_class: None,
@@ -7743,6 +7911,7 @@ mod tests {
             }),
             output_chars: 0,
             input_chars: 4,
+            requested_effort: None,
             sent: true,
             status: 200,
             error_class: None,
@@ -7900,6 +8069,7 @@ mod tests {
                 usage: Some(usage.clone()),
                 output_chars: 0,
                 input_chars: 4,
+                requested_effort: None,
                 sent: true,
                 status: 200,
                 error_class: None,
@@ -8095,6 +8265,10 @@ mod tests {
                 pool: None,
                 min_quality: None,
                 max_mix_price_per_m: None,
+                require_reasoning: None,
+                required_efforts: None,
+                min_context_length: None,
+                default_effort: None,
                 mix_profile: None,
                 stickiness: None,
             },
@@ -8304,6 +8478,10 @@ mod tests {
                 pool: None,
                 min_quality: None,
                 max_mix_price_per_m: None,
+                require_reasoning: None,
+                required_efforts: None,
+                min_context_length: None,
+                default_effort: None,
                 mix_profile: None,
                 stickiness: None,
             },
@@ -9211,6 +9389,10 @@ mod tests {
                 pool: Some("all".to_string()),
                 min_quality: None,
                 max_mix_price_per_m,
+                require_reasoning: None,
+                required_efforts: None,
+                min_context_length: None,
+                default_effort: None,
                 mix_profile: None,
                 stickiness: sticky.then(|| crate::combos::StickinessInput {
                     enabled: Some(true),
