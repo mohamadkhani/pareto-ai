@@ -130,7 +130,7 @@
                   @if (statusBadge(entry); as badge) {
                     <ui-badge [tone]="badge.tone" [attr.title]="badge.title">
                       @if (isInFlight(entry)) {
-                        <ui-spinner size="sm" label="In flight" />
+                        <ui-spinner size="sm" label="" />
                       }
                       {{ badge.label }}
                     </ui-badge>

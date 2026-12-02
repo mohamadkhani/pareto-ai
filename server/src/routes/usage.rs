@@ -4,8 +4,8 @@
 //! admins (`group_by=day|user|offering`); both read the `usage_daily` rollup,
 //! which settlement keeps current and the job/command rebuild from
 //! `usage_events`. `GET /api/logs` is the admin request-log viewer: metadata
-//! only (decision D11), paginated with the same exclusive
-//! `(occurred_at, request_id)` composite cursor as `/api/audit`.
+//! only (decision D11), paginated with monotonic ULID `before_request_id` and
+//! `after_request_id` cursors on `request_id` (decision D68).
 
 use std::convert::Infallible;
 use std::time::Duration;
@@ -20,7 +20,7 @@ use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::AppState;
-use crate::auth::{AuthUser, RequireAdmin, TS_FMT};
+use crate::auth::{AuthUser, RequireAdmin};
 use crate::error::{self, ApiError, ErrorBody};
 use crate::reports::{
     self, AttemptEntry, ErrorSummaryRow, GroupBy, LiveLogEvent, LogDecisionResponse, LogFilter,
@@ -52,8 +52,6 @@ pub struct AdminUsageQuery {
 pub struct LogQuery {
     /// Maximum entries to return (1–200). Defaults to 50.
     pub limit: Option<i64>,
-    /// Legacy exclusive cursor timestamp from `next_cursor`.
-    pub before: Option<String>,
     /// Exclusive upper-bound request id (ULID): returns entries with
     /// `request_id < before_request_id`.
     pub before_request_id: Option<String>,
@@ -208,7 +206,6 @@ pub async fn usage_admin(
         ("limit" = Option<i64>, Query, description = "Maximum entries to return (1-200). Default 50."),
         ("before_request_id" = Option<String>, Query, description = "Exclusive ULID upper bound; returns entries with request_id < before_request_id."),
         ("after_request_id" = Option<String>, Query, description = "Exclusive ULID lower bound; returns entries with request_id > after_request_id."),
-        ("before" = Option<String>, Query, description = "Legacy RFC-3339 cursor timestamp."),
         ("request_id" = Option<String>, Query, description = "Exact or prefix match on request_id or client_request_id."),
         ("user" = Option<String>, Query, description = "narrow to one user id"),
         ("status" = Option<i64>, Query, description = "exact settled status, e.g. 502"),
@@ -243,16 +240,6 @@ pub async fn logs(
         );
     }
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let before = match query.before {
-        Some(raw) => {
-            let parsed = chrono::DateTime::parse_from_rfc3339(&raw).map_err(|_| {
-                ApiError::bad_request("before must be an ISO-8601 timestamp")
-                    .with_request_id(rid.clone())
-            })?;
-            Some(parsed.to_utc().format(TS_FMT).to_string())
-        }
-        None => None,
-    };
     let request_id_prefix = match query.request_id.as_deref() {
         None => None,
         Some(raw) if raw.trim().is_empty() => None,
@@ -271,35 +258,12 @@ pub async fn logs(
         offering_id: query.offering.as_deref(),
         request_id_prefix: request_id_prefix.as_deref(),
         limit,
-        before: before.as_deref(),
         before_request_id: query.before_request_id.as_deref(),
         after_request_id: query.after_request_id.as_deref(),
     };
-    let mut report = reports::list_request_logs(&state.pool, &filter)
+    let report = reports::list_request_logs_with_live(&state.pool, &state.live_logs, &filter)
         .await
         .map_err(|e| ApiError::internal("reading request logs", e).with_request_id(rid))?;
-
-    // On the newest page (`before` and `before_request_id` both absent),
-    // prepend any matching in-flight requests that have not yet settled into
-    // `request_logs`.
-    if filter.before.is_none() && filter.before_request_id.is_none() {
-        let mut in_flight: Vec<_> = state
-            .live_logs
-            .list_in_flight()
-            .into_iter()
-            .filter(|entry| filter.matches_entry(entry))
-            .filter(|entry| {
-                !report
-                    .entries
-                    .iter()
-                    .any(|settled| settled.request_id == entry.request_id)
-            })
-            .collect();
-        if !in_flight.is_empty() {
-            in_flight.extend(report.entries);
-            report.entries = in_flight;
-        }
-    }
 
     Ok(Json(report))
 }
@@ -357,6 +321,7 @@ pub async fn log_decision(
     ),
     responses(
         (status = 200, description = "SSE stream of LiveLogEvent items", content((String = "text/event-stream"))),
+        (status = 400, description = "invalid query parameters", body = ErrorBody),
         (status = 401, description = "not authenticated", body = ErrorBody),
         (status = 403, description = "not an admin", body = ErrorBody)
     )
@@ -376,15 +341,24 @@ pub async fn logs_stream(
     // Subscribe before taking the in-flight snapshot and catch-up query so no
     // transition between snapshot and live stream is missed.
     let rx = state.live_logs.subscribe();
-    let mut initial_events: Vec<LiveLogEvent> = state
+    let initial_seq = state.live_logs.current_seq();
+    let mut initial_events: Vec<Event> = state
         .live_logs
         .list_in_flight()
         .into_iter()
         .rev()
-        .map(|entry| LiveLogEvent {
-            seq: 0,
-            kind: "started",
-            entry,
+        .filter_map(|entry| {
+            let item = LiveLogEvent {
+                seq: initial_seq,
+                kind: "started",
+                entry,
+            };
+            let data = serde_json::to_string(&item).ok()?;
+            let mut ev = Event::default().event("started").data(data);
+            if initial_seq > 0 {
+                ev = ev.id(initial_seq.to_string());
+            }
+            Some(ev)
         })
         .collect();
 
@@ -401,21 +375,30 @@ pub async fn logs_stream(
         )
         .await
         .map_err(|e| ApiError::internal("catching up request logs", e).with_request_id(rid))?;
+        let truncated = catchup.next_cursor.is_some();
         // Emit caught-up entries oldest-to-newest so the client prepends them
         // in chronological order.
         for entry in catchup.entries.into_iter().rev() {
-            initial_events.push(LiveLogEvent {
-                seq: 0,
+            let item = LiveLogEvent {
+                seq: initial_seq,
                 kind: "settled",
                 entry,
-            });
+            };
+            if let Ok(data) = serde_json::to_string(&item) {
+                let mut ev = Event::default().event("settled").data(data);
+                if initial_seq > 0 {
+                    ev = ev.id(initial_seq.to_string());
+                }
+                initial_events.push(ev);
+            }
+        }
+        if truncated {
+            let data = serde_json::json!({ "skipped": MAX_LIMIT }).to_string();
+            initial_events.push(Event::default().event("lagged").data(data));
         }
     }
 
-    let initial_stream = stream::iter(initial_events).filter_map(|item| async move {
-        let data = serde_json::to_string(&item).ok()?;
-        Some(Ok(Event::default().event(item.kind).data(data)))
-    });
+    let initial_stream = stream::iter(initial_events.into_iter().map(Ok));
 
     let live_stream = stream::unfold(rx, |mut rx| async move {
         loop {

@@ -1569,21 +1569,25 @@ ULID (`server/src/ulid.rs`, stamped in `server/src/request_id.rs` via
 `MakeRequestUlid`). Request logs (`GET /api/logs`) paginate and stream around
 that ULID key:
 
-- `list_request_logs` orders by `request_id DESC` on the primary key index (with
-  secondary composite indexes added in `0025_request_logs_indexes.sql`), accepts
-  `before_request_id` for older pages, `after_request_id` for catch-up after an
-  SSE gap, and `request_id` for case-insensitive prefix or exact filtering on
-  `request_id` and `client_request_id`.
+- `list_request_logs` builds dynamic predicates with `QueryBuilder` and orders
+  by `request_id DESC` on the primary key index (with secondary composite
+  indexes added in `0025_request_logs_indexes.sql`), accepts `before_request_id`
+  for older pages, `after_request_id` for catch-up after an SSE gap, and
+  `request_id` for range-indexed prefix or exact filtering on `request_id` (and
+  escaped prefix matching on `client_request_id`).
 - `decision_json` is omitted from `GET /api/logs` and `GET /api/logs/stream`
   responses and fetched on demand through `GET /api/logs/{request_id}/decision`
-  when an operator expands a row's details.
+  when an operator expands a row's details. When an in-flight row settles while
+  its details panel is open, the console re-fetches both `decision` and
+  `attempts` because the routing decision evolves during execution (failovers,
+  credential rotation, final outcomes, and sticky pin updates).
 - `LiveLogHub` (`AppState.live_logs`) tracks in-flight requests in memory from
   the moment `chat::execute` dispatches an upstream attempt (`lifecycle =
-  "in_flight"`) until `settle` writes the durable rows (`lifecycle =
-  "settled"`), without adding SQLite writes on request start. `GET /api/logs`
-  prepends matching in-flight entries to the first page, and `GET
-  /api/logs/stream` pushes `started` and `settled` Server-Sent Events in real
-  time.
+  "in_flight"`) until `settle` finishes (`lifecycle = "settled"`), guarded by an
+  RAII `InFlightGuard` so early errors or task aborts never leak an in-flight
+  row. `list_request_logs_with_live` prepends matching in-flight entries to the
+  first page, and `GET /api/logs/stream` pushes `started` and `settled`
+  Server-Sent Events in real time.
 
 **Why:** loading 50 multi-kilobyte `decision_json` blobs on every `/api/logs`
 poll made the request log slow and heavy, while random UUID v4 primary keys
@@ -1592,7 +1596,6 @@ request_id)` cursor. Monotonic ULIDs sort chronologically as plain text, support
 short prefix filtering, and let SSE reconnects catch up with a single
 `after_request_id` bound while in-flight requests remain visible in memory.
 
-**Consequences:** existing UUID v4 rows remain readable in the database and
-legacy `before` timestamp cursors continue to work; new rows get 26-character
-ULIDs. In-flight state lives in memory only and is replaced in place when the
-`settled` event arrives.
+**Consequences:** request logs paginate exclusively by `before_request_id` /
+`after_request_id` on the ULID primary key. In-flight state lives in memory only
+and is replaced in place when the `settled` event arrives.

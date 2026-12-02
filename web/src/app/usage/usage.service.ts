@@ -138,7 +138,11 @@ export class UsageService {
    */
   streamLogs(
     onEvent: (event: LiveLogEvent) => void,
-    options: { afterRequestId?: string; onLagged?: () => void } = {},
+    options: {
+      afterRequestId?: string;
+      onLagged?: () => void;
+      onReconnect?: () => void;
+    } = {},
   ): { close(): void } {
     if (typeof EventSource === 'undefined') {
       return { close: () => undefined };
@@ -150,6 +154,13 @@ export class UsageService {
     const qs = params.toString();
     const url = qs === '' ? '/api/logs/stream' : `/api/logs/stream?${qs}`;
     const source = new EventSource(url, { withCredentials: true });
+    let openedOnce = false;
+    source.addEventListener('open', () => {
+      if (openedOnce) {
+        options.onReconnect?.();
+      }
+      openedOnce = true;
+    });
     const handle = (raw: MessageEvent<string>): void => {
       try {
         const parsed = JSON.parse(raw.data) as LiveLogEvent;

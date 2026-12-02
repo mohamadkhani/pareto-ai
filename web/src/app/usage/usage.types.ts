@@ -119,7 +119,7 @@ export interface RequestLogEntry {
   tokens_estimated: number | null;
   latency_ms: number | null;
   /** Whether the request is currently in flight or settled. */
-  lifecycle?: LogLifecycle;
+  lifecycle: LogLifecycle;
 }
 
 /** Response from `GET /api/logs/{request_id}/decision`. */
@@ -142,8 +142,6 @@ export interface LiveLogEvent {
 export interface LogCursor {
   /** Only entries with a lower ULID `request_id` are returned. */
   before_request_id: string;
-  /** Optional timestamp kept for backwards compatibility. */
-  before?: string;
 }
 
 /** One page of request logs, newest first. */

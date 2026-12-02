@@ -557,9 +557,10 @@ pub async fn usage_admin(
 // Request logs (metadata only, decision D11)
 // ---------------------------------------------------------------------------
 
+use sqlx::{QueryBuilder, Sqlite};
 use std::collections::BTreeMap;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
 
 /// Live lifecycle state of a request-log row.
@@ -643,6 +644,29 @@ pub struct LiveLogEvent {
     pub entry: RequestLogEntry,
 }
 
+/// Drop guard that ensures an in-flight request is removed from [`LiveLogHub`]
+/// even if the runner task panics or settlement fails before committing.
+pub struct InFlightGuard {
+    hub: Arc<LiveLogHub>,
+    request_id: Option<String>,
+}
+
+impl InFlightGuard {
+    /// Marks the guard as cleanly settled so `Drop` is a no-op.
+    pub fn complete(mut self, settled_entry: RequestLogEntry) {
+        self.request_id = None;
+        self.hub.record_settled(settled_entry);
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(request_id) = self.request_id.take() {
+            self.hub.abort_in_flight(&request_id);
+        }
+    }
+}
+
 /// In-memory registry of in-flight requests and broadcast channel for live
 /// request-log SSE subscribers.
 pub struct LiveLogHub {
@@ -659,11 +683,30 @@ impl Default for LiveLogHub {
 
 impl LiveLogHub {
     pub fn new() -> Self {
-        let (tx, _) = broadcast::channel(512);
+        Self::with_capacity(512)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        let (tx, _) = broadcast::channel(capacity.max(1));
         Self {
             seq: AtomicU64::new(0),
             in_flight: RwLock::new(BTreeMap::new()),
             tx,
+        }
+    }
+
+    /// Registers an in-flight request, broadcasts a `"started"` event, and
+    /// returns an [`InFlightGuard`] that guarantees cleanup on drop.
+    pub fn begin_in_flight(
+        self: &Arc<Self>,
+        entry: RequestLogEntry,
+        decision_json: Option<String>,
+    ) -> InFlightGuard {
+        let request_id = entry.request_id.clone();
+        self.record_started(entry, decision_json);
+        InFlightGuard {
+            hub: Arc::clone(self),
+            request_id: Some(request_id),
         }
     }
 
@@ -700,6 +743,37 @@ impl LiveLogHub {
         });
     }
 
+    /// Evicts a leaked in-flight request (for example when `pool.begin()` fails
+    /// or the runner task aborts) and emits a terminal `"settled"` event with
+    /// status 500 / `"internal"` so connected clients clear the spinner.
+    pub fn abort_in_flight(&self, request_id: &str) {
+        let removed = {
+            let mut guard = self.in_flight.write().unwrap_or_else(|e| e.into_inner());
+            guard.remove(request_id)
+        };
+        if let Some((mut entry, _)) = removed {
+            entry.lifecycle = LogLifecycle::Settled;
+            entry.decision_json = None;
+            if entry.status.is_none() {
+                entry.status = Some(500);
+            }
+            if entry.error_class.is_none() {
+                entry.error_class = Some("internal".to_string());
+            }
+            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let _ = self.tx.send(LiveLogEvent {
+                seq,
+                kind: "settled",
+                entry,
+            });
+        }
+    }
+
+    /// Current monotonic event sequence number.
+    pub fn current_seq(&self) -> u64 {
+        self.seq.load(Ordering::Relaxed)
+    }
+
     /// Snapshot of currently in-flight requests, newest first (by ULID
     /// `request_id DESC`).
     pub fn list_in_flight(&self) -> Vec<RequestLogEntry> {
@@ -723,15 +797,12 @@ impl LiveLogHub {
     }
 }
 
-/// The exclusive cursor of the last entry of a page.
+/// The exclusive ULID cursor of the last entry of a page.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct LogCursor {
     /// The last entry's `request_id` (ULID); the next page returns entries
     /// with `request_id < before_request_id`.
     pub before_request_id: String,
-    /// Legacy timestamp field kept optional for backwards-compatible callers.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub before: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -753,10 +824,8 @@ pub struct LogFilter<'a> {
     /// `client_request_id`.
     pub request_id_prefix: Option<&'a str>,
     pub limit: i64,
-    /// Legacy composite-cursor timestamp bound (`occurred_at < before`).
-    pub before: Option<&'a str>,
     /// Exclusive upper bound on `request_id` (`request_id < before_request_id`)
-    /// for paging backward, or tie-breaker when `before` is also set.
+    /// for paging backward.
     pub before_request_id: Option<&'a str>,
     /// Exclusive lower bound on `request_id` (`request_id > after_request_id`)
     /// for catching up newer logs after an SSE reconnect.
@@ -802,7 +871,7 @@ impl LogFilter<'_> {
                 return false;
             }
         }
-        if let (None, Some(before_id)) = (self.before, self.before_request_id)
+        if let Some(before_id) = self.before_request_id
             && entry.request_id.as_str() >= before_id
         {
             return false;
@@ -857,118 +926,17 @@ pub struct ErrorSummaryRow {
     pub last_at: String,
 }
 
-/// One page of request logs, newest first. Orders by `request_id DESC` (ULID
-/// order) when `before` is omitted, or by `(occurred_at DESC, request_id DESC)`
-/// when a legacy `before` timestamp is supplied. `decision_json` is omitted from
-/// the list query and loaded on demand via [`get_request_decision`]. Failure
-/// mode: [`sqlx::Error`].
+/// One page of request logs, newest first, ordered by monotonic ULID
+/// `request_id DESC`. Dynamic SQL predicates are emitted only for active
+/// filters so SQLite uses `PRIMARY KEY (request_id)` or the composite indexes
+/// in `0025_request_logs_indexes.sql`. `decision_json` is omitted from the
+/// list query and loaded on demand via [`get_request_decision`]. Failure mode:
+/// [`sqlx::Error`].
 pub async fn list_request_logs(
     pool: &SqlitePool,
     filter: &LogFilter<'_>,
 ) -> Result<LogListResponse, sqlx::Error> {
-    let prefix_pattern = filter
-        .request_id_prefix
-        .map(|p| format!("{}%", p.to_ascii_uppercase()));
-    let entries = if filter.before.is_some() {
-        sqlx::query_as::<_, RequestLogEntry>(
-            "SELECT l.request_id, l.client_request_id, l.occurred_at, l.method, l.path, \
-                    l.requested_model, l.resolved_offering_id, l.status, \
-                    l.error_class, l.error_detail, l.bytes_in, l.bytes_out, l.user_id, l.api_key_id, \
-                    l.credential_id, l.upstream_status, l.provider_error_code, \
-                    o.provider_id, pr.name AS provider_name, o.model_id, \
-                    m.canonical_name AS model_canonical_name, \
-                    o.upstream_model_id AS model_upstream_model_id, \
-                    c.label AS credential_name, \
-                    u.input_tokens, u.output_tokens, u.cost_usd, u.tokens_estimated, u.latency_ms \
-             FROM request_logs l \
-             LEFT JOIN usage_events u ON u.request_id = l.request_id \
-             LEFT JOIN offerings o ON o.id = l.resolved_offering_id \
-             LEFT JOIN providers pr ON pr.id = o.provider_id \
-             LEFT JOIN models m ON m.id = o.model_id \
-             LEFT JOIN provider_credentials c ON c.id = l.credential_id \
-             WHERE (?1 IS NULL OR l.user_id = ?1) \
-               AND (?5 IS NULL OR l.status = ?5) \
-               AND (?6 IS NULL OR l.error_class = ?6) \
-               AND (?7 IS NULL OR o.provider_id = ?7) \
-               AND (?8 IS NULL OR l.resolved_offering_id = ?8) \
-               AND (?9 IS NULL OR UPPER(l.request_id) LIKE ?9 OR UPPER(l.client_request_id) LIKE ?9) \
-               AND (?2 IS NULL OR l.occurred_at < ?2 \
-                    OR (?3 IS NOT NULL AND l.occurred_at = ?2 AND l.request_id < ?3)) \
-             ORDER BY l.occurred_at DESC, l.request_id DESC \
-             LIMIT ?4",
-        )
-        .bind(filter.user_id)
-        .bind(filter.before)
-        .bind(filter.before_request_id)
-        .bind(filter.limit)
-        .bind(filter.status)
-        .bind(filter.error_class)
-        .bind(filter.provider_id)
-        .bind(filter.offering_id)
-        .bind(prefix_pattern.as_deref())
-        .fetch_all(pool)
-        .await?
-    } else {
-        sqlx::query_as::<_, RequestLogEntry>(
-            "SELECT l.request_id, l.client_request_id, l.occurred_at, l.method, l.path, \
-                    l.requested_model, l.resolved_offering_id, l.status, \
-                    l.error_class, l.error_detail, l.bytes_in, l.bytes_out, l.user_id, l.api_key_id, \
-                    l.credential_id, l.upstream_status, l.provider_error_code, \
-                    o.provider_id, pr.name AS provider_name, o.model_id, \
-                    m.canonical_name AS model_canonical_name, \
-                    o.upstream_model_id AS model_upstream_model_id, \
-                    c.label AS credential_name, \
-                    u.input_tokens, u.output_tokens, u.cost_usd, u.tokens_estimated, u.latency_ms \
-             FROM request_logs l \
-             LEFT JOIN usage_events u ON u.request_id = l.request_id \
-             LEFT JOIN offerings o ON o.id = l.resolved_offering_id \
-             LEFT JOIN providers pr ON pr.id = o.provider_id \
-             LEFT JOIN models m ON m.id = o.model_id \
-             LEFT JOIN provider_credentials c ON c.id = l.credential_id \
-             WHERE (?1 IS NULL OR l.user_id = ?1) \
-               AND (?5 IS NULL OR l.status = ?5) \
-               AND (?6 IS NULL OR l.error_class = ?6) \
-               AND (?7 IS NULL OR o.provider_id = ?7) \
-               AND (?8 IS NULL OR l.resolved_offering_id = ?8) \
-               AND (?9 IS NULL OR UPPER(l.request_id) LIKE ?9 OR UPPER(l.client_request_id) LIKE ?9) \
-               AND (?2 IS NULL OR l.request_id < ?2) \
-               AND (?3 IS NULL OR l.request_id > ?3) \
-             ORDER BY l.request_id DESC \
-             LIMIT ?4",
-        )
-        .bind(filter.user_id)
-        .bind(filter.before_request_id)
-        .bind(filter.after_request_id)
-        .bind(filter.limit)
-        .bind(filter.status)
-        .bind(filter.error_class)
-        .bind(filter.provider_id)
-        .bind(filter.offering_id)
-        .bind(prefix_pattern.as_deref())
-        .fetch_all(pool)
-        .await?
-    };
-
-    let next_cursor = match (entries.len() as i64 == filter.limit, entries.last()) {
-        (true, Some(last)) => Some(LogCursor {
-            before_request_id: last.request_id.clone(),
-            before: Some(last.occurred_at.clone()),
-        }),
-        _ => None,
-    };
-    Ok(LogListResponse {
-        entries,
-        next_cursor,
-    })
-}
-
-/// Fetches a single settled request-log entry by exact `request_id` (used to
-/// emit the live `"settled"` event with its joined catalog names).
-pub async fn get_request_log_entry(
-    pool: &SqlitePool,
-    request_id: &str,
-) -> Result<Option<RequestLogEntry>, sqlx::Error> {
-    sqlx::query_as::<_, RequestLogEntry>(
+    let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
         "SELECT l.request_id, l.client_request_id, l.occurred_at, l.method, l.path, \
                 l.requested_model, l.resolved_offering_id, l.status, \
                 l.error_class, l.error_detail, l.bytes_in, l.bytes_out, l.user_id, l.api_key_id, \
@@ -984,11 +952,98 @@ pub async fn get_request_log_entry(
          LEFT JOIN providers pr ON pr.id = o.provider_id \
          LEFT JOIN models m ON m.id = o.model_id \
          LEFT JOIN provider_credentials c ON c.id = l.credential_id \
-         WHERE l.request_id = ?",
-    )
-    .bind(request_id)
-    .fetch_optional(pool)
-    .await
+         WHERE 1 = 1",
+    );
+
+    if let Some(user_id) = filter.user_id {
+        qb.push(" AND l.user_id = ").push_bind(user_id);
+    }
+    if let Some(status) = filter.status {
+        qb.push(" AND l.status = ").push_bind(status);
+    }
+    if let Some(error_class) = filter.error_class {
+        qb.push(" AND l.error_class = ").push_bind(error_class);
+    }
+    if let Some(provider_id) = filter.provider_id {
+        qb.push(" AND o.provider_id = ").push_bind(provider_id);
+    }
+    if let Some(offering_id) = filter.offering_id {
+        qb.push(" AND l.resolved_offering_id = ")
+            .push_bind(offering_id);
+    }
+    if let Some(raw_prefix) = filter.request_id_prefix {
+        let upper = raw_prefix.to_ascii_uppercase();
+        let like_pattern = crate::ulid::like_prefix_pattern(&upper);
+        if let Some(upper_bound) = crate::ulid::prefix_upper_bound(&upper) {
+            qb.push(" AND ((l.request_id >= ")
+                .push_bind(upper)
+                .push(" AND l.request_id < ")
+                .push_bind(upper_bound)
+                .push(") OR UPPER(l.client_request_id) LIKE ")
+                .push_bind(like_pattern)
+                .push(" ESCAPE '\\')");
+        } else {
+            qb.push(" AND (l.request_id >= ")
+                .push_bind(upper)
+                .push(" OR UPPER(l.client_request_id) LIKE ")
+                .push_bind(like_pattern)
+                .push(" ESCAPE '\\')");
+        }
+    }
+    if let Some(before_id) = filter.before_request_id {
+        qb.push(" AND l.request_id < ").push_bind(before_id);
+    }
+    if let Some(after_id) = filter.after_request_id {
+        qb.push(" AND l.request_id > ").push_bind(after_id);
+    }
+
+    qb.push(" ORDER BY l.request_id DESC LIMIT ")
+        .push_bind(filter.limit);
+
+    let entries = qb
+        .build_query_as::<RequestLogEntry>()
+        .fetch_all(pool)
+        .await?;
+
+    let next_cursor = match (entries.len() as i64 == filter.limit, entries.last()) {
+        (true, Some(last)) => Some(LogCursor {
+            before_request_id: last.request_id.clone(),
+        }),
+        _ => None,
+    };
+    Ok(LogListResponse {
+        entries,
+        next_cursor,
+    })
+}
+
+/// Lists one page of request logs and prepends any matching in-flight requests
+/// from [`LiveLogHub`] when querying the newest page (`before_request_id` is
+/// `None`).
+pub async fn list_request_logs_with_live(
+    pool: &SqlitePool,
+    live_logs: &LiveLogHub,
+    filter: &LogFilter<'_>,
+) -> Result<LogListResponse, sqlx::Error> {
+    let mut report = list_request_logs(pool, filter).await?;
+    if filter.before_request_id.is_none() {
+        let mut in_flight: Vec<_> = live_logs
+            .list_in_flight()
+            .into_iter()
+            .filter(|entry| filter.matches_entry(entry))
+            .filter(|entry| {
+                !report
+                    .entries
+                    .iter()
+                    .any(|settled| settled.request_id == entry.request_id)
+            })
+            .collect();
+        if !in_flight.is_empty() {
+            in_flight.extend(report.entries);
+            report.entries = in_flight;
+        }
+    }
+    Ok(report)
 }
 
 /// Loads `decision_json` for a single request by exact id or unique ULID prefix.
@@ -1011,15 +1066,27 @@ pub async fn get_request_decision(
     }
 
     if let Some(prefix) = crate::ulid::normalize_prefix(request_id_or_prefix) {
-        let pattern = format!("{}%", prefix.to_ascii_uppercase());
-        let mut rows = sqlx::query_as::<_, (String, Option<String>)>(
-            "SELECT request_id, decision_json FROM request_logs \
-             WHERE UPPER(request_id) LIKE ? \
-             ORDER BY request_id DESC LIMIT 2",
-        )
-        .bind(pattern)
-        .fetch_all(pool)
-        .await?;
+        let mut rows = if let Some(upper_bound) = crate::ulid::prefix_upper_bound(&prefix) {
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT request_id, decision_json FROM request_logs \
+                 WHERE request_id >= ? AND request_id < ? \
+                 ORDER BY request_id DESC LIMIT 2",
+            )
+            .bind(&prefix)
+            .bind(&upper_bound)
+            .fetch_all(pool)
+            .await?
+        } else {
+            let pattern = crate::ulid::like_prefix_pattern(&prefix);
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT request_id, decision_json FROM request_logs \
+                 WHERE UPPER(request_id) LIKE ? ESCAPE '\\' \
+                 ORDER BY request_id DESC LIMIT 2",
+            )
+            .bind(pattern)
+            .fetch_all(pool)
+            .await?
+        };
         if rows.len() == 1 {
             let (request_id, decision_json) = rows.remove(0);
             return Ok(Some(LogDecisionResponse {
@@ -1031,14 +1098,14 @@ pub async fn get_request_decision(
     Ok(None)
 }
 
-/// Every attempt of one request in attempt order (D49). Supports an exact
-/// `request_id` or a unique ULID prefix. An unknown request id yields an empty
-/// list; the request itself is checked by the caller when it needs a 404.
+/// Every attempt of one request in attempt order (D49). An unknown request id
+/// yields an empty list; the request itself is checked by the caller when it
+/// needs a 404.
 pub async fn list_attempts(
     pool: &SqlitePool,
     request_id: &str,
 ) -> Result<Vec<AttemptEntry>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, AttemptEntry>(
+    sqlx::query_as::<_, AttemptEntry>(
         "SELECT t.id, t.request_id, t.occurred_at, t.offering_id, t.credential_id, t.outcome, \
                 t.upstream_status, t.provider_error_code, t.error_detail, t.latency_ms, t.ttft_ms, \
                 t.output_tokens, \
@@ -1056,44 +1123,7 @@ pub async fn list_attempts(
     )
     .bind(request_id)
     .fetch_all(pool)
-    .await?;
-
-    if !rows.is_empty() {
-        return Ok(rows);
-    }
-
-    if let Some(prefix) = crate::ulid::normalize_prefix(request_id) {
-        let pattern = format!("{}%", prefix.to_ascii_uppercase());
-        let matched = sqlx::query_as::<_, (String,)>(
-            "SELECT request_id FROM request_logs WHERE UPPER(request_id) LIKE ? LIMIT 2",
-        )
-        .bind(pattern)
-        .fetch_all(pool)
-        .await?;
-        if matched.len() == 1 {
-            return sqlx::query_as::<_, AttemptEntry>(
-                "SELECT t.id, t.request_id, t.occurred_at, t.offering_id, t.credential_id, t.outcome, \
-                        t.upstream_status, t.provider_error_code, t.error_detail, t.latency_ms, t.ttft_ms, \
-                        t.output_tokens, \
-                        o.provider_id, pr.name AS provider_name, o.model_id, \
-                        m.canonical_name AS model_canonical_name, \
-                        o.upstream_model_id AS model_upstream_model_id, \
-                        c.label AS credential_name \
-                 FROM telemetry_attempts t \
-                 LEFT JOIN offerings o ON o.id = t.offering_id \
-                 LEFT JOIN providers pr ON pr.id = o.provider_id \
-                 LEFT JOIN models m ON m.id = o.model_id \
-                 LEFT JOIN provider_credentials c ON c.id = t.credential_id \
-                 WHERE t.request_id = ? \
-                 ORDER BY t.id ASC",
-            )
-            .bind(&matched[0].0)
-            .fetch_all(pool)
-            .await;
-        }
-    }
-
-    Ok(rows)
+    .await
 }
 
 /// Failed attempts in the last `hours`, grouped by provider, worst first.
@@ -1804,6 +1834,118 @@ mod tests {
         // ...and the rebuild derives the same split from `usage_events`.
         rebuild_rollups(&pool, Tz::UTC).await.expect("rebuild");
         assert_counters(&pool).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn dummy_entry(request_id: &str, client_request_id: Option<&str>) -> RequestLogEntry {
+        RequestLogEntry {
+            request_id: request_id.to_string(),
+            client_request_id: client_request_id.map(str::to_owned),
+            occurred_at: "2026-11-20T00:00:00.000Z".to_string(),
+            method: Some("POST".to_string()),
+            path: Some("/v1/chat/completions".to_string()),
+            requested_model: Some("openai/gpt-5".to_string()),
+            resolved_offering_id: None,
+            provider_id: None,
+            provider_name: None,
+            model_id: None,
+            model_canonical_name: None,
+            model_upstream_model_id: None,
+            credential_id: None,
+            credential_name: None,
+            decision_json: None,
+            status: None,
+            error_class: None,
+            error_detail: None,
+            upstream_status: None,
+            provider_error_code: None,
+            bytes_in: Some(10),
+            bytes_out: None,
+            user_id: Some("u1".to_string()),
+            api_key_id: None,
+            input_tokens: None,
+            output_tokens: None,
+            cost_usd: None,
+            tokens_estimated: None,
+            latency_ms: None,
+            lifecycle: LogLifecycle::InFlight,
+        }
+    }
+
+    #[test]
+    fn live_log_hub_guard_evicts_leaked_in_flight_and_reports_lagged() {
+        let hub = Arc::new(LiveLogHub::with_capacity(2));
+        let mut rx = hub.subscribe();
+
+        // Dropping `InFlightGuard` without `complete` removes the entry and broadcasts `settled`.
+        let id = crate::ulid::new_id();
+        {
+            let _guard = hub.begin_in_flight(
+                dummy_entry(&id, None),
+                Some("{\"reason\":\"in-flight\"}".to_string()),
+            );
+            assert_eq!(hub.list_in_flight().len(), 1);
+            assert_eq!(
+                hub.in_flight_decision(&id),
+                Some(Some("{\"reason\":\"in-flight\"}".to_string()))
+            );
+        }
+        assert_eq!(
+            hub.list_in_flight().len(),
+            0,
+            "dropped guard must evict the in-flight entry"
+        );
+        let started = rx.try_recv().expect("started event");
+        assert_eq!(started.kind, "started");
+        let settled = rx.try_recv().expect("settled event from guard drop");
+        assert_eq!(settled.kind, "settled");
+        assert_eq!(settled.entry.status, Some(500));
+
+        // Overflowing the bounded broadcast ring surfaces `RecvError::Lagged`.
+        for i in 0..5 {
+            hub.record_settled(dummy_entry(&format!("01J0000000000000000000000{i}"), None));
+        }
+        let lagged = rx.try_recv();
+        assert!(
+            matches!(
+                lagged,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+            ),
+            "expected Lagged, got {lagged:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_request_id_prefix_escapes_underscore_wildcards() {
+        let (dir, pool) = pool().await;
+        let user = seed_user(&pool).await;
+        let id_underscore = crate::ulid::new_id();
+        let id_other = crate::ulid::new_id();
+        for (id, cid) in [(&id_underscore, "cli_live_1"), (&id_other, "cliXlive_1")] {
+            sqlx::query(
+                "INSERT INTO request_logs \
+                 (request_id, client_request_id, occurred_at, method, path, status, user_id) \
+                 VALUES (?, ?, '2026-11-20T00:00:00.000Z', 'POST', '/v1/chat/completions', 200, ?)",
+            )
+            .bind(id)
+            .bind(cid)
+            .bind(&user)
+            .execute(&pool)
+            .await
+            .expect("insert log");
+        }
+        let page = list_request_logs(
+            &pool,
+            &LogFilter {
+                limit: 10,
+                request_id_prefix: Some("cli_live"),
+                ..LogFilter::default()
+            },
+        )
+        .await
+        .expect("filtered");
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].request_id, id_underscore);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

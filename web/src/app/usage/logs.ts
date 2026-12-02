@@ -31,6 +31,7 @@ import { UsageService } from './usage.service';
 import type { LiveLogEvent, LogAttempt, LogCursor, LogPage, RequestLogEntry } from './usage.types';
 
 const PAGE_SIZE = 50;
+const REQUEST_ID_DEBOUNCE_MS = 250;
 
 /** Taxonomy codes an operator can filter on (D49). */
 const ERROR_CLASSES = [
@@ -164,6 +165,7 @@ export class Logs {
   protected readonly errorClasses = ERROR_CLASSES;
   protected readonly statuses = STATUSES;
   private liveStream: { close(): void } | null = null;
+  private requestIdDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** Searchable user filter options; the empty value is "All users". */
   protected readonly userOptions = computed<ComboboxOption[]>(() => [
@@ -210,6 +212,10 @@ export class Logs {
     this.destroyRef.onDestroy(() => {
       this.liveStream?.close();
       this.liveStream = null;
+      if (this.requestIdDebounceTimer !== null) {
+        clearTimeout(this.requestIdDebounceTimer);
+        this.requestIdDebounceTimer = null;
+      }
     });
     // Non-admins never call the API: it would answer 403 and the read is audited.
     if (this.auth.isAdmin()) {
@@ -242,6 +248,9 @@ export class Logs {
       onLagged: () => {
         void this.catchUpNewest();
       },
+      onReconnect: () => {
+        void this.catchUpNewest();
+      },
     });
   }
 
@@ -256,6 +265,11 @@ export class Logs {
         ...this.query(),
         afterRequestId: newestSettled.request_id,
       });
+      if (page.next_cursor !== null) {
+        // More than one page arrived during the gap; reload the first page cleanly.
+        await this.reload();
+        return;
+      }
       for (let i = page.entries.length - 1; i >= 0; i -= 1) {
         this.upsertLiveEntry(page.entries[i]);
       }
@@ -399,16 +413,13 @@ export class Logs {
 
   protected onRequestIdFilterChange(value: string | number | null): void {
     this.requestIdFilter.set(value === null ? '' : String(value));
-    void this.reload();
-  }
-
-  /**
-   * Short human-readable suffix of a ULID (or full id when shorter than 10
-   * characters) so operators can scan or filter by a compact token while
-   * keeping the full 26-character ULID in the tooltip and technical block.
-   */
-  protected shortRequestId(requestId: string): string {
-    return requestId.length > 10 ? requestId.slice(-8) : requestId;
+    if (this.requestIdDebounceTimer !== null) {
+      clearTimeout(this.requestIdDebounceTimer);
+    }
+    this.requestIdDebounceTimer = setTimeout(() => {
+      this.requestIdDebounceTimer = null;
+      void this.reload();
+    }, REQUEST_ID_DEBOUNCE_MS);
   }
 
   protected isInFlight(entry: RequestLogEntry): boolean {

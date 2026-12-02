@@ -60,6 +60,7 @@ function logFixture(overrides: Partial<RequestLogEntry> = {}): RequestLogEntry {
     cost_usd: 0.25,
     tokens_estimated: 120,
     latency_ms: 800,
+    lifecycle: 'settled',
     ...overrides,
   };
 }

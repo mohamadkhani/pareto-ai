@@ -62,6 +62,7 @@
   font-size: var(--text-small)
 /*
  * 402/429/403 rows are money events: the request never reached a provider.
+ * In-flight rows are currently executing upstream.
  */
 .ui-table tbody tr.money-event
   background: var(--warning-soft)
@@ -69,6 +70,12 @@
   background: var(--warning-soft)
 .ui-table tbody tr.money-event:hover td
   background: var(--warning-soft)
+.ui-table tbody tr.in-flight
+  background: var(--info-soft)
+.ui-table tbody tr.in-flight td
+  background: var(--info-soft)
+.ui-table tbody tr.in-flight:hover td
+  background: var(--info-soft)
 .actions
   white-space: nowrap
 /*

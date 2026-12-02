@@ -1,4 +1,10 @@
-<span class="spinner" role="status">
-  <span class="circle" aria-hidden="true"></span>
-  <span class="visually-hidden">{{ label() }}</span>
-</span>
+@if (label()) {
+  <span class="spinner" role="status">
+    <span class="circle" aria-hidden="true"></span>
+    <span class="visually-hidden">{{ label() }}</span>
+  </span>
+} @else {
+  <span class="spinner" aria-hidden="true">
+    <span class="circle"></span>
+  </span>
+}

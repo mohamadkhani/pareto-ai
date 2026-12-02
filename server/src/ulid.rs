@@ -98,9 +98,8 @@ pub fn encode(ms: u64, rand80: u128) -> String {
 }
 
 /// Normalizes a user-supplied id or ULID prefix for prefix/exact matching:
-/// trims whitespace and uppercases Crockford Base32 letters (while keeping
-/// legacy UUID hex digits or dashes valid in case an operator searches a
-/// historical row).
+/// trims whitespace and uppercases ASCII letters (since canonical ULIDs use
+/// uppercase Crockford Base32), rejecting empty strings or wildcard characters.
 pub fn normalize_prefix(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
@@ -112,7 +111,36 @@ pub fn normalize_prefix(raw: &str) -> Option<String> {
     {
         return None;
     }
-    Some(trimmed.to_string())
+    Some(trimmed.to_ascii_uppercase())
+}
+
+/// Computes the exclusive upper bound for a range scan `col >= prefix AND col < upper`.
+/// Returns `None` if `prefix` is empty or all `\x7f`.
+pub fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut bytes = prefix.as_bytes().to_vec();
+    while let Some(&last) = bytes.last() {
+        if last < 0x7f {
+            let len = bytes.len();
+            bytes[len - 1] = last + 1;
+            return String::from_utf8(bytes).ok();
+        }
+        bytes.pop();
+    }
+    None
+}
+
+/// Escapes `%`, `_`, and `\` for a SQL `LIKE ? ESCAPE '\'` pattern and appends
+/// a trailing `%` for prefix matching.
+pub fn like_prefix_pattern(prefix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 4);
+    for ch in prefix.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
 }
 
 #[cfg(test)]
@@ -144,13 +172,15 @@ mod tests {
     }
 
     #[test]
-    fn normalize_prefix_rejects_wildcards_and_empties() {
+    fn normalize_prefix_uppercases_and_rejects_wildcards_and_empties() {
         assert_eq!(normalize_prefix(""), None);
         assert_eq!(normalize_prefix("   "), None);
         assert_eq!(normalize_prefix("01J%"), None);
         assert_eq!(
-            normalize_prefix(" 01JABCDEF "),
-            Some("01JABCDEF".to_string())
+            normalize_prefix(" 01jabcdef_1 "),
+            Some("01JABCDEF_1".to_string())
         );
+        assert_eq!(prefix_upper_bound("01JABC"), Some("01JABD".to_string()));
+        assert_eq!(like_prefix_pattern("cli_live"), "cli\\_live%");
     }
 }
