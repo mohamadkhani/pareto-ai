@@ -68,6 +68,41 @@ impl Pool {
     }
 }
 
+/// The price class a catalog pool keeps (D69).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PriceClass {
+    /// Every known price, free or paid.
+    #[default]
+    Any,
+    /// Only offerings with a known zero price.
+    Free,
+    /// Only offerings with a known non-zero price.
+    Paid,
+}
+
+impl PriceClass {
+    /// Parses the stored class. Failure mode: [`ComboError::Invalid`].
+    fn parse(value: &str) -> Result<Self, ComboError> {
+        match value {
+            "any" => Ok(Self::Any),
+            "free" => Ok(Self::Free),
+            "paid" => Ok(Self::Paid),
+            other => Err(ComboError::Invalid(format!(
+                "unknown price_class {other:?}; expected any, free, or paid"
+            ))),
+        }
+    }
+
+    /// The stored name.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Free => "free",
+            Self::Paid => "paid",
+        }
+    }
+}
+
 /// Which key a sticky combo pins on (D35).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeySource {
@@ -168,6 +203,8 @@ pub struct Combo {
     /// The `reasoning_effort` sent upstream when the request names none (D66).
     /// `None` leaves the request untouched.
     pub default_effort: Option<String>,
+    /// The price class a `pool = all` combo keeps (D69).
+    pub price_class: PriceClass,
     pub members: Vec<ComboMember>,
     pub enabled: bool,
     /// The persisted round-robin rotation counter.
@@ -230,6 +267,8 @@ pub struct ComboInput {
     /// The `reasoning_effort` added to a request that names none (D66). Must
     /// be one of [`EFFORT_LABELS`]; `null` leaves the request untouched.
     pub default_effort: Option<String>,
+    /// `any` (default), `free`, or `paid`; `pool = all` only (D69).
+    pub price_class: Option<String>,
     /// The token-mix profile id or name (D34).
     pub mix_profile: Option<String>,
     /// Session stickiness (D35).
@@ -281,6 +320,8 @@ pub struct ComboView {
     /// The `reasoning_effort` sent upstream when the request names none (D66);
     /// `null` leaves the request untouched.
     pub default_effort: Option<String>,
+    /// `any`, `free`, or `paid` for a catalog pool (D69).
+    pub price_class: String,
     pub members: Vec<MemberView>,
     pub enabled: bool,
     /// The persisted round-robin rotation counter.
@@ -304,6 +345,7 @@ impl From<&Combo> for ComboView {
             required_efforts: combo.required_efforts.clone(),
             min_context_length: combo.min_context_length,
             default_effort: combo.default_effort.clone(),
+            price_class: combo.price_class.as_str().to_string(),
             members: combo
                 .members
                 .iter()
@@ -479,6 +521,7 @@ struct Validated {
     required_efforts: Option<Vec<String>>,
     min_context_length: Option<i64>,
     default_effort: Option<String>,
+    price_class: PriceClass,
     members: Vec<ComboMember>,
     enabled: bool,
     stickiness_enabled: bool,
@@ -548,11 +591,16 @@ async fn validate(pool: &SqlitePool, input: &ComboInput) -> Result<Validated, Co
         None => Pool::Members,
         Some(value) => Pool::parse(value.trim())?,
     };
+    let price_class = match input.price_class.as_deref() {
+        None => PriceClass::Any,
+        Some(value) => PriceClass::parse(value.trim())?,
+    };
     validate_constraints(
         pool_kind,
         strategy,
         input.min_quality,
         input.max_mix_price_per_m,
+        price_class,
     )?;
     let (stickiness_enabled, stickiness_ttl_seconds, stickiness_key_source) =
         validate_stickiness(input.stickiness.as_ref())?;
@@ -617,6 +665,7 @@ async fn validate(pool: &SqlitePool, input: &ComboInput) -> Result<Validated, Co
         required_efforts,
         min_context_length: input.min_context_length,
         default_effort,
+        price_class,
         members,
         enabled: input.enabled.unwrap_or(true),
         stickiness_enabled,
@@ -627,13 +676,15 @@ async fn validate(pool: &SqlitePool, input: &ComboInput) -> Result<Validated, Co
 
 /// A catalog pool (`pool = all`) needs at least one constraint and the
 /// `weighted` strategy; constraint values must be usable numbers and the
-/// stickiness TTL must be between 60 seconds and 24 hours. Failure mode:
-/// [`ComboError::Invalid`] naming the offending field.
+/// stickiness TTL must be between 60 seconds and 24 hours. A price class is a
+/// catalog-pool constraint only. Failure mode: [`ComboError::Invalid`] naming
+/// the offending field.
 fn validate_constraints(
     pool: Pool,
     strategy: Strategy,
     min_quality: Option<f64>,
     max_mix_price_per_m: Option<f64>,
+    price_class: PriceClass,
 ) -> Result<(), ComboError> {
     if let Some(value) = min_quality
         && (!value.is_finite() || value < 0.0)
@@ -649,11 +700,20 @@ fn validate_constraints(
             "max_mix_price_per_m must be a finite number greater than zero".to_string(),
         ));
     }
+    if pool == Pool::Members && price_class != PriceClass::Any {
+        return Err(ComboError::Invalid(
+            "price_class is only supported for pool = all: a member list chooses offerings \
+             explicitly"
+                .to_string(),
+        ));
+    }
     if pool == Pool::All {
-        if min_quality.is_none() && max_mix_price_per_m.is_none() {
+        if min_quality.is_none() && max_mix_price_per_m.is_none() && price_class == PriceClass::Any
+        {
             return Err(ComboError::Invalid(
-                "pool = all requires at least one constraint (min_quality or \
-                 max_mix_price_per_m); an unconstrained catalog pool is almost always a mistake"
+                "pool = all requires at least one constraint (min_quality, \
+                 max_mix_price_per_m, or price_class); an unconstrained catalog pool is almost \
+                 always a mistake"
                     .to_string(),
             ));
         }
@@ -708,6 +768,7 @@ pub async fn validate_config(pool: &SqlitePool, input: &ComboInput) -> Result<Co
         required_efforts: validated.required_efforts,
         min_context_length: validated.min_context_length,
         default_effort: validated.default_effort,
+        price_class: validated.price_class,
         members: validated.members,
         enabled: validated.enabled,
         rr_cursor: 0,
@@ -722,11 +783,13 @@ pub async fn validate_config(pool: &SqlitePool, input: &ComboInput) -> Result<Co
 // ---------------------------------------------------------------------------
 
 /// The constraints that turn the catalog into a `pool = all` candidate set.
-/// Both are inclusive; `None` means "not constrained".
+/// The numeric bounds are inclusive; `None` means "not constrained", and
+/// `price_class = Any` means "any known price".
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PoolConstraints {
     pub min_quality: Option<f64>,
     pub max_mix_price_per_m: Option<f64>,
+    pub price_class: PriceClass,
     /// Only members that can produce reasoning (D66). `None` is off.
     pub require_reasoning: Option<bool>,
     /// Effort labels every member must accept (D66). `None` is off.
@@ -745,12 +808,13 @@ impl PoolConstraints {
             require_reasoning: combo.require_reasoning,
             required_efforts: combo.required_efforts.clone(),
             min_context_length: combo.min_context_length,
+            price_class: combo.price_class,
         }
     }
 }
 
 /// One offering ready for pool resolution: the routing signal plus the
-/// resolved quality and mix price the constraints are checked against.
+/// resolved quality, mix price, and free/paid class the constraints check.
 #[derive(Debug, Clone)]
 pub struct PoolItem {
     pub offering_id: String,
@@ -759,6 +823,9 @@ pub struct PoolItem {
     pub provider: String,
     pub quality: routing::QualityScore,
     pub mix_price: Option<crate::mix::MixPrice>,
+    /// `Some(true)` for a known zero price, `Some(false)` for a known non-zero
+    /// price, `None` when the price is unknown or variable.
+    pub is_free: Option<bool>,
     pub signal: routing::CandidateSignal,
     /// What the model declares about reasoning (D66), from its
     /// `capabilities_json`. `None` when it states nothing.
@@ -787,6 +854,8 @@ pub enum PoolReason {
     EffortUnsupported,
     /// The model's context window is smaller than the combo requires (D66).
     ContextTooSmall,
+    NotFree,
+    NotPaid,
 }
 
 impl PoolReason {
@@ -807,6 +876,8 @@ impl PoolReason {
             Self::NoReasoning => "no_reasoning",
             Self::EffortUnsupported => "effort_unsupported",
             Self::ContextTooSmall => "context_too_small",
+            Self::NotFree => "not_free",
+            Self::NotPaid => "not_paid",
         }
     }
 }
@@ -853,9 +924,9 @@ pub struct PoolOutcome {
 
 /// The shared resolution engine behind the runtime `weighted` path and the
 /// preview endpoints (D35): applies access/enabled/cooldown/breaker filters,
-/// then the inclusive quality and mix-price constraints, then
-/// [`routing::weighted_order`] with the combo's weights. Deterministic — the
-/// same items, constraints, and weights always produce the same order.
+/// then the price class, the inclusive quality floor, and the inclusive mix-price
+/// cap, then [`routing::weighted_order`] with the combo's weights. Deterministic
+/// — the same items, constraints, and weights always produce the same order.
 pub fn resolve_pool(
     items: Vec<PoolItem>,
     constraints: &PoolConstraints,
@@ -943,6 +1014,40 @@ fn pool_exclusion(item: &PoolItem, constraints: &PoolConstraints) -> Option<(Poo
             PoolReason::BreakerOpen,
             "the circuit breaker is open for this credential on this offering".to_string(),
         ));
+    }
+    match constraints.price_class {
+        PriceClass::Any => {}
+        PriceClass::Free => match item.is_free {
+            Some(true) => {}
+            Some(false) => {
+                return Some((
+                    PoolReason::NotFree,
+                    "the offering has a known non-zero price and the combo is free-only"
+                        .to_string(),
+                ));
+            }
+            None => {
+                return Some((
+                    PoolReason::Unpriced,
+                    "no known price, so the free-only class cannot be checked".to_string(),
+                ));
+            }
+        },
+        PriceClass::Paid => match item.is_free {
+            Some(false) => {}
+            Some(true) => {
+                return Some((
+                    PoolReason::NotPaid,
+                    "the offering is free and the combo is paid-only".to_string(),
+                ));
+            }
+            None => {
+                return Some((
+                    PoolReason::Unpriced,
+                    "no known price, so the paid-only class cannot be checked".to_string(),
+                ));
+            }
+        },
     }
     if let Some(max) = constraints.max_mix_price_per_m
         && item.mix_price.is_none()
@@ -1341,11 +1446,11 @@ pub async fn create(
     sqlx::query(
         "INSERT INTO combo_models \
            (id, name, strategy, weights_json, members_json, enabled, rr_cursor, \
-            pool, min_quality, max_mix_price_per_m, mix_profile, \
+            pool, min_quality, max_mix_price_per_m, price_class, mix_profile, \
             stickiness_enabled, stickiness_ttl_seconds, stickiness_key_source, \
             require_reasoning, required_efforts_json, min_context_length, default_effort, \
             created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&validated.name)
@@ -1356,6 +1461,7 @@ pub async fn create(
     .bind(validated.pool.as_str())
     .bind(validated.min_quality)
     .bind(validated.max_mix_price_per_m)
+    .bind(validated.price_class.as_str())
     .bind(&validated.mix_profile)
     .bind(i64::from(validated.stickiness_enabled))
     .bind(validated.stickiness_ttl_seconds)
@@ -1397,6 +1503,7 @@ pub async fn create(
         required_efforts: validated.required_efforts,
         min_context_length: validated.min_context_length,
         default_effort: validated.default_effort,
+        price_class: validated.price_class,
         members: validated.members,
         enabled: validated.enabled,
         rr_cursor: 0,
@@ -1418,6 +1525,7 @@ struct ComboRow {
     pool: String,
     min_quality: Option<f64>,
     max_mix_price_per_m: Option<f64>,
+    price_class: String,
     mix_profile: Option<String>,
     stickiness_enabled: i64,
     stickiness_ttl_seconds: i64,
@@ -1429,14 +1537,15 @@ struct ComboRow {
 }
 
 const SELECT_COMBO_COLUMNS: &str = "id, name, strategy, weights_json, members_json, enabled, \
-     rr_cursor, pool, min_quality, max_mix_price_per_m, mix_profile, stickiness_enabled, \
-     stickiness_ttl_seconds, stickiness_key_source, require_reasoning, required_efforts_json, \
-     min_context_length, default_effort";
+     rr_cursor, pool, min_quality, max_mix_price_per_m, price_class, mix_profile, \
+     stickiness_enabled, stickiness_ttl_seconds, stickiness_key_source, require_reasoning, \
+     required_efforts_json, min_context_length, default_effort";
 
 /// Parses one combo row (storage shape → [`Combo`]).
 fn parse_row(row: ComboRow) -> Result<Combo, ComboError> {
     let strategy = Strategy::parse(&row.strategy)?;
     let pool = Pool::parse(&row.pool)?;
+    let price_class = PriceClass::parse(&row.price_class)?;
     let (weights, preset) = Weights::from_json(row.weights_json.as_deref())?;
     let members = parse_members(&row.members_json)?;
     Ok(Combo {
@@ -1449,6 +1558,7 @@ fn parse_row(row: ComboRow) -> Result<Combo, ComboError> {
         pool,
         min_quality: row.min_quality,
         max_mix_price_per_m: row.max_mix_price_per_m,
+        price_class,
         require_reasoning: row.require_reasoning.map(|value| value == 1),
         required_efforts: parse_efforts(row.required_efforts_json.as_deref()),
         min_context_length: row.min_context_length,
@@ -1505,10 +1615,10 @@ pub async fn update(
     let mut tx = pool.begin().await?;
     sqlx::query(
         "UPDATE combo_models SET strategy = ?, weights_json = ?, members_json = ?, \
-         enabled = ?, pool = ?, min_quality = ?, max_mix_price_per_m = ?, mix_profile = ?, \
-         stickiness_enabled = ?, stickiness_ttl_seconds = ?, stickiness_key_source = ?, \
-         require_reasoning = ?, required_efforts_json = ?, min_context_length = ?, \
-         default_effort = ?, updated_at = ? WHERE id = ?",
+         enabled = ?, pool = ?, min_quality = ?, max_mix_price_per_m = ?, price_class = ?, \
+         mix_profile = ?, stickiness_enabled = ?, stickiness_ttl_seconds = ?, \
+         stickiness_key_source = ?, require_reasoning = ?, required_efforts_json = ?, \
+         min_context_length = ?, default_effort = ?, updated_at = ? WHERE id = ?",
     )
     .bind(validated.strategy.as_str())
     .bind(&validated.weights_raw)
@@ -1517,6 +1627,7 @@ pub async fn update(
     .bind(validated.pool.as_str())
     .bind(validated.min_quality)
     .bind(validated.max_mix_price_per_m)
+    .bind(validated.price_class.as_str())
     .bind(&validated.mix_profile)
     .bind(i64::from(validated.stickiness_enabled))
     .bind(validated.stickiness_ttl_seconds)
@@ -1558,6 +1669,7 @@ pub async fn update(
         required_efforts: validated.required_efforts,
         min_context_length: validated.min_context_length,
         default_effort: validated.default_effort,
+        price_class: validated.price_class,
         members: validated.members,
         enabled: validated.enabled,
         rr_cursor: current.rr_cursor,
@@ -1969,6 +2081,7 @@ mod tests {
             required_efforts: None,
             min_context_length: None,
             default_effort: None,
+            price_class: None,
             mix_profile: None,
             stickiness: None,
         }
@@ -2239,6 +2352,7 @@ mod tests {
                 imputed: false,
             },
             mix_price: per_m.map(mix_at),
+            is_free: per_m.map(|value| value == 0.0),
             signal,
             reasoning: None,
             context_length: None,
@@ -2267,6 +2381,7 @@ mod tests {
                 require_reasoning: None,
                 required_efforts: None,
                 min_context_length: None,
+                price_class: PriceClass::Any,
             },
             &Weights::default(),
         );
@@ -2455,6 +2570,7 @@ mod tests {
                 require_reasoning: None,
                 required_efforts: None,
                 min_context_length: None,
+                price_class: PriceClass::Any,
             },
             &Weights::default(),
         );
@@ -2472,10 +2588,72 @@ mod tests {
                 require_reasoning: None,
                 required_efforts: None,
                 min_context_length: None,
+                price_class: PriceClass::Any,
             },
             &Weights::default(),
         );
         assert_eq!(uncapped.ordered.len(), 2, "no cap, unpriced is allowed");
+    }
+
+    #[test]
+    fn a_free_pool_keeps_known_zero_prices_and_drops_paid_and_unpriced() {
+        let outcome = resolve_pool(
+            vec![
+                pool_item("free", 0.6, Some(0.0)),
+                pool_item("paid", 0.6, Some(1.0)),
+                pool_item("unpriced", 0.6, None),
+            ],
+            &PoolConstraints {
+                price_class: PriceClass::Free,
+                ..PoolConstraints::default()
+            },
+            &Weights::default(),
+        );
+        assert_eq!(pool_ids(&outcome), ["free"]);
+        let reasons: Vec<PoolReason> = outcome.excluded.iter().map(|item| item.reason).collect();
+        assert_eq!(reasons, [PoolReason::NotFree, PoolReason::Unpriced]);
+        assert_eq!(outcome.excluded[0].reason.as_str(), "not_free");
+        assert!(!outcome.excluded[0].detail.is_empty());
+    }
+
+    #[test]
+    fn a_paid_pool_keeps_known_non_zero_prices_and_drops_free_and_unpriced() {
+        let outcome = resolve_pool(
+            vec![
+                pool_item("free", 0.6, Some(0.0)),
+                pool_item("paid", 0.6, Some(1.0)),
+                pool_item("unpriced", 0.6, None),
+            ],
+            &PoolConstraints {
+                price_class: PriceClass::Paid,
+                ..PoolConstraints::default()
+            },
+            &Weights::default(),
+        );
+        assert_eq!(pool_ids(&outcome), ["paid"]);
+        let reasons: Vec<PoolReason> = outcome.excluded.iter().map(|item| item.reason).collect();
+        assert_eq!(reasons, [PoolReason::NotPaid, PoolReason::Unpriced]);
+        assert_eq!(outcome.excluded[0].reason.as_str(), "not_paid");
+    }
+
+    #[test]
+    fn a_price_class_and_a_price_cap_apply_together() {
+        let outcome = resolve_pool(
+            vec![
+                pool_item("free", 0.6, Some(0.0)),
+                pool_item("cheap", 0.6, Some(1.0)),
+                pool_item("dear", 0.6, Some(9.0)),
+            ],
+            &PoolConstraints {
+                max_mix_price_per_m: Some(2.0),
+                price_class: PriceClass::Paid,
+                ..PoolConstraints::default()
+            },
+            &Weights::default(),
+        );
+        assert_eq!(pool_ids(&outcome), ["cheap"]);
+        let reasons: Vec<PoolReason> = outcome.excluded.iter().map(|item| item.reason).collect();
+        assert_eq!(reasons, [PoolReason::NotPaid, PoolReason::AboveMaxPrice]);
     }
 
     #[test]
@@ -2495,6 +2673,7 @@ mod tests {
                 require_reasoning: None,
                 required_efforts: None,
                 min_context_length: None,
+                price_class: PriceClass::Any,
             },
             &Weights::default(),
         );
@@ -2532,6 +2711,7 @@ mod tests {
             require_reasoning: None,
             required_efforts: None,
             min_context_length: None,
+            price_class: PriceClass::Any,
         };
         let build = |reverse: bool| {
             let mut items = vec![
@@ -2593,6 +2773,37 @@ mod tests {
             .await
             .expect_err("no constraint");
         assert!(err.to_string().contains("at least one constraint"), "{err}");
+
+        // The price class is a constraint in its own right: a free-only pool
+        // needs no quality floor or price cap.
+        let mut free_only = input("all-free", "weighted", &[] as &[&str]);
+        free_only.pool = Some("all".to_string());
+        free_only.price_class = Some("free".to_string());
+        let created = create(pool, &actor, &free_only)
+            .await
+            .expect("price class alone is a constraint");
+        assert_eq!(created.price_class, PriceClass::Free);
+        assert_eq!(ComboView::from(&created).price_class, "free");
+
+        // An explicit member list chooses offerings by id, so a class there is
+        // a contradiction rather than a filter.
+        let mut members_class = input("members-free", "weighted", &s.offering_ids[..1]);
+        members_class.price_class = Some("free".to_string());
+        let err = create(pool, &actor, &members_class)
+            .await
+            .expect_err("class on a member list");
+        assert!(
+            err.to_string().contains("only supported for pool = all"),
+            "{err}"
+        );
+
+        let mut unknown_class = input("bad-class", "weighted", &[] as &[&str]);
+        unknown_class.pool = Some("all".to_string());
+        unknown_class.price_class = Some("cheap".to_string());
+        let err = create(pool, &actor, &unknown_class)
+            .await
+            .expect_err("unknown class");
+        assert!(err.to_string().contains("unknown price_class"), "{err}");
 
         let mut ordered = input("all-ordered", "ordered", &[] as &[&str]);
         ordered.pool = Some("all".to_string());

@@ -1,6 +1,6 @@
 <div class="field">
   @if (label()) {
-    <label [attr.for]="id()">
+    <label [attr.id]="labelId()" [attr.for]="labelFor()">
       {{ label() }}
       @if (optional()) {
         <span class="optional">optional</span>

@@ -90,6 +90,7 @@ function comboFixture(overrides: Partial<Combo> = {}): Combo {
     required_efforts: null,
     min_context_length: null,
     default_effort: null,
+    price_class: 'any',
     members: [{ offering_id: 'off1', weight: 1 }],
     enabled: true,
     rr_cursor: 0,
@@ -351,6 +352,7 @@ describe('Combos', () => {
       required_efforts: null,
       min_context_length: null,
       default_effort: null,
+      price_class: 'any',
       mix_profile: null,
       stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto' },
     });
@@ -394,6 +396,7 @@ describe('Combos', () => {
       required_efforts: null,
       min_context_length: null,
       default_effort: null,
+      price_class: 'any',
       mix_profile: null,
       stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto' },
     });
@@ -478,6 +481,7 @@ describe('Combos', () => {
       required_efforts: null,
       min_context_length: null,
       default_effort: null,
+      price_class: 'any',
       mix_profile: null,
       stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto' },
     });
@@ -706,9 +710,54 @@ describe('Combos', () => {
       required_efforts: null,
       min_context_length: null,
       default_effort: null,
+      price_class: 'any',
       mix_profile: 'mix-chat',
       stickiness: { enabled: true, ttl_seconds: 3600, key_source: 'header' },
     });
+  });
+
+  it('builds a free-only catalog pool from the price class alone', async () => {
+    queueLoad(fetchMock);
+    fetchMock.respond(jsonResponse(201, comboFixture({ pool: 'all', price_class: 'free' })));
+    queueLoad(fetchMock, [comboFixture({ pool: 'all', price_class: 'free' })]);
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    buttonByText(root, 'New combo').click();
+    fixture.detectChanges();
+    typeInto(root, '#combo-name', 'free-models');
+    buttonByText(root, 'All models with constraints').click();
+    fixture.detectChanges();
+
+    // The class is a constraint in its own right: no quality floor or price cap.
+    buttonByText(root, 'Free only').click();
+    fixture.detectChanges();
+
+    submit(root);
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const call = fetchMock.requests[5];
+    expect(call.method).toBe('POST');
+    expect(call.url).toBe('/api/combos');
+    expect(call.body).toEqual({
+      name: 'free-models',
+      strategy: 'weighted',
+      weights: { preset: 'balanced' },
+      members: [],
+      enabled: true,
+      pool: 'all',
+      min_quality: null,
+      max_mix_price_per_m: null,
+      require_reasoning: null,
+      required_efforts: null,
+      min_context_length: null,
+      default_effort: null,
+      price_class: 'free',
+      mix_profile: null,
+      stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto' },
+    });
+    expect(root.textContent).toContain('free only');
   });
 
   it('refuses an all-models combo with no constraint and mirrors the server message', async () => {
@@ -728,7 +777,7 @@ describe('Combos', () => {
     // No POST went out: the rule is checked locally with the server's words.
     expect(fetchMock.requests).toHaveLength(5);
     expect(root.textContent).toContain(
-      'pool = all requires at least one constraint (min_quality or max_mix_price_per_m)',
+      'pool = all requires at least one constraint (min_quality, max_mix_price_per_m, or price_class)',
     );
   });
 

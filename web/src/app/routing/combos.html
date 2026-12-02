@@ -191,6 +191,17 @@
                   (valueChange)="setMaxMixPrice($event)"
                 />
               </ui-field>
+              <ui-field
+                label="Price class"
+                controlId="combo-price-class"
+                hint="Free is a known zero price; unpriced models are neither."
+              >
+                <ui-segmented
+                  [options]="priceClassOptions"
+                  [value]="draft().priceClass"
+                  (valueChange)="setPriceClass($event)"
+                />
+              </ui-field>
             </div>
             @if (constraintError()) {
               <p class="field-error" role="alert">{{ constraintError() }}</p>

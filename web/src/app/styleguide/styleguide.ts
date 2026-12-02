@@ -17,6 +17,7 @@ import { UiInput } from '../ui/input';
 import { UiLinkButton } from '../ui/link-button';
 import { UiMeter } from '../ui/meter';
 import { UiSelect } from '../ui/select';
+import { type SegmentedOption, UiSegmented } from '../ui/segmented';
 import { UiSparkline } from '../ui/sparkline';
 import { UiSpinner } from '../ui/spinner';
 import { UiSwitch } from '../ui/switch';
@@ -55,6 +56,7 @@ interface TokenSwatch {
     UiLinkButton,
     UiMeter,
     UiSelect,
+    UiSegmented,
     UiSparkline,
     UiSpinner,
     UiSwitch,
@@ -139,6 +141,13 @@ export class Styleguide {
   ];
   protected readonly switchOn = signal(true);
   protected readonly switchDisabled = signal(false);
+  protected readonly priceClass = signal('any');
+  protected readonly priceClassDisabled = signal('free');
+  protected readonly priceClassOptions: readonly SegmentedOption[] = [
+    { value: 'any', label: 'Any' },
+    { value: 'free', label: 'Free only' },
+    { value: 'paid', label: 'Paid only' },
+  ];
   protected readonly tab = signal('one');
   protected readonly lightDialog = signal(false);
   protected readonly darkDialog = signal(false);
