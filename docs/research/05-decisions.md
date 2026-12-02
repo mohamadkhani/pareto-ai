@@ -1599,3 +1599,8 @@ short prefix filtering, and let SSE reconnects catch up with a single
 **Consequences:** request logs paginate exclusively by `before_request_id` /
 `after_request_id` on the ULID primary key. In-flight state lives in memory only
 and is replaced in place when the `settled` event arrives.
+`0025_request_logs_indexes.sql` is frozen byte for byte: sqlx checksums the whole
+file, comments included, and any later edit stops startup on a database that
+already applied it with `migration 25 was previously applied but has been
+modified`. Its header still names `0022` because those are the bytes that were
+applied; only a recreated database would allow correcting that comment.
