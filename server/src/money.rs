@@ -612,7 +612,7 @@ pub async fn set_budget(
          ON CONFLICT (user_id, period, period_start) DO UPDATE SET \
            limit_usd = excluded.limit_usd, updated_at = excluded.updated_at",
     )
-    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(crate::ulid::new_id())
     .bind(user_id)
     .bind(period.as_str())
     .bind(&target)
@@ -765,7 +765,7 @@ pub async fn set_token_cap(
          ON CONFLICT (user_id, model_id, period, period_start) DO UPDATE SET \
            limit_tokens = excluded.limit_tokens, updated_at = excluded.updated_at",
     )
-    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(crate::ulid::new_id())
     .bind(user_id)
     .bind(model_id)
     .bind(period.as_str())
@@ -895,7 +895,7 @@ pub async fn open_reservation(
             created_at, status) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open')",
     )
-    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(crate::ulid::new_id())
     .bind(&input.request_id)
     .bind(&input.user_id)
     .bind(&input.api_key_id)
@@ -1068,7 +1068,7 @@ async fn insert_budget_bucket(
            (id, user_id, period, period_start, limit_usd, used_usd, reset_at, created_at, updated_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
-    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(crate::ulid::new_id())
     .bind(user_id)
     .bind(period.as_str())
     .bind(period_start)
@@ -1101,7 +1101,7 @@ async fn insert_cap_bucket(
             created_at, updated_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
-    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(crate::ulid::new_id())
     .bind(user_id)
     .bind(model_id)
     .bind(period.as_str())
@@ -1642,7 +1642,7 @@ mod tests {
     }
 
     async fn pool() -> (std::path::PathBuf, SqlitePool) {
-        let dir = std::env::temp_dir().join(format!("gateway-money-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("gateway-money-{}", crate::ulid::new_id()));
         let pool = crate::db::open(&dir.join("gateway.db"))
             .await
             .expect("open database");
@@ -1650,7 +1650,7 @@ mod tests {
     }
 
     async fn seed_user(pool: &SqlitePool) -> String {
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = crate::ulid::new_id();
         sqlx::query(
             "INSERT INTO users (id, email, display_name, password_hash, role, is_active) \
              VALUES (?, ?, ?, 'x', 'user', 1)",
@@ -1665,7 +1665,7 @@ mod tests {
     }
 
     async fn seed_model(pool: &SqlitePool) -> String {
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = crate::ulid::new_id();
         sqlx::query("INSERT INTO models (id, canonical_name) VALUES (?, ?)")
             .bind(&id)
             .bind(format!("model-{id}"))
@@ -1676,7 +1676,7 @@ mod tests {
     }
 
     async fn seed_offering(pool: &SqlitePool, model_id: &str) -> String {
-        let provider_id = uuid::Uuid::new_v4().to_string();
+        let provider_id = crate::ulid::new_id();
         sqlx::query(
             "INSERT INTO providers (id, name, base_url) VALUES (?, ?, 'https://x.example/v1')",
         )
@@ -1685,7 +1685,7 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert provider");
-        let offering_id = uuid::Uuid::new_v4().to_string();
+        let offering_id = crate::ulid::new_id();
         sqlx::query(
             "INSERT INTO offerings (id, provider_id, model_id, upstream_model_id) \
              VALUES (?, ?, ?, 'up-1')",

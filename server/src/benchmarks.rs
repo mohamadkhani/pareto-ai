@@ -209,7 +209,7 @@ pub async fn run_import(
                source_url = excluded.source_url, fetched_at = excluded.fetched_at, \
                updated_at = excluded.updated_at",
         )
-        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(crate::ulid::new_id())
         .bind(&model_id)
         .bind(&source)
         .bind(&entry.category)

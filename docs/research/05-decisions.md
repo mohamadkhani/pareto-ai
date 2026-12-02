@@ -1559,3 +1559,48 @@ list shows; it is no longer a source for any reasoning decision. Migration
 existing setup keeps advertising what it advertised before, and leaves every
 other provider's offerings with no claim — the honest state, since their
 provider never said anything.
+
+### D68. Monotonic ULIDs, lazy decision loading, and live SSE with in-flight request logs
+
+**Decision (2026-12-02):** every new server-generated identifier (`request_id`,
+users, providers, models, offerings, credentials, combos, mix profiles, grants,
+API keys, sessions, and sync runs) is a 26-character monotonic Crockford-Base32
+ULID (`server/src/ulid.rs`, stamped in `server/src/request_id.rs` via
+`MakeRequestUlid`). Request logs (`GET /api/logs`) paginate and stream around
+that ULID key:
+
+- `list_request_logs` builds dynamic predicates with `QueryBuilder` and orders
+  by `request_id DESC` on the primary key index (with secondary composite
+  indexes added in `0025_request_logs_indexes.sql`), accepts `before_request_id`
+  for older pages, `after_request_id` for catch-up after an SSE gap, and
+  `request_id` for range-indexed prefix or exact filtering on `request_id` (and
+  escaped prefix matching on `client_request_id`).
+- `decision_json` is omitted from `GET /api/logs` and `GET /api/logs/stream`
+  responses and fetched on demand through `GET /api/logs/{request_id}/decision`
+  when an operator expands a row's details. When an in-flight row settles while
+  its details panel is open, the console re-fetches both `decision` and
+  `attempts` because the routing decision evolves during execution (failovers,
+  credential rotation, final outcomes, and sticky pin updates).
+- `LiveLogHub` (`AppState.live_logs`) tracks in-flight requests in memory from
+  the moment `chat::execute` dispatches an upstream attempt (`lifecycle =
+  "in_flight"`) until `settle` finishes (`lifecycle = "settled"`), guarded by an
+  RAII `InFlightGuard` so early errors or task aborts never leak an in-flight
+  row. `list_request_logs_with_live` prepends matching in-flight entries to the
+  first page, and `GET /api/logs/stream` pushes `started` and `settled`
+  Server-Sent Events in real time.
+
+**Why:** loading 50 multi-kilobyte `decision_json` blobs on every `/api/logs`
+poll made the request log slow and heavy, while random UUID v4 primary keys
+fragmented the SQLite B-tree and required a composite `(occurred_at,
+request_id)` cursor. Monotonic ULIDs sort chronologically as plain text, support
+short prefix filtering, and let SSE reconnects catch up with a single
+`after_request_id` bound while in-flight requests remain visible in memory.
+
+**Consequences:** request logs paginate exclusively by `before_request_id` /
+`after_request_id` on the ULID primary key. In-flight state lives in memory only
+and is replaced in place when the `settled` event arrives.
+`0025_request_logs_indexes.sql` is frozen byte for byte: sqlx checksums the whole
+file, comments included, and any later edit stops startup on a database that
+already applied it with `migration 25 was previously applied but has been
+modified`. Its header still names `0022` because those are the bytes that were
+applied; only a recreated database would allow correcting that comment.

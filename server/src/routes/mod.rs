@@ -118,6 +118,8 @@ fn api_surface(state: AppState) -> Router<AppState> {
         .route("/usage/me", get(usage::usage_me))
         .route("/usage", get(usage::usage_admin))
         .route("/logs", get(usage::logs))
+        .route("/logs/stream", get(usage::logs_stream))
+        .route("/logs/{request_id}/decision", get(usage::log_decision))
         .route("/logs/{request_id}/attempts", get(usage::log_attempts))
         .route("/errors/summary", get(usage::error_summary))
         // The breaker's live state and its manual reset (D50).
@@ -418,7 +420,9 @@ async fn csrf_guard(
 #[cfg(test)]
 mod tests {
     use crate::test_support::{TestApp, api_request, send};
-    use axum::http::{Method, StatusCode, header};
+    #[cfg(feature = "embedded-ui")]
+    use axum::http::header;
+    use axum::http::{Method, StatusCode};
 
     #[tokio::test]
     async fn unknown_api_paths_get_the_uniform_404() {

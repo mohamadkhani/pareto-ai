@@ -391,7 +391,7 @@ mod tests {
 
     #[test]
     fn refuses_a_data_dir_without_a_database() {
-        let dir = std::env::temp_dir().join(format!("gateway-cli-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("gateway-cli-{}", crate::ulid::new_id()));
         let error = existing_database(&dir).expect_err("no database yet");
         assert!(error.to_string().contains("no database at"), "{error}");
         std::fs::create_dir_all(&dir).expect("data dir");
@@ -412,7 +412,7 @@ mod tests {
     }
 
     async fn test_pool() -> (PathBuf, SqlitePool) {
-        let dir = std::env::temp_dir().join(format!("gateway-cli-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("gateway-cli-{}", crate::ulid::new_id()));
         let pool = crate::db::open(&dir.join("gateway.db"))
             .await
             .expect("open database");

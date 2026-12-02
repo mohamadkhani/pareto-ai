@@ -2,6 +2,7 @@ import { signal } from '@angular/core';
 import { type ComponentFixture, TestBed } from '@angular/core/testing';
 import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/router';
 import { FetchMock, jsonResponse } from '../../testing/fetch-mock';
+import { waitFor } from '../../testing/wait-for';
 import { AuthService, type User } from '../auth/auth.service';
 import type { UserView } from '../users/users.types';
 import type { LogAttempt, RequestLogEntry } from './usage.types';
@@ -67,6 +68,7 @@ function entry(i: number, overrides: Partial<RequestLogEntry> = {}): RequestLogE
     cost_usd: 0.25,
     tokens_estimated: 120,
     latency_ms: 800,
+    lifecycle: 'settled',
     ...overrides,
   };
 }
@@ -138,12 +140,20 @@ describe('Logs', () => {
   let fetchMock: FetchMock;
   /** What the `/api/logs/{id}/attempts` route answers with. */
   let attempts: LogAttempt[] = [];
+  /** What the `/api/logs/{id}/decision` route answers with. */
+  let decisionJson: string | null = null;
 
   beforeEach(() => {
     attempts = [];
+    decisionJson = null;
     fetchMock = new FetchMock();
     fetchMock.respondTo('/api/providers', () => jsonResponse(200, []));
-    fetchMock.respondTo('/api/logs/', () => jsonResponse(200, attempts));
+    fetchMock.respondTo('/api/logs/r0/decision', () =>
+      jsonResponse(200, { request_id: 'r0', decision_json: decisionJson }),
+    );
+    fetchMock.respondTo('/api/logs/', () => {
+      return jsonResponse(200, attempts);
+    });
     vi.stubGlobal('fetch', fetchMock.fetch);
   });
 
@@ -262,13 +272,12 @@ describe('Logs', () => {
     expect(root.querySelectorAll('tbody tr.money-event').length).toBe(2);
   });
 
-  it('pages with the composite cursor and passes before_request_id', async () => {
-    const tiedAt = '2026-01-01T00:00:00.000Z';
+  it('pages with the ULID cursor and passes before_request_id', async () => {
     const firstPage = Array.from({ length: 50 }, (_, i) => entry(i));
     fetchMock.respond(
       jsonResponse(200, {
         entries: firstPage,
-        next_cursor: { before: tiedAt, before_request_id: 'r49' },
+        next_cursor: { before_request_id: 'r49' },
       }),
     );
     fetchMock.respond(jsonResponse(200, [userFixture()]));
@@ -286,7 +295,6 @@ describe('Logs', () => {
     expect(fetchMock.requests).toHaveLength(3);
     const url = new URL(fetchMock.requests[2].url, 'https://example.test');
     expect(url.pathname).toBe('/api/logs');
-    expect(url.searchParams.get('before')).toBe(tiedAt);
     expect(url.searchParams.get('before_request_id')).toBe('r49');
     expect(root.querySelectorAll('tbody tr').length).toBe(51);
     // A short second page ends paging even though the cursor was offered.
@@ -344,9 +352,10 @@ describe('Logs', () => {
         rr_cursor: null,
       },
     };
+    decisionJson = JSON.stringify(decision);
     fetchMock.respond(
       jsonResponse(200, {
-        entries: [entry(0, { decision_json: JSON.stringify(decision) })],
+        entries: [entry(0, { decision_json: null })],
       }),
     );
     fetchMock.respond(jsonResponse(200, [userFixture()]));
@@ -354,6 +363,7 @@ describe('Logs', () => {
     const root = fixture.nativeElement as HTMLElement;
 
     buttonByText(root, 'Details').click();
+    await fixture.whenStable();
     fixture.detectChanges();
 
     expect(root.querySelector('app-decision-panel')).not.toBeNull();
@@ -373,9 +383,10 @@ describe('Logs', () => {
   });
 
   it('falls back gracefully for an unreadable decision record', async () => {
+    decisionJson = 'not a decision';
     fetchMock.respond(
       jsonResponse(200, {
-        entries: [entry(0, { decision_json: 'not a decision' })],
+        entries: [entry(0, { decision_json: null })],
       }),
     );
     fetchMock.respond(jsonResponse(200, [userFixture()]));
@@ -383,10 +394,31 @@ describe('Logs', () => {
     const root = fixture.nativeElement as HTMLElement;
 
     buttonByText(root, 'Details').click();
+    await fixture.whenStable();
     fixture.detectChanges();
 
     expect(root.querySelector('app-decision-panel')).toBeNull();
     expect(root.textContent).toContain('no readable routing decision');
+  });
+
+  it('renders in-flight rows with the in-flight badge and decorative spinner', async () => {
+    fetchMock.respond(
+      jsonResponse(200, {
+        entries: [entry(0, { status: null, lifecycle: 'in_flight', latency_ms: null })],
+      }),
+    );
+    fetchMock.respond(jsonResponse(200, [userFixture()]));
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    expect(root.querySelector('tbody tr.in-flight')).not.toBeNull();
+    expect(root.textContent).toContain('in flight');
+    expect(root.querySelector('tbody tr.in-flight ui-spinner')).not.toBeNull();
+    // Decorative spinner inside the badge must not add a second role="status".
+    expect(root.querySelector('tbody tr.in-flight ui-spinner [role="status"]')).toBeNull();
+    expect(
+      root.querySelector('tbody tr.in-flight ui-spinner .spinner')?.getAttribute('aria-hidden'),
+    ).toBe('true');
   });
 
   it('shows the requested and the real target model, with names not GUIDs', async () => {
@@ -824,5 +856,115 @@ describe('Logs', () => {
     expect(text).toContain('client-9');
     expect(text).toContain('off1');
     expect(text).toContain('m1');
+  });
+
+  it('applies live SSE started and settled events in place', async () => {
+    const listeners = new Map<string, (ev: MessageEvent<string>) => void>();
+    class FakeEventSource {
+      constructor(readonly url: string) {}
+      addEventListener(type: string, cb: (ev: MessageEvent<string>) => void): void {
+        listeners.set(type, cb);
+      }
+      close(): void {}
+    }
+    vi.stubGlobal('EventSource', FakeEventSource);
+
+    fetchMock.respond(
+      jsonResponse(200, {
+        entries: [entry(0, { request_id: '01J00000000000000000000001' })],
+      }),
+    );
+    fetchMock.respond(jsonResponse(200, [userFixture()]));
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    expect(root.querySelectorAll('tbody tr').length).toBe(1);
+
+    const startedEvent = {
+      seq: 1,
+      kind: 'started',
+      entry: entry(1, {
+        request_id: '01J00000000000000000000002',
+        status: null,
+        latency_ms: null,
+        cost_usd: null,
+        lifecycle: 'in_flight',
+      }),
+    };
+    listeners.get('started')?.(new MessageEvent('started', { data: JSON.stringify(startedEvent) }));
+    fixture.detectChanges();
+
+    expect(root.querySelectorAll('tbody tr').length).toBe(2);
+    expect(root.querySelector('tbody tr.in-flight')).not.toBeNull();
+    expect(root.textContent).toContain('in flight');
+
+    const settledEvent = {
+      seq: 2,
+      kind: 'settled',
+      entry: entry(1, {
+        request_id: '01J00000000000000000000002',
+        status: 200,
+        latency_ms: 420,
+        cost_usd: 0.05,
+        lifecycle: 'settled',
+      }),
+    };
+    listeners.get('settled')?.(new MessageEvent('settled', { data: JSON.stringify(settledEvent) }));
+    fixture.detectChanges();
+
+    expect(root.querySelectorAll('tbody tr').length).toBe(2);
+    expect(root.querySelector('tbody tr.in-flight')).toBeNull();
+    expect(root.textContent).toContain('420 ms');
+
+    // First `open` is the initial connect (no catch-up); second `open` is a reconnect and triggers catch-up.
+    listeners.get('open')?.(new MessageEvent('open'));
+    expect(fetchMock.requests).toHaveLength(2);
+
+    fetchMock.respond(
+      jsonResponse(200, {
+        entries: [entry(2, { request_id: '01J00000000000000000000003' })],
+      }),
+    );
+    listeners.get('open')?.(new MessageEvent('open'));
+    await waitFor(
+      fixture,
+      () => root.querySelectorAll('tbody tr').length === 3,
+      'three rows after reconnect catch-up',
+    );
+
+    expect(fetchMock.requests).toHaveLength(3);
+    const catchupUrl = new URL(fetchMock.requests[2].url, 'https://example.test');
+    expect(catchupUrl.searchParams.get('after_request_id')).toBe('01J00000000000000000000002');
+    expect(root.querySelectorAll('tbody tr').length).toBe(3);
+  });
+
+  it('debounces the request_id filter input before reloading', async () => {
+    fetchMock.respond(jsonResponse(200, { entries: [entry(0)] }));
+    fetchMock.respond(jsonResponse(200, [userFixture()]));
+    fetchMock.respond(jsonResponse(200, { entries: [entry(1)] }));
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    const input = root.querySelector<HTMLInputElement>('#logs-request-id');
+    expect(input).not.toBeNull();
+    if (!input) {
+      return;
+    }
+    input.value = '01J';
+    input.dispatchEvent(new Event('input'));
+    input.value = '01JABC';
+    input.dispatchEvent(new Event('input'));
+
+    // Before the 250ms debounce elapses, no extra `/api/logs` request is sent.
+    expect(fetchMock.requests).toHaveLength(2);
+
+    await waitFor(
+      fixture,
+      () => fetchMock.requests.length === 3,
+      'debounced request_id filter reload',
+    );
+
+    const url = new URL(fetchMock.requests[2].url, 'https://example.test');
+    expect(url.searchParams.get('request_id')).toBe('01JABC');
   });
 });

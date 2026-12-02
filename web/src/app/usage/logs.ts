@@ -1,4 +1,11 @@
-import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  DestroyRef,
+  computed,
+  inject,
+  signal,
+} from '@angular/core';
 import { ActivatedRoute, RouterLink } from '@angular/router';
 import { AuthService } from '../auth/auth.service';
 import { CatalogService } from '../catalog/catalog.service';
@@ -13,15 +20,18 @@ import { UiButton } from '../ui/button';
 import { type ComboboxOption, UiCombobox } from '../ui/combobox';
 import { UiEmpty } from '../ui/empty';
 import { UiField } from '../ui/field';
+import { UiInput } from '../ui/input';
 import { UiLinkButton } from '../ui/link-button';
 import { UiSelect } from '../ui/select';
+import { UiSpinner } from '../ui/spinner';
 import { UiTable } from '../ui/table';
 import { UsersService } from '../users/users.service';
 import type { UserView } from '../users/users.types';
 import { UsageService } from './usage.service';
-import type { LogAttempt, LogCursor, LogPage, RequestLogEntry } from './usage.types';
+import type { LiveLogEvent, LogAttempt, LogCursor, LogPage, RequestLogEntry } from './usage.types';
 
 const PAGE_SIZE = 50;
+const REQUEST_ID_DEBOUNCE_MS = 250;
 
 /** Taxonomy codes an operator can filter on (D49). */
 const ERROR_CLASSES = [
@@ -85,6 +95,13 @@ interface StatusBadge {
  * shows. Anything else gets the bare status, `—` when there is none.
  */
 function statusBadgeOf(entry: RequestLogEntry): StatusBadge | null {
+  if (entry.lifecycle === 'in_flight') {
+    return {
+      label: 'in flight',
+      tone: 'info',
+      title: 'Request is currently executing',
+    };
+  }
   if (entry.status === null) {
     return null;
   }
@@ -111,8 +128,10 @@ function statusBadgeOf(entry: RequestLogEntry): StatusBadge | null {
     UiCombobox,
     UiEmpty,
     UiField,
+    UiInput,
     UiLinkButton,
     UiSelect,
+    UiSpinner,
     UiTable,
   ],
   templateUrl: './logs.html',
@@ -125,6 +144,7 @@ export class Logs {
   private readonly usersService = inject(UsersService);
   private readonly catalog = inject(CatalogService);
   private readonly route = inject(ActivatedRoute);
+  private readonly destroyRef = inject(DestroyRef);
 
   protected readonly users = signal<UserView[]>([]);
   protected readonly providers = signal<Provider[]>([]);
@@ -133,6 +153,7 @@ export class Logs {
   protected readonly statusFilter = signal<string>('');
   protected readonly classFilter = signal<string>('');
   protected readonly providerFilter = signal<string>('');
+  protected readonly requestIdFilter = signal<string>('');
   protected readonly loading = signal(false);
   protected readonly loadingMore = signal(false);
   protected readonly loadError = signal<string | null>(null);
@@ -143,6 +164,8 @@ export class Logs {
   protected readonly hasMore = computed(() => this.nextCursor() !== null);
   protected readonly errorClasses = ERROR_CLASSES;
   protected readonly statuses = STATUSES;
+  private liveStream: { close(): void } | null = null;
+  private requestIdDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** Searchable user filter options; the empty value is "All users". */
   protected readonly userOptions = computed<ComboboxOption[]>(() => [
@@ -161,13 +184,19 @@ export class Logs {
   private readonly entryById = computed(
     () => new Map(this.entries().map((entry) => [entry.request_id, entry])),
   );
+  /** Lazy-loaded `decision_json` strings keyed by `request_id`. */
+  private readonly decisionByRequest = signal<ReadonlyMap<string, string | null>>(new Map());
+  protected readonly decisionLoading = signal<string | null>(null);
+
   /** The parsed `decision_json` of the expanded entry; null when unreadable. */
   protected readonly expandedDecision = computed(() => {
     const id = this.expandedId();
     if (id === null) {
       return null;
     }
-    return parseDecision(this.entryById().get(id)?.decision_json ?? null);
+    const inline = this.entryById().get(id)?.decision_json ?? null;
+    const raw = inline ?? this.decisionByRequest().get(id) ?? null;
+    return parseDecision(raw);
   });
 
   /** Attempts per request id, loaded the first time a row is opened (D49). */
@@ -180,11 +209,21 @@ export class Logs {
   protected readonly formatTime = formatTime;
 
   constructor() {
+    this.destroyRef.onDestroy(() => {
+      this.liveStream?.close();
+      this.liveStream = null;
+      if (this.requestIdDebounceTimer !== null) {
+        clearTimeout(this.requestIdDebounceTimer);
+        this.requestIdDebounceTimer = null;
+      }
+    });
     // Non-admins never call the API: it would answer 403 and the read is audited.
     if (this.auth.isAdmin()) {
       // The dashboard's error card links here with `?provider=<id>`.
       this.providerFilter.set(this.route.snapshot.queryParamMap.get('provider') ?? '');
+      this.requestIdFilter.set(this.route.snapshot.queryParamMap.get('request_id') ?? '');
       void this.reload();
+      this.openLiveStream();
       void this.usersService
         .list()
         .then((users) => this.users.set(users))
@@ -200,6 +239,122 @@ export class Logs {
     } else {
       this.forbidden.set(true);
     }
+  }
+
+  private openLiveStream(afterRequestId?: string): void {
+    this.liveStream?.close();
+    this.liveStream = this.usageService.streamLogs((event) => this.onLiveEvent(event), {
+      afterRequestId,
+      onLagged: () => {
+        void this.catchUpNewest();
+      },
+      onReconnect: () => {
+        void this.catchUpNewest();
+      },
+    });
+  }
+
+  private async catchUpNewest(): Promise<void> {
+    const newestSettled = this.entries().find((e) => e.lifecycle !== 'in_flight');
+    if (!newestSettled) {
+      await this.reload();
+      return;
+    }
+    try {
+      const page = await this.usageService.listLogs({
+        ...this.query(),
+        afterRequestId: newestSettled.request_id,
+      });
+      if (page.next_cursor !== null) {
+        // More than one page arrived during the gap; reload the first page cleanly.
+        await this.reload();
+        return;
+      }
+      for (let i = page.entries.length - 1; i >= 0; i -= 1) {
+        this.upsertLiveEntry(page.entries[i]);
+      }
+    } catch {
+      // Best-effort catch-up.
+    }
+  }
+
+  private onLiveEvent(event: LiveLogEvent): void {
+    const entry: RequestLogEntry = {
+      ...event.entry,
+      lifecycle: event.kind === 'started' ? 'in_flight' : 'settled',
+    };
+    this.upsertLiveEntry(entry);
+    // If an operator already has this row expanded when it transitions from
+    // in_flight to settled, refresh its decision and attempts.
+    if (event.kind === 'settled' && this.expandedId() === entry.request_id) {
+      const nextDecisions = new Map(this.decisionByRequest());
+      nextDecisions.delete(entry.request_id);
+      this.decisionByRequest.set(nextDecisions);
+      const nextAttempts = new Map(this.attemptsByRequest());
+      nextAttempts.delete(entry.request_id);
+      this.attemptsByRequest.set(nextAttempts);
+      void Promise.all([this.ensureAttempts(entry.request_id), this.ensureDecision(entry)]);
+    }
+  }
+
+  private upsertLiveEntry(entry: RequestLogEntry): void {
+    const current = this.entries();
+    const index = current.findIndex((item) => item.request_id === entry.request_id);
+    if (!this.matchesActiveFilters(entry)) {
+      if (index !== -1) {
+        const copy = current.slice();
+        copy.splice(index, 1);
+        this.entries.set(copy);
+      }
+      return;
+    }
+    if (index !== -1) {
+      const copy = current.slice();
+      copy[index] = {
+        ...copy[index],
+        ...entry,
+        decision_json: entry.decision_json ?? copy[index].decision_json,
+      };
+      this.entries.set(copy);
+      return;
+    }
+    // Insert in descending ULID `request_id` order near the top of the table.
+    const copy = current.slice();
+    const insertAt = copy.findIndex((item) => item.request_id < entry.request_id);
+    if (insertAt === -1) {
+      copy.unshift(entry);
+    } else {
+      copy.splice(insertAt, 0, entry);
+    }
+    this.entries.set(copy);
+  }
+
+  private matchesActiveFilters(entry: RequestLogEntry): boolean {
+    const user = this.userFilter();
+    if (user !== '' && entry.user_id !== user) {
+      return false;
+    }
+    const provider = this.providerFilter();
+    if (provider !== '' && entry.provider_id !== provider) {
+      return false;
+    }
+    const status = this.statusFilter();
+    if (status !== '' && entry.status !== Number(status)) {
+      return false;
+    }
+    const errorClass = this.classFilter();
+    if (errorClass !== '' && entry.error_class !== errorClass) {
+      return false;
+    }
+    const reqFilter = this.requestIdFilter().trim().toUpperCase();
+    if (reqFilter !== '') {
+      const idMatch = entry.request_id.toUpperCase().startsWith(reqFilter);
+      const clientMatch = (entry.client_request_id ?? '').toUpperCase().startsWith(reqFilter);
+      if (!idMatch && !clientMatch) {
+        return false;
+      }
+    }
+    return true;
   }
 
   protected async reload(): Promise<void> {
@@ -256,6 +411,21 @@ export class Logs {
     void this.reload();
   }
 
+  protected onRequestIdFilterChange(value: string | number | null): void {
+    this.requestIdFilter.set(value === null ? '' : String(value));
+    if (this.requestIdDebounceTimer !== null) {
+      clearTimeout(this.requestIdDebounceTimer);
+    }
+    this.requestIdDebounceTimer = setTimeout(() => {
+      this.requestIdDebounceTimer = null;
+      void this.reload();
+    }, REQUEST_ID_DEBOUNCE_MS);
+  }
+
+  protected isInFlight(entry: RequestLogEntry): boolean {
+    return entry.lifecycle === 'in_flight';
+  }
+
   /**
    * Narrows the log to the provider that served one row (the Provider cell).
    * Reuses the existing filter so the operator stays in context; the control
@@ -280,13 +450,16 @@ export class Logs {
     status?: number;
     errorClass?: string;
     provider?: string;
+    requestId?: string;
   } {
+    const reqId = this.requestIdFilter().trim();
     return {
       limit: PAGE_SIZE,
       ...(this.userFilter() === '' ? {} : { user: this.userFilter() }),
       ...(this.statusFilter() === '' ? {} : { status: Number(this.statusFilter()) }),
       ...(this.classFilter() === '' ? {} : { errorClass: this.classFilter() }),
       ...(this.providerFilter() === '' ? {} : { provider: this.providerFilter() }),
+      ...(reqId === '' ? {} : { requestId: reqId }),
     };
   }
 
@@ -322,12 +495,31 @@ export class Logs {
     );
   }
 
-  /** Opens/closes the details of one entry and loads its attempts on demand. */
+  /** Opens/closes the details of one entry and loads its attempts and decision on demand. */
   protected async toggleDetails(entry: RequestLogEntry): Promise<void> {
     const open = this.expandedId() === entry.request_id;
     this.expandedId.set(open ? null : entry.request_id);
     if (!open) {
-      await this.ensureAttempts(entry.request_id);
+      await Promise.all([this.ensureAttempts(entry.request_id), this.ensureDecision(entry)]);
+    }
+  }
+
+  private async ensureDecision(entry: RequestLogEntry): Promise<void> {
+    if (entry.decision_json !== null || this.decisionByRequest().has(entry.request_id)) {
+      return;
+    }
+    this.decisionLoading.set(entry.request_id);
+    try {
+      const decisionJson = await this.usageService.getDecision(entry.request_id);
+      const next = new Map(this.decisionByRequest());
+      next.set(entry.request_id, decisionJson);
+      this.decisionByRequest.set(next);
+    } catch {
+      const next = new Map(this.decisionByRequest());
+      next.set(entry.request_id, null);
+      this.decisionByRequest.set(next);
+    } finally {
+      this.decisionLoading.set(null);
     }
   }
 

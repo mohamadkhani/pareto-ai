@@ -380,7 +380,7 @@ pub async fn complete_login(
 ) -> Result<CreatedSession, AuthError> {
     let token = random_token()?;
     let csrf_token = random_token()?;
-    let session_id = uuid::Uuid::new_v4().to_string();
+    let session_id = crate::ulid::new_id();
     let expires_at = (chrono::Utc::now() + chrono::Duration::days(SESSION_TTL_DAYS)).format(TS_FMT);
     let user_agent = user_agent.map(truncate_user_agent);
 
