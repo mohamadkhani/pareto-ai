@@ -431,7 +431,7 @@ pub async fn create_provider(
             .map_err(|e| CatalogError::Invalid(e.to_string()))?;
     }
 
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = crate::ulid::new_id();
     let now = now_ts();
     let mut tx = pool.begin().await?;
     sqlx::query(
@@ -658,7 +658,7 @@ pub async fn create_credential(
     let balance_gate = validate_balance_gate(input.balance_gate.as_deref())?;
 
     // The row id is the AEAD associated data, so generate it before sealing.
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = crate::ulid::new_id();
     let secret_cipher = secrets.encrypt(secret, &id)?;
     let headers_json = match normalized_headers {
         Some(ref map) => Some(headers::seal(map, secrets, &id)?),
@@ -1006,7 +1006,7 @@ pub async fn create_model(
     let max_output_tokens = validate_count(input.max_output_tokens, "max_output_tokens")?;
     let capabilities_json = validate_capabilities(input.capabilities.clone())?;
 
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = crate::ulid::new_id();
     let now = now_ts();
     let mut tx = pool.begin().await?;
     sqlx::query(
@@ -1263,7 +1263,7 @@ pub async fn create_offering(
     };
 
     // The row id is the AEAD associated data, so generate it before sealing.
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = crate::ulid::new_id();
     let headers_json = match normalized_headers {
         Some(ref map) => Some(headers::seal(map, secrets, &id)?),
         None => None,
@@ -1567,7 +1567,7 @@ pub async fn set_manual_price(
            updated_by = excluded.updated_by, \
            updated_at = excluded.updated_at",
     )
-    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(crate::ulid::new_id())
     .bind(offering_id)
     .bind(input_per_m)
     .bind(output_per_m)
@@ -1676,7 +1676,7 @@ pub async fn apply_sync_price(
            updated_at = excluded.updated_at \
          WHERE prices.source != 'manual'",
     )
-    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(crate::ulid::new_id())
     .bind(offering_id)
     .bind(price.input_per_m)
     .bind(price.output_per_m)

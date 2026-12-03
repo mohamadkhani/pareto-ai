@@ -1,0 +1,25 @@
+<div
+  class="segmented"
+  role="radiogroup"
+  [attr.id]="controlId()"
+  [attr.aria-label]="label() || null"
+  [attr.aria-labelledby]="labelledBy()"
+  [attr.aria-describedby]="describedBy()"
+  [attr.aria-invalid]="invalid() ? 'true' : null"
+>
+  @for (option of options(); track option.value) {
+    <button
+      #segment
+      class="segment"
+      type="button"
+      role="radio"
+      [attr.aria-checked]="option.value === value()"
+      [attr.tabindex]="option.value === activeValue() ? 0 : -1"
+      [disabled]="disabled() || option.disabled === true"
+      (click)="select(option)"
+      (keydown)="onKeydown($event, option)"
+    >
+      {{ option.label }}
+    </button>
+  }
+</div>

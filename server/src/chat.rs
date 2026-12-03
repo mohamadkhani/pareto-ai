@@ -289,6 +289,7 @@ fn parse_request(raw: &[u8]) -> Result<WireRequest, ChatFailure> {
 #[derive(Debug, Clone)]
 struct Credential {
     id: String,
+    label: String,
     secret_cipher: String,
     headers_json: Option<String>,
     cooled: bool,
@@ -424,7 +425,7 @@ async fn load_credentials(
     }
     let placeholders = vec!["?"; provider_ids.len()].join(", ");
     let sql = format!(
-        "SELECT id, provider_id, secret_cipher, headers_json, cooldown_until, balance_usd, \
+        "SELECT id, provider_id, label, secret_cipher, headers_json, cooldown_until, balance_usd, \
                 balance_low_threshold, balance_gate, balance_currency \
          FROM provider_credentials WHERE provider_id IN ({placeholders}) \
          ORDER BY provider_id, id"
@@ -629,6 +630,7 @@ fn demote_cooled(candidates: &mut [Candidate]) {
 struct CredentialRow {
     id: String,
     provider_id: String,
+    label: String,
     secret_cipher: String,
     headers_json: Option<String>,
     cooldown_until: Option<String>,
@@ -665,6 +667,7 @@ fn ordered_credentials(
             warn_low_balance(row);
             Credential {
                 id: row.id.clone(),
+                label: row.label.clone(),
                 secret_cipher: row.secret_cipher.clone(),
                 headers_json: row.headers_json.clone(),
                 cooled: cooled(row),
@@ -761,11 +764,14 @@ async fn record_cooldown(
 #[derive(Debug, Clone)]
 struct CandidateRecord {
     id: String,
+    provider_id: String,
     provider: String,
+    model_id: String,
     model: String,
     upstream_model_id: String,
     price: Option<Value>,
     credential_id: Option<String>,
+    credential_name: Option<String>,
     outcome: &'static str,
     error_class: Option<&'static str>,
     status: Option<i64>,
@@ -1600,6 +1606,10 @@ pub async fn execute(
                                     .get(&candidate.offering_id)
                                     .and_then(Option::as_ref)
                                     .cloned(),
+                                is_free: prices
+                                    .get(&candidate.offering_id)
+                                    .and_then(Option::as_ref)
+                                    .and_then(catalog::PriceRow::free_class),
                                 signal,
                                 reasoning: reasoning_by_offering.remove(&candidate.offering_id),
                                 context_length: candidate.context_length,
@@ -1806,11 +1816,14 @@ pub async fn execute(
             });
         decision.candidates.push(CandidateRecord {
             id: candidate.offering_id.clone(),
+            provider_id: candidate.provider_id.clone(),
             provider: candidate.provider_name.clone(),
+            model_id: candidate.model_id.clone(),
             model: candidate.canonical_name.clone(),
             upstream_model_id: candidate.upstream_model_id.clone(),
             price,
             credential_id: candidate.credential.as_ref().map(|c| c.id.clone()),
+            credential_name: candidate.credential.as_ref().map(|c| c.label.clone()),
             outcome: "not_tried",
             error_class: None,
             status: None,
@@ -2096,6 +2109,12 @@ pub async fn execute(
         .iter()
         .map(|attempt| (attempt.candidate.offering_id.clone(), attempt.price.clone()))
         .collect();
+    let initial = &attempts[0].candidate;
+    let initial_cred = initial.credential.as_ref();
+    let in_flight_guard = state.live_logs.begin_in_flight(
+        in_flight_log_entry(meta, &parsed.model, bytes_in, initial, initial_cred),
+        Some(decision.to_json().to_string()),
+    );
     let plan = Plan {
         parsed_stream: parsed.stream,
         attempts,
@@ -2124,6 +2143,7 @@ pub async fn execute(
             runner_state,
             runner_meta,
             plan,
+            in_flight_guard,
             tx,
             cancel_rx,
             started,
@@ -2374,6 +2394,7 @@ pub(crate) async fn pool_items(
             provider: candidate.provider_name.clone(),
             quality: quality_score,
             mix_price,
+            is_free: price.as_ref().and_then(catalog::PriceRow::free_class),
             signal,
             reasoning: reasoning_by_offering.remove(&candidate.offering_id),
             context_length: candidate.context_length,
@@ -2382,10 +2403,12 @@ pub(crate) async fn pool_items(
     items
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn runner(
     state: AppState,
     meta: RequestMeta,
     plan: Plan,
+    in_flight_guard: reports::InFlightGuard,
     tx: mpsc::Sender<Result<Bytes, ChatFailure>>,
     cancel: oneshot::Receiver<()>,
     started: Instant,
@@ -2460,7 +2483,7 @@ async fn runner(
         }
     }
     decision.reason = decision_reason_with_mix(&decision);
-    settle(
+    let settled_entry = settle(
         &state,
         &Settlement {
             meta,
@@ -2485,6 +2508,7 @@ async fn runner(
         },
     )
     .await;
+    in_flight_guard.complete(settled_entry);
 
     // A failure becomes the terminal channel item (an error response for
     // buffered calls, an in-band error event for streams). The send is raced
@@ -2600,14 +2624,15 @@ async fn run_streaming(
                     redactor,
                 } => {
                     sent = true;
-                    if let Some(credential_id) = candidate.credential.as_ref().map(|c| c.id.clone())
-                    {
+                    if let Some(credential) = candidate.credential.as_ref() {
                         decision.candidates[decision_idx].credential_id =
-                            Some(credential_id.clone());
+                            Some(credential.id.clone());
+                        decision.candidates[decision_idx].credential_name =
+                            Some(credential.label.clone());
                         record_credential_attempt(
                             decision,
                             decision_idx,
-                            &credential_id,
+                            &credential.id,
                             "chosen",
                             None,
                             None,
@@ -2636,6 +2661,8 @@ async fn run_streaming(
                     }
                     let credential_id = credential.id.clone();
                     decision.candidates[decision_idx].credential_id = Some(credential_id.clone());
+                    decision.candidates[decision_idx].credential_name =
+                        Some(credential.label.clone());
                     record_failure(decision, decision_idx, &class, status);
                     record_credential_attempt(
                         decision,
@@ -2940,14 +2967,15 @@ async fn run_buffered(
                     redactor,
                 } => {
                     sent = true;
-                    if let Some(credential_id) = candidate.credential.as_ref().map(|c| c.id.clone())
-                    {
+                    if let Some(credential) = candidate.credential.as_ref() {
                         decision.candidates[decision_idx].credential_id =
-                            Some(credential_id.clone());
+                            Some(credential.id.clone());
+                        decision.candidates[decision_idx].credential_name =
+                            Some(credential.label.clone());
                         record_credential_attempt(
                             decision,
                             decision_idx,
-                            &credential_id,
+                            &credential.id,
                             "chosen",
                             None,
                             None,
@@ -2973,6 +3001,8 @@ async fn run_buffered(
                     if let Some(credential_id) = &credential_id {
                         decision.candidates[decision_idx].credential_id =
                             Some(credential_id.clone());
+                        decision.candidates[decision_idx].credential_name =
+                            candidate.credential.as_ref().map(|c| c.label.clone());
                         record_credential_attempt(
                             decision,
                             decision_idx,
@@ -3783,7 +3813,116 @@ fn settled_sample<'a>(
 /// nothing (a pre-send refusal) is booked with `refused = 1` and cost 0.0:
 /// reports count it in `refused_requests`, never in `priced_requests`
 /// (migration 0006).
-async fn settle(state: &AppState, settlement: &Settlement) {
+/// Builds the live in-flight [`reports::RequestLogEntry`] for a request that
+/// is about to dispatch upstream.
+fn in_flight_log_entry(
+    meta: &RequestMeta,
+    requested_model: &str,
+    bytes_in: u64,
+    initial: &Candidate,
+    initial_cred: Option<&Credential>,
+) -> reports::RequestLogEntry {
+    reports::RequestLogEntry {
+        request_id: meta.request_id.clone(),
+        client_request_id: meta.client_request_id.clone(),
+        occurred_at: meta.started_at.clone(),
+        method: Some(meta.method.clone()),
+        path: Some(meta.path.clone()),
+        requested_model: Some(requested_model.to_string()),
+        resolved_offering_id: Some(initial.offering_id.clone()),
+        provider_id: Some(initial.provider_id.clone()),
+        provider_name: Some(initial.provider_name.clone()),
+        model_id: Some(initial.model_id.clone()),
+        model_canonical_name: Some(initial.canonical_name.clone()),
+        model_upstream_model_id: Some(initial.upstream_model_id.clone()),
+        credential_id: initial_cred.map(|c| c.id.clone()),
+        credential_name: initial_cred.map(|c| c.label.clone()),
+        decision_json: None,
+        status: None,
+        error_class: None,
+        error_detail: None,
+        upstream_status: None,
+        provider_error_code: None,
+        bytes_in: Some(bytes_in as i64),
+        bytes_out: None,
+        user_id: Some(meta.user_id.clone()),
+        api_key_id: meta.api_key.as_ref().map(|k| k.key_id.clone()),
+        input_tokens: None,
+        output_tokens: None,
+        cost_usd: None,
+        tokens_estimated: None,
+        latency_ms: None,
+        lifecycle: reports::LogLifecycle::InFlight,
+    }
+}
+
+/// Builds the settled [`reports::RequestLogEntry`] directly from the in-memory
+/// [`Settlement`] and its resolved candidate record, avoiding an extra database
+/// read after commit.
+#[allow(clippy::too_many_arguments)]
+fn settled_log_entry(
+    settlement: &Settlement,
+    occurred_at: String,
+    api_key_id: Option<String>,
+    served_credential_id: Option<String>,
+    upstream_status: Option<i64>,
+    provider_error_code: Option<String>,
+    usage: Option<&Usage>,
+    cost_usd: Option<f64>,
+    tokens_estimated: bool,
+    latency_ms: i64,
+) -> reports::RequestLogEntry {
+    let chosen_record = settlement.offering_id.as_deref().and_then(|offering_id| {
+        settlement
+            .decision
+            .candidates
+            .iter()
+            .find(|c| c.id == offering_id)
+    });
+    let credential_name =
+        chosen_record.and_then(|c| match (&served_credential_id, &c.credential_id) {
+            (Some(served), Some(rec_cred)) if served == rec_cred => c.credential_name.clone(),
+            (None, _) => c.credential_name.clone(),
+            _ => None,
+        });
+    reports::RequestLogEntry {
+        request_id: settlement.meta.request_id.clone(),
+        client_request_id: settlement.meta.client_request_id.clone(),
+        occurred_at,
+        method: Some(settlement.meta.method.clone()),
+        path: Some(settlement.meta.path.clone()),
+        requested_model: settlement.requested_model.clone(),
+        resolved_offering_id: settlement.offering_id.clone(),
+        provider_id: chosen_record.map(|c| c.provider_id.clone()),
+        provider_name: chosen_record.map(|c| c.provider.clone()),
+        model_id: settlement
+            .model_id
+            .clone()
+            .or_else(|| chosen_record.map(|c| c.model_id.clone())),
+        model_canonical_name: chosen_record.map(|c| c.model.clone()),
+        model_upstream_model_id: chosen_record.map(|c| c.upstream_model_id.clone()),
+        credential_id: served_credential_id,
+        credential_name,
+        decision_json: None,
+        status: Some(settlement.status),
+        error_class: settlement.error_class.map(str::to_owned),
+        error_detail: settlement.error_detail.clone(),
+        upstream_status,
+        provider_error_code,
+        bytes_in: Some(settlement.bytes_in as i64),
+        bytes_out: Some(settlement.bytes_out as i64),
+        user_id: Some(settlement.meta.user_id.clone()),
+        api_key_id,
+        input_tokens: usage.and_then(|u| u.input_tokens),
+        output_tokens: usage.and_then(|u| u.output_tokens),
+        cost_usd,
+        tokens_estimated: Some(i64::from(tokens_estimated)),
+        latency_ms: Some(latency_ms),
+        lifecycle: reports::LogLifecycle::Settled,
+    }
+}
+
+async fn settle(state: &AppState, settlement: &Settlement) -> reports::RequestLogEntry {
     let (usage, tokens_estimated) = resolve_usage(settlement);
     let occurred_at = catalog::now_ts();
     let decision_json = settlement.decision.to_json().to_string();
@@ -3832,6 +3971,19 @@ async fn settle(state: &AppState, settlement: &Settlement) {
         .unwrap_or_else(|_| chrono::Utc::now());
     let day = money::day_key(state.config.tz, started_at);
 
+    let settled_entry = settled_log_entry(
+        settlement,
+        occurred_at.clone(),
+        api_key_id.clone(),
+        served_credential_id.clone(),
+        upstream_status,
+        provider_error_code.clone(),
+        usage.as_ref(),
+        cost.cost_usd,
+        tokens_estimated,
+        latency_ms,
+    );
+
     let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
         Err(e) => {
@@ -3840,7 +3992,8 @@ async fn settle(state: &AppState, settlement: &Settlement) {
                 request_id = %settlement.meta.request_id,
                 "usage accounting unavailable"
             );
-            return;
+            state.live_logs.record_settled(settled_entry.clone());
+            return settled_entry;
         }
     };
 
@@ -3997,6 +4150,9 @@ async fn settle(state: &AppState, settlement: &Settlement) {
             "usage accounting write failed"
         );
     }
+
+    state.live_logs.record_settled(settled_entry.clone());
+    settled_entry
 }
 
 /// The offerings a saved combo would actually choose from right now: the same
@@ -8257,6 +8413,7 @@ mod tests {
         let row = |id: &str, cooled: bool| CredentialRow {
             id: id.to_string(),
             provider_id: "provider".to_string(),
+            label: id.to_string(),
             secret_cipher: "cipher".to_string(),
             headers_json: None,
             cooldown_until: cooled.then(|| "2999-01-01T00:00:00Z".to_string()),
@@ -8308,6 +8465,7 @@ mod tests {
         let row = |id: &str, balance: Option<f64>, gate: &str| CredentialRow {
             id: id.to_string(),
             provider_id: "provider".to_string(),
+            label: id.to_string(),
             secret_cipher: "cipher".to_string(),
             headers_json: None,
             cooldown_until: None,
@@ -8401,6 +8559,7 @@ mod tests {
                 required_efforts: None,
                 min_context_length: None,
                 default_effort: None,
+                price_class: None,
                 mix_profile: None,
                 stickiness: None,
             },
@@ -8614,6 +8773,7 @@ mod tests {
                 required_efforts: None,
                 min_context_length: None,
                 default_effort: None,
+                price_class: None,
                 mix_profile: None,
                 stickiness: None,
             },
@@ -9525,6 +9685,7 @@ mod tests {
                 required_efforts: None,
                 min_context_length: None,
                 default_effort: None,
+                price_class: None,
                 mix_profile: None,
                 stickiness: sticky.then(|| crate::combos::StickinessInput {
                     enabled: Some(true),

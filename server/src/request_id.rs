@@ -17,10 +17,23 @@
 
 use axum::Router;
 use axum::extract::Request;
-use axum::http::{Extensions, HeaderName};
+use axum::http::{Extensions, HeaderName, HeaderValue};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
+use tower_http::request_id::{
+    MakeRequestId, PropagateRequestIdLayer, RequestId, SetRequestIdLayer,
+};
+
+/// Generates a fresh monotonic ULID for every request (`x-request-id`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MakeRequestUlid;
+
+impl MakeRequestId for MakeRequestUlid {
+    fn make_request_id<B>(&mut self, _request: &axum::http::Request<B>) -> Option<RequestId> {
+        let id = crate::ulid::new_id();
+        HeaderValue::from_str(&id).ok().map(RequestId::new)
+    }
+}
 
 /// The client's own `x-request-id` value, preserved by [`strip`] before the
 /// middleware stamps the server id.
@@ -55,7 +68,7 @@ where
 {
     let header = HeaderName::from_static("x-request-id");
     app.layer(PropagateRequestIdLayer::new(header.clone()))
-        .layer(SetRequestIdLayer::new(header, MakeRequestUuid))
+        .layer(SetRequestIdLayer::new(header, MakeRequestUlid))
         .layer(middleware::from_fn(strip))
 }
 
@@ -117,7 +130,7 @@ mod tests {
     async fn without_a_client_id_the_server_still_stamps_one() {
         let (server, client, echoed) = round_trip(None).await;
         assert_eq!(client, "-", "no echo when the client sent none");
-        assert!(!server.is_empty());
+        assert_eq!(server.len(), crate::ulid::ULID_LEN);
         assert_eq!(echoed.as_deref(), Some(server.as_str()));
     }
 }

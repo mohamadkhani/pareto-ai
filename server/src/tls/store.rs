@@ -215,7 +215,7 @@ mod tests {
     use rcgen::{CertificateParams, KeyPair};
 
     fn temp_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("gateway-tls-store-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("gateway-tls-store-{}", crate::ulid::new_id()));
         fs::create_dir_all(&dir).expect("temp dir");
         dir
     }

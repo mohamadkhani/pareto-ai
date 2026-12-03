@@ -23,6 +23,14 @@ export type ComboStrategy = 'ordered' | 'weighted' | 'round_robin';
  */
 export type ComboPool = 'members' | 'all';
 
+/**
+ * The price class a catalog pool keeps (D69): `any` (`Any`), only offerings
+ * with a known zero price (`Free only`), or only offerings with a known
+ * non-zero price (`Paid only`). Unpriced and variable-price offerings are
+ * neither free nor paid.
+ */
+export type PriceClass = 'any' | 'free' | 'paid';
+
 /** How a sticky pin finds its session (D35). */
 export type StickinessKeySource = 'auto' | 'header';
 
@@ -81,6 +89,8 @@ export interface Combo {
   min_context_length: number | null;
   /** `reasoning_effort` sent when the request names none; null leaves it alone. */
   default_effort: string | null;
+  /** Which prices a `pool = all` combo keeps (D69). */
+  price_class: PriceClass;
   /** Stored order: the fallback chain for `ordered`, the rotation for `round_robin`. */
   members: ComboMember[];
   enabled: boolean;
@@ -126,6 +136,8 @@ export interface ComboInput {
   min_context_length?: number | null;
   /** `reasoning_effort` sent when the request names none. */
   default_effort?: string | null;
+  /** `any` (default), `free`, or `paid`; catalog pools only (D69). */
+  price_class?: PriceClass;
   /** A mix profile id or name; null uses the global default (D34). */
   mix_profile?: string | null;
   /** Session stickiness; absent means disabled with the defaults. */
@@ -207,6 +219,11 @@ export const POOL_REASON_LABELS: Record<string, string> = {
   unpriced: 'Unpriced',
   below_min_quality: 'Below minimum quality',
   above_max_price: 'Above maximum mix price',
+  no_reasoning: 'No reasoning support',
+  effort_unsupported: 'Effort not supported',
+  context_too_small: 'Context below requirement',
+  not_free: 'Paid (free-only pool)',
+  not_paid: 'Free (paid-only pool)',
 };
 
 /** One group of exclusions that share a reason. */

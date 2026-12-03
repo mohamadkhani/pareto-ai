@@ -2277,7 +2277,7 @@ async fn record_run(
     conn: &mut SqliteConnection,
     run: RunRecord<'_>,
 ) -> Result<String, sqlx::Error> {
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = crate::ulid::new_id();
     let detail = run.detail.map(Value::to_string);
     sqlx::query(
         "INSERT INTO connector_runs \

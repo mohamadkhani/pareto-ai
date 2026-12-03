@@ -316,6 +316,21 @@
         <ui-switch [(checked)]="switchDisabled" label="Disabled switch" [disabled]="true" />
         <ui-switch label="Unchecked switch" />
       </div>
+      <div class="row">
+        <ui-field
+          label="Price class"
+          hint="Free is a known zero price; unpriced models are neither."
+        >
+          <ui-segmented [options]="priceClassOptions" [(value)]="priceClass" />
+        </ui-field>
+        <ui-field label="Disabled segmented control">
+          <ui-segmented
+            [options]="priceClassOptions"
+            [(value)]="priceClassDisabled"
+            [disabled]="true"
+          />
+        </ui-field>
+      </div>
     </section>
 
     <section class="block">
@@ -326,6 +341,10 @@
         <ui-badge tone="warning">manual</ui-badge>
         <ui-badge tone="danger">failed</ui-badge>
         <ui-badge tone="info">synced</ui-badge>
+        <ui-badge tone="info">
+          <ui-spinner size="sm" label="" />
+          in flight
+        </ui-badge>
         <ui-badge tone="accent">admin</ui-badge>
       </div>
     </section>

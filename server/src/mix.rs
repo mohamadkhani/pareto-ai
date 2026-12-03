@@ -592,7 +592,7 @@ impl MixProfiles {
                 validated.name
             )));
         }
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = crate::ulid::new_id();
         let now = catalog::now_ts();
         sqlx::query(
             "INSERT INTO token_mix_profiles \

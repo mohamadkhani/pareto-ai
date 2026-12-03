@@ -18,6 +18,8 @@ import {
  */
 export interface FieldContext {
   readonly id: Signal<string>;
+  /** The `<label>` element's id, for controls a label cannot point at. */
+  readonly labelId: Signal<string>;
   readonly describedBy: Signal<string | null>;
   readonly invalid: Signal<boolean>;
 }
@@ -55,8 +57,13 @@ export class UiField implements FieldContext {
 
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly projectedId = signal<string | null>(null);
+  /** False when the projected control is a group (a label cannot point at it). */
+  private readonly labelableControl = signal(true);
   private readonly generatedId = `ui-field-${++nextFieldId}`;
   readonly id = computed(() => this.controlId() || this.projectedId() || this.generatedId);
+  readonly labelId = computed(() => `${this.id()}-label`);
+  /** The `for` target; null when the control names itself via `aria-labelledby`. */
+  readonly labelFor = computed(() => (this.labelableControl() ? this.id() : null));
   readonly hintId = computed(() => `${this.id()}-hint`);
   readonly errorId = computed(() => `${this.id()}-error`);
 
@@ -75,12 +82,15 @@ export class UiField implements FieldContext {
     // second change-detection pass; the signal keeps controls in sync when a
     // projected id changes later.
     afterEveryRender(() => {
-      if (this.controlId() !== '') {
-        return;
-      }
       const control = this.host.nativeElement.querySelector<HTMLElement>(
         'input[id], select[id], textarea[id]',
       );
+      if (this.labelableControl() !== (control !== null)) {
+        this.labelableControl.set(control !== null);
+      }
+      if (this.controlId() !== '') {
+        return;
+      }
       const id = control?.id ?? null;
       if (id === null) {
         return;

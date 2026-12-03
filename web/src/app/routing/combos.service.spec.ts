@@ -20,6 +20,7 @@ function comboFixture(overrides: Partial<Combo> = {}): Combo {
     required_efforts: null,
     min_context_length: null,
     default_effort: null,
+    price_class: 'any',
     members: [{ offering_id: 'off1', weight: 1 }],
     enabled: true,
     rr_cursor: 0,

@@ -17,6 +17,7 @@ import { UiEmpty } from '../ui/empty';
 import { UiField } from '../ui/field';
 import { UiInput } from '../ui/input';
 import { UiSelect } from '../ui/select';
+import { type SegmentedOption, UiSegmented } from '../ui/segmented';
 import { UiSwitch } from '../ui/switch';
 import { UiTable } from '../ui/table';
 import { type TabItem, UiTabs } from '../ui/tabs';
@@ -30,6 +31,7 @@ import type {
   ComboStrategy,
   ComboWeights,
   ComboWeightsInput,
+  PriceClass,
   StickinessKeySource,
   WeightComponent,
   WeightPreset,
@@ -63,6 +65,8 @@ interface ComboDraft {
   requiredEfforts: string[];
   minContextLength: string;
   defaultEffort: string;
+  /** Which prices a catalog pool keeps (D69). */
+  priceClass: PriceClass;
   /** A mix profile id, or '' for the global default. */
   mixProfile: string;
   stickinessEnabled: boolean;
@@ -75,6 +79,13 @@ export const EFFORT_LABELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'
 
 /** The four custom weight inputs, in form order. */
 const WEIGHT_FIELDS: readonly WeightComponent[] = ['price', 'speed', 'quality', 'reliability'];
+
+/** The three price classes a catalog pool keeps (D69). */
+const PRICE_CLASS_OPTIONS: readonly SegmentedOption[] = [
+  { value: 'any', label: 'Any' },
+  { value: 'free', label: 'Free only' },
+  { value: 'paid', label: 'Paid only' },
+];
 
 const WEIGHT_LABELS: Record<WeightComponent, string> = {
   price: 'Price',
@@ -103,8 +114,8 @@ const STICKINESS_TTLS: ReadonlyArray<{ seconds: number; label: string }> = [
 
 /** The server's own words for a catalog pool with no constraint. */
 const UNCONSTRAINED_POOL_MESSAGE =
-  'pool = all requires at least one constraint (min_quality or max_mix_price_per_m); an ' +
-  'unconstrained catalog pool is almost always a mistake';
+  'pool = all requires at least one constraint (min_quality, max_mix_price_per_m, or ' +
+  'price_class); an unconstrained catalog pool is almost always a mistake';
 
 /** The server's own words for a non-weighted catalog pool. */
 const CATALOG_POOL_STRATEGY_MESSAGE =
@@ -136,6 +147,7 @@ type PreviewSource = { kind: 'draft'; input: ComboInput } | { kind: 'saved'; com
     UiField,
     UiInput,
     UiSelect,
+    UiSegmented,
     UiSwitch,
     UiTable,
     UiTabs,
@@ -184,6 +196,7 @@ export class Combos {
   protected readonly weightFields = WEIGHT_FIELDS;
   protected readonly weightLabels = WEIGHT_LABELS;
   protected readonly weightsModes = WEIGHTS_MODES;
+  protected readonly priceClassOptions = PRICE_CLASS_OPTIONS;
   protected readonly strategies: readonly ComboStrategy[] = ['ordered', 'weighted', 'round_robin'];
   protected readonly strategyLabels = STRATEGY_LABELS;
 
@@ -240,7 +253,7 @@ export class Combos {
     }
     const quality = this.draft().minQuality.trim();
     const price = this.draft().maxMixPrice.trim();
-    if (quality === '' && price === '') {
+    if (quality === '' && price === '' && this.draft().priceClass === 'any') {
       return this.attempted() ? UNCONSTRAINED_POOL_MESSAGE : '';
     }
     if (quality !== '' && (!Number.isFinite(Number(quality)) || Number(quality) < 0)) {
@@ -406,6 +419,12 @@ export class Combos {
     if (combo.default_effort !== null) {
       parts.push(`default effort ${combo.default_effort}`);
     }
+    if (combo.price_class === 'free') {
+      parts.push('free only');
+    }
+    if (combo.price_class === 'paid') {
+      parts.push('paid only');
+    }
     return parts.join(' · ') || 'no constraint';
   }
 
@@ -453,6 +472,7 @@ export class Combos {
       requiredEfforts: [...(combo.required_efforts ?? [])],
       minContextLength: combo.min_context_length === null ? '' : String(combo.min_context_length),
       defaultEffort: combo.default_effort ?? '',
+      priceClass: combo.price_class,
       mixProfile: combo.mix_profile ?? '',
       stickinessEnabled: combo.stickiness.enabled,
       stickinessTtl: combo.stickiness.ttl_seconds,
@@ -543,6 +563,10 @@ export class Combos {
 
   protected setDefaultEffort(value: string): void {
     this.draft.update((draft) => ({ ...draft, defaultEffort: value }));
+  }
+
+  protected setPriceClass(value: string): void {
+    this.draft.update((draft) => ({ ...draft, priceClass: priceClassFromValue(value) }));
   }
 
   protected setMixProfile(value: string): void {
@@ -813,6 +837,7 @@ export class Combos {
         this.draft().requiredEfforts.length === 0 ? null : [...this.draft().requiredEfforts],
       min_context_length: nullableNumber(this.draft().minContextLength),
       default_effort: this.draft().defaultEffort === '' ? null : this.draft().defaultEffort,
+      price_class: pool === 'all' ? this.draft().priceClass : 'any',
       mix_profile: this.draft().mixProfile === '' ? null : this.draft().mixProfile,
       stickiness: {
         enabled: this.draft().stickinessEnabled,
@@ -853,6 +878,7 @@ function emptyDraft(): ComboDraft {
     requiredEfforts: [],
     minContextLength: '',
     defaultEffort: '',
+    priceClass: 'any',
     mixProfile: '',
     stickinessEnabled: false,
     stickinessTtl: 1800,
@@ -864,6 +890,17 @@ function emptyDraft(): ComboDraft {
 function nullableNumber(value: string): number | null {
   const trimmed = value.trim();
   return trimmed === '' ? null : Number(trimmed);
+}
+
+function priceClassFromValue(value: string): PriceClass {
+  switch (value) {
+    case 'free':
+    case 'paid':
+    case 'any':
+      return value;
+    default:
+      return 'any';
+  }
 }
 
 function strategyFromValue(value: string): ComboStrategy {
@@ -904,6 +941,7 @@ function comboInputOf(combo: Combo, enabled: boolean): ComboInput {
     pool: combo.pool,
     min_quality: combo.min_quality,
     max_mix_price_per_m: combo.max_mix_price_per_m,
+    price_class: combo.price_class,
     mix_profile: combo.mix_profile,
     stickiness: { ...combo.stickiness },
   };

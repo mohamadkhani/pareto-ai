@@ -640,7 +640,7 @@ async fn apply_success(
     parsed: Catalog,
 ) -> Result<SyncOutcome, SyncError> {
     let finished_at = catalog::now_ts();
-    let run_id = uuid::Uuid::new_v4().to_string();
+    let run_id = crate::ulid::new_id();
     let mut tx = pool.begin().await?;
 
     let provider_id = ensure_provider(&mut tx).await?;
@@ -836,7 +836,7 @@ async fn apply_failure(
     error: &str,
 ) -> Result<SyncOutcome, SyncError> {
     let finished_at = catalog::now_ts();
-    let run_id = uuid::Uuid::new_v4().to_string();
+    let run_id = crate::ulid::new_id();
     let mut tx = pool.begin().await?;
 
     let previous = last_success(&mut tx).await?;
@@ -971,7 +971,7 @@ async fn ensure_provider(conn: &mut sqlx::SqliteConnection) -> Result<String, Sy
         return Ok(id);
     }
 
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = crate::ulid::new_id();
     let now = catalog::now_ts();
     sqlx::query(
         "INSERT INTO providers (id, name, kind, base_url, enabled, created_at, updated_at) \
@@ -1059,7 +1059,7 @@ async fn create_model(
     let modalities_input = modalities_json(&model.input_modalities);
     let modalities_output = modalities_json(&model.output_modalities);
     let now = catalog::now_ts();
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = crate::ulid::new_id();
     sqlx::query(
         "INSERT INTO models \
            (id, canonical_name, modalities_input, modalities_output, \
@@ -1119,7 +1119,7 @@ async fn upsert_offering(
             Ok(id)
         }
         None => {
-            let id = uuid::Uuid::new_v4().to_string();
+            let id = crate::ulid::new_id();
             sqlx::query(
                 "INSERT INTO offerings \
                    (id, provider_id, model_id, upstream_model_id, enabled, \

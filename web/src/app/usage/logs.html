@@ -51,6 +51,13 @@
           }
         </ui-select>
       </ui-field>
+      <ui-field label="Request ID" [controlId]="'logs-request-id'">
+        <ui-input
+          [value]="requestIdFilter()"
+          placeholder="ULID or prefix"
+          (valueChange)="onRequestIdFilterChange($event)"
+        />
+      </ui-field>
       <span class="spacer"></span>
       <ui-button [disabled]="loading()" (clicked)="reload()">Refresh</ui-button>
     </div>
@@ -78,7 +85,7 @@
           </thead>
           <tbody>
             @for (entry of entries(); track entry.request_id) {
-              <tr [class.money-event]="isMoneyEvent(entry)">
+              <tr [class.money-event]="isMoneyEvent(entry)" [class.in-flight]="isInFlight(entry)">
                 <td class="col-time">{{ formatTime(entry.occurred_at) }}</td>
                 <td>{{ userName(entry.user_id) }}</td>
                 <td class="col-model">
@@ -121,9 +128,12 @@
                 </td>
                 <td>
                   @if (statusBadge(entry); as badge) {
-                    <ui-badge [tone]="badge.tone" [attr.title]="badge.title">{{
-                      badge.label
-                    }}</ui-badge>
+                    <ui-badge [tone]="badge.tone" [attr.title]="badge.title">
+                      @if (isInFlight(entry)) {
+                        <ui-spinner size="sm" label="" />
+                      }
+                      {{ badge.label }}
+                    </ui-badge>
                   } @else {
                     —
                   }
@@ -286,7 +296,9 @@
                       }
                     </section>
 
-                    @if (expandedDecision(); as decision) {
+                    @if (decisionLoading() === entry.request_id) {
+                      <p class="state-note">Loading routing decision…</p>
+                    } @else if (expandedDecision(); as decision) {
                       <section class="routing">
                         <h3>Why this model</h3>
                         <app-decision-panel [decision]="decision" />

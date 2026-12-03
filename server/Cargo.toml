@@ -37,7 +37,7 @@ rustls-pemfile = "2.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10"
-sqlx = { version = "0.8.6", features = ["runtime-tokio-rustls", "sqlite", "migrate", "chrono", "uuid"] }
+sqlx = { version = "0.8.6", features = ["runtime-tokio-rustls", "sqlite", "migrate", "chrono"] }
 subtle = "2.6"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
@@ -47,7 +47,6 @@ tower-http = { version = "0.6.11", features = ["trace", "cors", "request-id"] }
 tracing = { version = "0.1.44", features = ["attributes"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 utoipa = { version = "5.5.0", features = ["axum_extras"] }
-uuid = { version = "1.29.2", features = ["v4", "serde"] }
 x509-parser = "0.18"
 zeroize = "1.9"
 

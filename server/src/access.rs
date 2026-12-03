@@ -139,7 +139,7 @@ pub async fn create_grant(
     };
 
     let now = catalog::now_ts();
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = crate::ulid::new_id();
     let mut tx = pool.begin().await?;
 
     // Write-first (review m3): the INSERT is the transaction's first
@@ -521,7 +521,7 @@ mod tests {
     }
 
     async fn pool() -> (std::path::PathBuf, SqlitePool) {
-        let dir = std::env::temp_dir().join(format!("gateway-grants-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("gateway-grants-{}", crate::ulid::new_id()));
         let pool = crate::db::open(&dir.join("gateway.db"))
             .await
             .expect("open");
@@ -529,7 +529,7 @@ mod tests {
     }
 
     async fn seed_user(pool: &SqlitePool) -> String {
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = crate::ulid::new_id();
         sqlx::query(
             "INSERT INTO users (id, email, display_name, password_hash, role, is_active) \
              VALUES (?, ?, 'G', 'x', 'user', 1)",
@@ -543,7 +543,7 @@ mod tests {
     }
 
     async fn seed_model(pool: &SqlitePool) -> String {
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = crate::ulid::new_id();
         sqlx::query("INSERT INTO models (id, canonical_name) VALUES (?, ?)")
             .bind(&id)
             .bind(format!("m-{id}"))

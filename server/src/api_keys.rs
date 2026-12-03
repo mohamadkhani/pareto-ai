@@ -227,7 +227,7 @@ pub async fn create_key(
 
     let (key, key_hash) = generate()?;
     let now = ts(chrono::Utc::now());
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = crate::ulid::new_id();
     let prefix: String = key.chars().take(PREFIX_CHARS).collect();
 
     let mut tx = pool.begin().await?;
@@ -734,11 +734,11 @@ mod tests {
     }
 
     async fn pool_with_user() -> (std::path::PathBuf, SqlitePool, String) {
-        let dir = std::env::temp_dir().join(format!("gateway-keys-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("gateway-keys-{}", crate::ulid::new_id()));
         let pool = crate::db::open(&dir.join("gateway.db"))
             .await
             .expect("open");
-        let user_id = uuid::Uuid::new_v4().to_string();
+        let user_id = crate::ulid::new_id();
         sqlx::query(
             "INSERT INTO users (id, email, display_name, password_hash, role, is_active) \
              VALUES (?, ?, 'Key Owner', 'x', 'user', 1)",
