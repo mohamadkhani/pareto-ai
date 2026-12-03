@@ -2122,6 +2122,51 @@ mod tests {
         );
     }
 
+    /// D69: the price class is the only constraint of a free-only pool, so a
+    /// value lost between the request and the row would silently turn the
+    /// combo into an unconstrained "everything" pool. Read it back from the
+    /// database after both the insert and the update.
+    #[tokio::test]
+    async fn the_price_class_is_stored_and_kept_on_update() {
+        let s = seeded().await;
+        let actor = Actor {
+            user_id: &s.uid,
+            ip: "127.0.0.1",
+        };
+        let pool = &s.app.state.pool;
+
+        let mut draft = input("free-pool", "weighted", &[] as &[&str]);
+        draft.pool = Some("all".to_string());
+        draft.price_class = Some("free".to_string());
+        let created = create(pool, &actor, &draft).await.expect("create");
+        assert_eq!(created.price_class, PriceClass::Free);
+
+        let loaded = load_by_name(pool, "free-pool")
+            .await
+            .expect("load")
+            .expect("combo exists");
+        assert_eq!(loaded, created);
+        assert_eq!(
+            loaded.price_class,
+            PriceClass::Free,
+            "inserted, not default"
+        );
+
+        let mut paid = draft;
+        paid.price_class = Some("paid".to_string());
+        let updated = update(pool, &actor, &loaded.id, &paid)
+            .await
+            .expect("update")
+            .expect("combo exists");
+        assert_eq!(updated.price_class, PriceClass::Paid);
+
+        let reloaded = load_by_name(pool, "free-pool")
+            .await
+            .expect("load")
+            .expect("combo exists");
+        assert_eq!(reloaded.price_class, PriceClass::Paid, "updated in the row");
+    }
+
     #[tokio::test]
     async fn weights_accept_presets_and_partial_overrides() {
         let s = seeded().await;
