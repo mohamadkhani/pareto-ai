@@ -219,6 +219,9 @@ export const POOL_REASON_LABELS: Record<string, string> = {
   unpriced: 'Unpriced',
   below_min_quality: 'Below minimum quality',
   above_max_price: 'Above maximum mix price',
+  no_reasoning: 'No reasoning support',
+  effort_unsupported: 'Effort not supported',
+  context_too_small: 'Context below requirement',
   not_free: 'Paid (free-only pool)',
   not_paid: 'Free (paid-only pool)',
 };
