@@ -34,15 +34,16 @@
               "budgets": [
                 {
                   "type": "initial",
-                  // 880 kB: the initial total (~853 kB) includes the richer
+                  // 900 kB: the initial total (~892 kB) includes the richer
                   // dashboard (sparkline, attention strip, activity card), the
                   // user drawer (now with the SVG access map), the searchable
-                  // combobox primitive, the design system's fonts
+                  // combobox primitive, the segmented control used by the combo
+                  // price-class filter, the design system's fonts
                   // (`@fontsource-variable`), the global token and primitive
                   // CSS, and the shared primitive chunk. The `/styleguide` and
                   // `/access-map` routes are lazy-loaded and not part of this
                   // number.
-                  "maximumWarning": "880kB",
+                  "maximumWarning": "900kB",
                   "maximumError": "1MB"
                 },
                 {

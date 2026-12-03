@@ -1604,3 +1604,46 @@ file, comments included, and any later edit stops startup on a database that
 already applied it with `migration 25 was previously applied but has been
 modified`. Its header still names `0022` because those are the bytes that were
 applied; only a recreated database would allow correcting that comment.
+
+### D69. A catalog pool can be filtered by price class
+
+**Decision (user, 2026-12-02):** a `pool = 'all'` combo stores one
+`price_class` field — `any` (default), `free`, or `paid` — and keeps only the
+offerings of that class. It is the only way to build a free-only or a paid-only
+combo: `max_mix_price_per_m` cannot express it, because a zero cap is rejected
+and the mix price deliberately excludes `request_fee`.
+
+Rules:
+
+- **Free** means the offering's price row is a known zero: `input_per_m` and
+  `output_per_m` are both `0`, `cache_read_per_m` and `cache_write_per_m` are
+  `0` or absent (they fall back to input), `reasoning_per_m` is `0` or absent
+  (it falls back to output), and `request_fee` is `0` or absent. The same
+  fallbacks are what `mix_price` uses, so a row is free exactly when every
+  component the blend would charge is zero.
+- **Paid** means a known price with at least one non-zero component above.
+- A row with no price, a missing input or output component, or
+  `variable_price = 1` is neither free nor paid: it appears under `any` only
+  and is excluded from the two filtered classes as `unpriced`. The `:free`
+  suffix in a model id is not a signal and is never consulted.
+- The class is a constraint in its own right: `pool = 'all'` still requires at
+  least one of `min_quality`, `max_mix_price_per_m`, or a non-`any`
+  `price_class`. A free-only pool therefore needs no dummy quality floor or
+  price cap.
+- `price_class` applies to catalog pools only. `pool = 'members'` rejects any
+  value other than `any`, because an explicit member list already names
+  offerings by id.
+
+**Why one three-state field:** "free only" and "paid only" are mutually
+exclusive answers to one question, so a single `price_class` cannot contradict
+itself the way two booleans could, and a switch cannot represent "paid only"
+at all.
+
+**Consequences:** migration `0026` adds the column with default `any`, so every
+existing combo keeps its behaviour. The combo API reads and writes
+`price_class` as a string; the preview and `decision_json` gain the exclusion
+reasons `not_free` and `not_paid` and reuse `unpriced` for an unknown price.
+Rows without a price now behave differently in one place: a free-only pool
+excludes them even when no price cap is set. The admin console exposes the
+choice as a segmented control in the Pool section, built on the new
+`ui-segmented` primitive.

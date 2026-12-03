@@ -194,6 +194,38 @@ pub struct PriceRow {
     pub updated_at: String,
 }
 
+impl PriceRow {
+    /// Whether this row holds a known price at all: not variable, with an
+    /// input and an output component present.
+    pub fn is_priced(&self) -> bool {
+        self.variable_price == 0 && self.input_per_m.is_some() && self.output_per_m.is_some()
+    }
+
+    /// The free/paid class of a known price: `Some(true)` for free,
+    /// `Some(false)` for paid, and `None` when the row is unpriced or
+    /// variable — which is neither free nor paid (D69).
+    pub fn free_class(&self) -> Option<bool> {
+        self.is_priced().then(|| self.is_free())
+    }
+
+    /// Whether this row is a **known zero price**: input and output are both
+    /// zero, every cache/reasoning component is zero or inherits a zero
+    /// input/output, and `request_fee` is zero or absent.
+    ///
+    /// A missing core price and a variable price are unknown, never free; so
+    /// is any non-zero component.
+    pub fn is_free(&self) -> bool {
+        let is_zero = |value: Option<f64>| value == Some(0.0);
+        self.variable_price == 0
+            && is_zero(self.input_per_m)
+            && is_zero(self.output_per_m)
+            && is_zero(self.cache_read_per_m.or(self.input_per_m))
+            && is_zero(self.cache_write_per_m.or(self.input_per_m))
+            && is_zero(self.reasoning_per_m.or(self.output_per_m))
+            && self.request_fee.is_none_or(|fee| fee == 0.0)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Views (responses; secret-free by construction)
 // ---------------------------------------------------------------------------
@@ -931,5 +963,87 @@ mod tests {
         })
         .expect("serialize");
         assert_eq!(text, r#"{"supported":true}"#);
+    }
+
+    fn price_row(
+        input_per_m: Option<f64>,
+        output_per_m: Option<f64>,
+        request_fee: Option<f64>,
+    ) -> PriceRow {
+        PriceRow {
+            offering_id: "off-1".to_string(),
+            input_per_m,
+            output_per_m,
+            cache_read_per_m: None,
+            cache_write_per_m: None,
+            reasoning_per_m: None,
+            request_fee,
+            variable_price: 0,
+            currency: "USD".to_string(),
+            source: "manual".to_string(),
+            source_url: None,
+            fetched_at: None,
+            updated_by: None,
+            created_at: "2026-11-16T00:00:00.000Z".to_string(),
+            updated_at: "2026-11-16T00:00:00.000Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn only_a_known_zero_price_is_free() {
+        assert!(price_row(Some(0.0), Some(0.0), Some(0.0)).is_free());
+        assert!(price_row(Some(0.0), Some(0.0), None).is_free(), "no fee");
+
+        assert!(
+            !price_row(Some(0.0), Some(0.0), Some(0.01)).is_free(),
+            "a per-request fee is a cost"
+        );
+        assert!(
+            !price_row(None, Some(0.0), Some(0.0)).is_free(),
+            "unknown input is not free"
+        );
+        assert!(
+            !price_row(Some(0.0), None, Some(0.0)).is_free(),
+            "unknown output is not free"
+        );
+        assert!(
+            !price_row(Some(0.0), Some(0.1), Some(0.0)).is_free(),
+            "a non-zero component is not free"
+        );
+
+        let mut cache = price_row(Some(0.0), Some(0.0), Some(0.0));
+        cache.cache_read_per_m = Some(0.5);
+        assert!(!cache.is_free(), "an explicit cache price is a cost");
+        cache.cache_read_per_m = None;
+        assert!(cache.is_free(), "a missing cache price inherits zero input");
+
+        let mut variable = price_row(Some(0.0), Some(0.0), Some(0.0));
+        variable.variable_price = 1;
+        assert!(!variable.is_free(), "a variable price is unknown");
+    }
+
+    #[test]
+    fn the_free_class_separates_free_paid_and_unknown() {
+        assert_eq!(
+            price_row(Some(0.0), Some(0.0), None).free_class(),
+            Some(true)
+        );
+        assert_eq!(
+            price_row(Some(2.0), Some(8.0), Some(0.1)).free_class(),
+            Some(false)
+        );
+        assert_eq!(
+            price_row(None, Some(0.0), None).free_class(),
+            None,
+            "unpriced is neither free nor paid"
+        );
+
+        let mut variable = price_row(Some(0.0), Some(0.0), None);
+        variable.variable_price = 1;
+        assert_eq!(
+            variable.free_class(),
+            None,
+            "a variable price is neither free nor paid"
+        );
     }
 }

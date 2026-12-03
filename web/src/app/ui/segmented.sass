@@ -1,0 +1,41 @@
+:host
+  display: block
+.segmented
+  display: flex
+  width: 100%
+  gap: var(--space-1)
+  padding: var(--space-1)
+  border: 1px solid var(--border)
+  border-radius: var(--radius-sm)
+  background: var(--surface-sunken)
+.segmented[aria-invalid='true']
+  border-color: var(--danger)
+.segment
+  flex: 1 1 0
+  min-height: var(--control-height-sm)
+  padding: var(--space-1) var(--space-2)
+  border: 0
+  border-radius: var(--radius-xs)
+  background: none
+  color: var(--text-muted)
+  font-family: var(--font-body)
+  font-size: var(--text-small)
+  font-weight: var(--weight-medium)
+  white-space: nowrap
+  cursor: pointer
+.segment:hover:not(:disabled):not([aria-checked='true'])
+  color: var(--text)
+  background: var(--surface-hover)
+.segment[aria-checked='true']
+  background: var(--surface)
+  color: var(--text)
+  box-shadow: var(--shadow-sm)
+  font-weight: var(--weight-semibold)
+.segment:focus-visible
+  outline: var(--focus-ring-width) solid var(--focus-ring)
+  outline-offset: var(--focus-ring-offset)
+.segment:disabled
+  cursor: not-allowed
+  opacity: 0.55
+:host(.is-disabled) .segment
+  cursor: not-allowed

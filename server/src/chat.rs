@@ -1568,6 +1568,10 @@ pub async fn execute(
                                     .get(&candidate.offering_id)
                                     .and_then(Option::as_ref)
                                     .cloned(),
+                                is_free: prices
+                                    .get(&candidate.offering_id)
+                                    .and_then(Option::as_ref)
+                                    .and_then(catalog::PriceRow::free_class),
                                 signal,
                                 reasoning: reasoning_by_offering.remove(&candidate.offering_id),
                                 context_length: candidate.context_length,
@@ -2352,6 +2356,7 @@ pub(crate) async fn pool_items(
             provider: candidate.provider_name.clone(),
             quality: quality_score,
             mix_price,
+            is_free: price.as_ref().and_then(catalog::PriceRow::free_class),
             signal,
             reasoning: reasoning_by_offering.remove(&candidate.offering_id),
             context_length: candidate.context_length,
@@ -8422,6 +8427,7 @@ mod tests {
                 required_efforts: None,
                 min_context_length: None,
                 default_effort: None,
+                price_class: None,
                 mix_profile: None,
                 stickiness: None,
             },
@@ -8635,6 +8641,7 @@ mod tests {
                 required_efforts: None,
                 min_context_length: None,
                 default_effort: None,
+                price_class: None,
                 mix_profile: None,
                 stickiness: None,
             },
@@ -9546,6 +9553,7 @@ mod tests {
                 required_efforts: None,
                 min_context_length: None,
                 default_effort: None,
+                price_class: None,
                 mix_profile: None,
                 stickiness: sticky.then(|| crate::combos::StickinessInput {
                     enabled: Some(true),
