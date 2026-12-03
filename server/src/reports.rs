@@ -591,6 +591,9 @@ pub struct RequestLogEntry {
     /// The provider that served the request (resolved through the offering).
     pub provider_id: Option<String>,
     pub provider_name: Option<String>,
+    /// The OpenRouter upstream provider slug the offering pinned (D71); `None`
+    /// for a direct provider or an unrouted offering.
+    pub route: Option<String>,
     /// The model the offering resolves to, and the id sent upstream.
     pub model_id: Option<String>,
     pub model_canonical_name: Option<String>,
@@ -820,6 +823,8 @@ pub struct LogFilter<'a> {
     pub error_class: Option<&'a str>,
     pub provider_id: Option<&'a str>,
     pub offering_id: Option<&'a str>,
+    /// One OpenRouter upstream provider slug (`offerings.route`, D71).
+    pub route: Option<&'a str>,
     /// Case-insensitive prefix (or exact match) on `request_id` or
     /// `client_request_id`.
     pub request_id_prefix: Option<&'a str>,
@@ -857,6 +862,11 @@ impl LogFilter<'_> {
         }
         if let Some(o) = self.offering_id
             && entry.resolved_offering_id.as_deref() != Some(o)
+        {
+            return false;
+        }
+        if let Some(r) = self.route
+            && entry.route.as_deref() != Some(r)
         {
             return false;
         }
@@ -898,6 +908,8 @@ pub struct AttemptEntry {
     /// The provider that owns the offering, and its name.
     pub provider_id: Option<String>,
     pub provider_name: Option<String>,
+    /// The OpenRouter upstream provider slug the offering pinned (D71).
+    pub route: Option<String>,
     /// The model the offering resolves to, and the id sent upstream.
     pub model_id: Option<String>,
     pub model_canonical_name: Option<String>,
@@ -930,8 +942,10 @@ pub struct ErrorSummaryRow {
 /// `request_id DESC`. Dynamic SQL predicates are emitted only for active
 /// filters so SQLite uses `PRIMARY KEY (request_id)` or the composite indexes
 /// in `0025_request_logs_indexes.sql`. `decision_json` is omitted from the
-/// list query and loaded on demand via [`get_request_decision`]. Failure mode:
-/// [`sqlx::Error`].
+/// list query and loaded on demand via [`get_request_decision`]. Each entry
+/// carries the resolved target's names and ids (provider, route, model,
+/// credential) joined from the catalog, so the console renders names without a
+/// client-side lookup (D64, D71). Failure mode: [`sqlx::Error`].
 pub async fn list_request_logs(
     pool: &SqlitePool,
     filter: &LogFilter<'_>,
@@ -941,7 +955,7 @@ pub async fn list_request_logs(
                 l.requested_model, l.resolved_offering_id, l.status, \
                 l.error_class, l.error_detail, l.bytes_in, l.bytes_out, l.user_id, l.api_key_id, \
                 l.credential_id, l.upstream_status, l.provider_error_code, \
-                o.provider_id, pr.name AS provider_name, o.model_id, \
+                o.provider_id, pr.name AS provider_name, o.route, o.model_id, \
                 m.canonical_name AS model_canonical_name, \
                 o.upstream_model_id AS model_upstream_model_id, \
                 c.label AS credential_name, \
@@ -970,6 +984,9 @@ pub async fn list_request_logs(
     if let Some(offering_id) = filter.offering_id {
         qb.push(" AND l.resolved_offering_id = ")
             .push_bind(offering_id);
+    }
+    if let Some(route) = filter.route {
+        qb.push(" AND o.route = ").push_bind(route);
     }
     if let Some(raw_prefix) = filter.request_id_prefix {
         let upper = raw_prefix.to_ascii_uppercase();
@@ -1109,7 +1126,7 @@ pub async fn list_attempts(
         "SELECT t.id, t.request_id, t.occurred_at, t.offering_id, t.credential_id, t.outcome, \
                 t.upstream_status, t.provider_error_code, t.error_detail, t.latency_ms, t.ttft_ms, \
                 t.output_tokens, \
-                o.provider_id, pr.name AS provider_name, o.model_id, \
+                o.provider_id, pr.name AS provider_name, o.route, o.model_id, \
                 m.canonical_name AS model_canonical_name, \
                 o.upstream_model_id AS model_upstream_model_id, \
                 c.label AS credential_name \
@@ -1848,6 +1865,7 @@ mod tests {
             resolved_offering_id: None,
             provider_id: None,
             provider_name: None,
+            route: None,
             model_id: None,
             model_canonical_name: None,
             model_upstream_model_id: None,

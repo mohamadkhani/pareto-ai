@@ -21,10 +21,14 @@ function comboFixture(overrides: Partial<Combo> = {}): Combo {
     min_context_length: null,
     default_effort: null,
     price_class: 'any',
+    sort: 'price',
+    sort_2: 'quality',
+    sort_3: 'reliability',
+    provider_selection: 'mix_price',
     members: [{ offering_id: 'off1', weight: 1 }],
     enabled: true,
     rr_cursor: 0,
-    stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto' },
+    stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto', price_tolerance_pct: 5 },
     ...overrides,
   };
 }
