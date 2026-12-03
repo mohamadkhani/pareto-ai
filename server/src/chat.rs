@@ -324,9 +324,10 @@ pub(crate) struct Candidate {
     /// Rotated in-request on a credential-attributable failure (see
     /// [`credential_attributable`]).
     credential: Option<Credential>,
-    /// Every eligible credential of this offering's provider, in the same
-    /// deterministic preference order as [`ordered_credentials`] (not cooled and
-    /// not breaker-open first, then cooled, then breaker-open). The first
+    /// Every credential of this offering's provider that the caller may use
+    /// (the grants filter narrows this list before routing, D9), in the same
+    /// deterministic preference order as [`ordered_credentials`] (not cooled
+    /// and not breaker-open first, then cooled, then breaker-open). The first
     /// entry is `credential` when it was selected from this list.
     credentials: Vec<Credential>,
 }
@@ -1273,6 +1274,52 @@ fn signal_for(
     signal
 }
 
+/// Narrows one candidate to the credentials its caller may use (D9/D59) and
+/// re-points the serving credential at the first survivor.
+///
+/// Every offering of one provider shares that provider's credential list, and
+/// the router had already picked the first entry for all of them. Dropping the
+/// candidate on that one pick's verdict would silently remove every offering
+/// of the provider when the caller is denied that credential, even though the
+/// provider's other credentials (and therefore its other offerings) are
+/// allowed. A deny on the model or the offering still drops the candidate,
+/// because no credential choice can rescue it. Returns whether the candidate
+/// survives.
+fn narrow_to_allowed_credentials(
+    grants: &access::Grants,
+    role: crate::auth::Role,
+    user_id: &str,
+    api_key_id: Option<&str>,
+    candidate: &mut Candidate,
+) -> bool {
+    // No credential means the pair is evaluated alone; the attempt path then
+    // reports the missing credential separately, as before.
+    if candidate.credentials.is_empty() {
+        return grants.allows(
+            role,
+            user_id,
+            api_key_id,
+            &candidate.model_id,
+            &candidate.offering_id,
+            None,
+        );
+    }
+    let mut credentials = std::mem::take(&mut candidate.credentials);
+    credentials.retain(|credential| {
+        grants.allows(
+            role,
+            user_id,
+            api_key_id,
+            &candidate.model_id,
+            &candidate.offering_id,
+            Some(credential.id.as_str()),
+        )
+    });
+    candidate.credentials = credentials;
+    candidate.credential = candidate.credentials.first().cloned();
+    !candidate.credentials.is_empty()
+}
+
 /// Runs the full pipeline. Failure mode: every [`ChatFailure`] is ready for
 /// the uniform error response; accounting rows are written before returning
 /// (or before the first response byte, for streams).
@@ -1361,10 +1408,11 @@ pub async fn execute(
     }
 
     // Access control (decisions D9 and D59): a candidate survives only when
-    // the user's verdict allows its model, offering, and credential, and the
-    // key's verdict allows them too when the key has grants of its own; a key
-    // without grants inherits the user's verdict. Admins are allowed by
-    // default; a request whose candidates are all denied is a 403, never a 404.
+    // the user's verdict allows its model, offering, and one of its
+    // credentials, and the key's verdict allows them too when the key has
+    // grants of its own; a key without grants inherits the user's verdict.
+    // Admins are allowed by default; a request whose candidates are all denied
+    // is a 403, never a 404.
     let api_key_id = meta.api_key.as_ref().map(|key| key.key_id.as_str());
     let grants = access::Grants::load(&state.pool, &meta.user_id, api_key_id)
         .await
@@ -1372,18 +1420,8 @@ pub async fn execute(
             tracing::error!(error = %e, "loading grants failed");
             ChatFailure::internal()
         })?;
-    candidates.retain(|candidate| {
-        grants.allows(
-            meta.role,
-            &meta.user_id,
-            api_key_id,
-            &candidate.model_id,
-            &candidate.offering_id,
-            candidate
-                .credential
-                .as_ref()
-                .map(|credential| credential.id.as_str()),
-        )
+    candidates.retain_mut(|candidate| {
+        narrow_to_allowed_credentials(&grants, meta.role, &meta.user_id, api_key_id, candidate)
     });
     if candidates.is_empty() {
         let failure = ChatFailure::new(
@@ -7478,6 +7516,100 @@ mod tests {
         let blocked = send(s.app.router(), bearer(&created.key, chat_body("m", false))).await;
         assert_eq!(blocked.status, StatusCode::FORBIDDEN, "{}", blocked.body);
         assert_eq!(blocked.body["error"]["code"], "access_denied");
+    }
+
+    /// A deny on one credential must not take the provider's other credentials
+    /// with it: an offering is served by the first credential the caller may
+    /// use, so denying the router's first pick moves to the next allowed
+    /// credential instead of removing every offering on that provider (D9).
+    #[tokio::test]
+    async fn a_credential_deny_keeps_the_providers_other_offerings_usable() {
+        let stub = Stub::spawn(vec![completion(usage_json(11, 7))]).await;
+        let s = seeded().await;
+        let (provider_id, primary) =
+            provider_with_credential(&s.app, &s.uid, "p1", &stub.base_url, None).await;
+        let secondary = add_credential(&s.app, &s.uid, &provider_id, "secondary").await;
+        // Inside one tier the router orders credentials by id, so the deny has
+        // to target the smaller id to cover the router's first pick.
+        let (denied, served) = match primary < secondary {
+            true => (primary.clone(), secondary.clone()),
+            false => (secondary.clone(), primary.clone()),
+        };
+        let model_id = model(&s.app, &s.uid, "m", None, Some(128)).await;
+        offering(
+            &s.app,
+            &s.uid,
+            &provider_id,
+            &model_id,
+            "test-model",
+            "2026-01-01T00:00:01.000Z",
+            None,
+        )
+        .await;
+        let owner = s
+            .app
+            .create_user("owner@example.test", Role::User, true)
+            .await;
+        let actor = Actor {
+            user_id: &s.uid,
+            ip: "127.0.0.1",
+        };
+        let created = crate::api_keys::create_key(
+            &s.app.state.pool,
+            &actor,
+            &owner,
+            &crate::api_keys::ApiKeyInput {
+                name: "sdk".to_string(),
+                expires_at: None,
+                scopes: None,
+                rate_limit_rpm: None,
+                rate_limit_tpm: None,
+            },
+        )
+        .await
+        .expect("key");
+        // The account may use the model through any credential of the
+        // provider, except the one explicitly denied.
+        for (resource_type, resource_id, mode) in [
+            ("model", model_id.clone(), "allow"),
+            ("credential", denied.clone(), "deny"),
+        ] {
+            crate::access::create_grant(
+                &s.app.state.pool,
+                &actor,
+                &crate::access::GrantInput {
+                    subject_type: "user".to_string(),
+                    subject_id: owner.clone(),
+                    resource_type: resource_type.to_string(),
+                    resource_id,
+                    mode: mode.to_string(),
+                },
+            )
+            .await
+            .expect("grant");
+        }
+
+        let response = send(
+            s.app.router(),
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {}", created.key),
+                )
+                .body(Body::from(chat_body("m", false).to_string()))
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+        let log = log_rows(&s.app).await.pop().expect("log row");
+        assert_eq!(
+            log.credential_id.as_deref(),
+            Some(served.as_str()),
+            "the denied credential is skipped, not the whole provider"
+        );
     }
 
     /// The reservation is settled with the cost of the *chosen* offering and
