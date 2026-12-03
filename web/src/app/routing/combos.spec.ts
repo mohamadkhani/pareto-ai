@@ -662,14 +662,14 @@ describe('Combos', () => {
     fixture.detectChanges();
 
     // Only weighted is selectable for a catalog pool; the others stay in the
-    // list (with the server's explanation) but are disabled.
+    // list (with the UI's explanation) but are disabled.
     const strategy = root.querySelector<HTMLSelectElement>('#combo-strategy');
     const ordered = strategy?.querySelector<HTMLOptionElement>('option[value="ordered"]');
     const roundRobin = strategy?.querySelector<HTMLOptionElement>('option[value="round_robin"]');
     expect(strategy?.value).toBe('weighted');
     expect(ordered?.disabled).toBe(true);
     expect(roundRobin?.disabled).toBe(true);
-    expect(root.textContent).toContain('only supports the weighted strategy');
+    expect(root.textContent).toContain('always uses weighted');
 
     typeInto(root, '#combo-min-quality', '1400');
     typeInto(root, '#combo-max-mix-price', '2.5');

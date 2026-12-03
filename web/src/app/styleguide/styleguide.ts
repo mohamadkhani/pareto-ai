@@ -12,6 +12,7 @@ import { type ComboboxOption, UiCombobox } from '../ui/combobox';
 import { UiDialog } from '../ui/dialog';
 import { UiEmpty } from '../ui/empty';
 import { UiField } from '../ui/field';
+import { UiHelp } from '../ui/help';
 import { UiIconButton } from '../ui/icon-button';
 import { UiInput } from '../ui/input';
 import { UiLinkButton } from '../ui/link-button';
@@ -51,6 +52,7 @@ interface TokenSwatch {
     UiDialog,
     UiEmpty,
     UiField,
+    UiHelp,
     UiIconButton,
     UiInput,
     UiLinkButton,
