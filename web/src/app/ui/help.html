@@ -1,0 +1,22 @@
+<button
+  type="button"
+  class="trigger"
+  [attr.aria-label]="label()"
+  [attr.aria-expanded]="open()"
+  [attr.aria-controls]="panelId"
+  (click)="toggle()"
+>
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 11.4v5.1" stroke-linecap="round" />
+    <circle cx="12" cy="7.9" r="1.05" fill="currentColor" stroke="none" />
+  </svg>
+</button>
+<div
+  class="panel"
+  [class.hover-only]="hovered() && !pinned()"
+  [attr.id]="panelId"
+  [hidden]="!open()"
+>
+  <div class="panel-text"><ng-content /></div>
+</div>

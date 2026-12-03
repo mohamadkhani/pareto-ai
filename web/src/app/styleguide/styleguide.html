@@ -334,6 +334,27 @@
     </section>
 
     <section class="block">
+      <h3>Info disclosure</h3>
+      <div class="row">
+        <span class="help-demo-title">Routing</span>
+        <ui-help label="About routing and weights">
+          <p class="help-demo-copy">How the pool is ordered and priced for each request.</p>
+          <p class="help-demo-copy">
+            Presets rank by one component with no health penalties; balanced and custom weights
+            subtract them. Capability, budget, and breaker filters run first.
+          </p>
+        </ui-help>
+      </div>
+      <p class="note">
+        Reference text sits behind the trigger; operational hints that change what the operator
+        types stay inline on the field. A mouse hover previews the panel after a short intent delay,
+        a click pins it open, and a click outside or Escape dismisses it without closing the
+        surrounding dialog. Touch ignores hover, so a tap toggles the panel once. The trigger is a
+        real button with <code>aria-expanded</code> and <code>aria-controls</code>.
+      </p>
+    </section>
+
+    <section class="block">
       <h3>Badges</h3>
       <div class="row">
         <ui-badge>neutral</ui-badge>

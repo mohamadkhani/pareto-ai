@@ -125,17 +125,28 @@
       @if (formError()) {
         <ui-banner tone="danger">{{ formError() }}</ui-banner>
       }
-      <section class="form-section">
-        <header class="section-head">
-          <h3>Basics</h3>
-          <p class="section-hint">Requests address this pool as combo:&lt;name&gt;.</p>
-        </header>
-        <div class="basics-row">
+
+      <div class="form-column">
+        <section class="form-section">
+          <header class="section-head">
+            <h3>Basics</h3>
+            <ui-help label="About the combo name" [stretch]="true">
+              <p class="help-copy">
+                Requests address this pool as <code>combo:&lt;name&gt;</code>.
+              </p>
+            </ui-help>
+            <ui-switch
+              class="section-toggle"
+              [checked]="draft().enabled"
+              label="Enabled"
+              (checkedChange)="setEnabled($event)"
+            />
+          </header>
           <ui-field
             label="Name"
             controlId="combo-name"
             [error]="nameError()"
-            hint="Fixed after creation."
+            hint="Cannot be changed after creation."
           >
             <ui-input
               [value]="draft().name"
@@ -144,88 +155,224 @@
               (valueChange)="setName($event)"
             />
           </ui-field>
-          <ui-switch
-            [checked]="draft().enabled"
-            label="Enabled"
-            (checkedChange)="setEnabled($event)"
-          />
-        </div>
-      </section>
+        </section>
 
-      <section class="form-section">
-        <header class="section-head">
-          <h3>Pool</h3>
-          <p class="section-hint">A fixed member list, or the whole catalog by rule.</p>
-        </header>
-        <ui-tabs
-          [tabs]="poolTabs"
-          [selected]="draft().pool"
-          label="Combo pool"
-          (selectedChange)="setPool($event)"
-        >
-          @if (catalogPool()) {
-            <div class="constraint-grid">
-              <ui-field
-                label="Minimum quality"
-                controlId="combo-min-quality"
-                hint="Inclusive; blank means no floor."
-              >
-                <ui-input
-                  type="number"
-                  inputmode="decimal"
-                  [value]="draft().minQuality"
-                  placeholder="unconstrained"
-                  (valueChange)="setMinQuality($event)"
+        <section class="form-section">
+          <header class="section-head">
+            <h3>Pool</h3>
+            <ui-help label="About the pool" [stretch]="true">
+              <p class="help-copy">A fixed member list, or the whole catalog by rule.</p>
+              <p class="help-copy">
+                With the catalog pool at least one constraint is required — an unconstrained
+                “everything” combo is almost always a mistake.
+              </p>
+            </ui-help>
+          </header>
+
+          <ui-tabs
+            [tabs]="poolTabs"
+            [selected]="draft().pool"
+            label="Combo pool"
+            (selectedChange)="setPool($event)"
+          >
+            @if (catalogPool()) {
+              <div class="constraint-grid">
+                <ui-field
+                  label="Minimum quality"
+                  controlId="combo-min-quality"
+                  hint="Inclusive. Blank means no minimum."
+                >
+                  <ui-input
+                    type="number"
+                    inputmode="decimal"
+                    [value]="draft().minQuality"
+                    placeholder="unconstrained"
+                    (valueChange)="setMinQuality($event)"
+                  />
+                </ui-field>
+                <ui-field
+                  label="Maximum mix price ($/M)"
+                  controlId="combo-max-mix-price"
+                  hint="Inclusive. Models with no known price are excluded."
+                >
+                  <ui-input
+                    type="number"
+                    inputmode="decimal"
+                    [value]="draft().maxMixPrice"
+                    placeholder="unconstrained"
+                    (valueChange)="setMaxMixPrice($event)"
+                  />
+                </ui-field>
+                <ui-field
+                  label="Price class"
+                  controlId="combo-price-class"
+                  hint="Free means a known $0 price; unpriced models match neither filter."
+                >
+                  <ui-segmented
+                    [options]="priceClassOptions"
+                    [value]="draft().priceClass"
+                    (valueChange)="setPriceClass($event)"
+                  />
+                </ui-field>
+              </div>
+              @if (constraintError()) {
+                <p class="field-error" role="alert">{{ constraintError() }}</p>
+              }
+            } @else {
+              @if (members().length > 0) {
+                <ol class="member-list">
+                  @for (member of members(); track member.offering_id; let i = $index) {
+                    <li class="member-row">
+                      <div class="member-head">
+                        <span class="order">{{ i + 1 }}</span>
+                        <span class="member-label">{{ offeringLabel(member.offering_id) }}</span>
+                      </div>
+                      <div class="member-controls">
+                        <div class="member-weight">
+                          <ui-field label="Weight">
+                            <ui-input
+                              type="number"
+                              inputmode="decimal"
+                              [value]="member.weight.toString()"
+                              (valueChange)="setMemberWeight(i, $event)"
+                            />
+                          </ui-field>
+                        </div>
+                        <ui-button
+                          size="sm"
+                          variant="ghost"
+                          [disabled]="i === 0"
+                          (clicked)="moveMember(i, -1)"
+                          >Up</ui-button
+                        >
+                        <ui-button
+                          size="sm"
+                          variant="ghost"
+                          [disabled]="i === members().length - 1"
+                          (clicked)="moveMember(i, 1)"
+                          >Down</ui-button
+                        >
+                        <ui-button
+                          class="member-remove"
+                          size="sm"
+                          variant="ghost"
+                          (clicked)="removeMember(i)"
+                          >Remove</ui-button
+                        >
+                      </div>
+                    </li>
+                  }
+                </ol>
+              } @else {
+                <p class="note">No members yet — pick an offering below to add the first one.</p>
+              }
+
+              <ui-field label="Add offering" controlId="combo-member-picker">
+                <ui-combobox
+                  [value]="memberPicker()"
+                  placeholder="Choose an offering…"
+                  [options]="addableOfferingOptions()"
+                  (valueChange)="addMember($event)"
                 />
               </ui-field>
-              <ui-field
-                label="Maximum mix price ($/M)"
-                controlId="combo-max-mix-price"
-                hint="Inclusive; unknown prices are excluded."
-              >
-                <ui-input
-                  type="number"
-                  inputmode="decimal"
-                  [value]="draft().maxMixPrice"
-                  placeholder="unconstrained"
-                  (valueChange)="setMaxMixPrice($event)"
-                />
-              </ui-field>
-              <ui-field
-                label="Price class"
-                controlId="combo-price-class"
-                hint="Free is a known zero price; unpriced models are neither."
-              >
-                <ui-segmented
-                  [options]="priceClassOptions"
-                  [value]="draft().priceClass"
-                  (valueChange)="setPriceClass($event)"
-                />
-              </ui-field>
-            </div>
-            @if (constraintError()) {
-              <p class="field-error" role="alert">{{ constraintError() }}</p>
+
+              @if (membersError()) {
+                <p class="field-error" role="alert">{{ membersError() }}</p>
+              }
+              @if (memberWeightsError()) {
+                <p class="field-error" role="alert">{{ memberWeightsError() }}</p>
+              }
             }
-            <ui-banner tone="info">
-              At least one constraint is required — an unconstrained “everything” combo is almost
-              always a mistake.
-            </ui-banner>
-          } @else {
-            <p class="section-hint">
-              Use all models to pick by rule instead of maintaining a fixed list.
-            </p>
-          }
-        </ui-tabs>
+          </ui-tabs>
+        </section>
 
-        <!-- Capability filters (D66). They apply to both pool kinds, so they
-             sit outside the pool tabs. Every one is off unless the operator
-             sets it, and off means it excludes nobody. -->
+        <section class="form-section">
+          <header class="section-head">
+            <h3>Routing</h3>
+            <ui-help label="About routing and weights" [stretch]="true">
+              <p class="help-copy">How the pool is ordered and priced for each request.</p>
+              <p class="help-copy">
+                Presets rank by one component with no health penalties; balanced and custom weights
+                subtract them. Capability, budget, and breaker filters run first.
+              </p>
+              <p class="help-copy">
+                The mix price blends component prices at the profile's token shares and is what
+                routing compares. Billing never uses it.
+              </p>
+            </ui-help>
+          </header>
+
+          <div class="field-grid">
+            <ui-field label="Strategy" controlId="combo-strategy" [hint]="strategyHint()">
+              <ui-select [value]="draft().strategy" (valueChange)="setStrategy($event)">
+                @for (strategy of strategies; track strategy) {
+                  <option [value]="strategy" [disabled]="catalogPool() && strategy !== 'weighted'">
+                    {{ strategyLabels[strategy] }}
+                  </option>
+                }
+              </ui-select>
+            </ui-field>
+
+            @if (showWeights()) {
+              <ui-field
+                label="Weights"
+                controlId="combo-weights-mode"
+                [error]="weightsError()"
+                hint="A preset, or custom weights for price, speed, quality and reliability."
+              >
+                <ui-select [value]="draft().weightsMode" (valueChange)="setWeightsMode($event)">
+                  <option value="balanced">balanced (default)</option>
+                  <option value="cheapest">cheapest</option>
+                  <option value="fastest">fastest</option>
+                  <option value="best">best</option>
+                  <option value="custom">custom</option>
+                </ui-select>
+              </ui-field>
+            }
+
+            <ui-field
+              label="Mix profile"
+              controlId="combo-mix-profile"
+              hint="Token shares used to blend the mix price."
+            >
+              <ui-select [value]="draft().mixProfile" (valueChange)="setMixProfile($event)">
+                <option value="">Global default</option>
+                @for (profile of mixProfiles(); track profile.id) {
+                  <option [value]="profile.id">{{ profile.name }}</option>
+                }
+              </ui-select>
+            </ui-field>
+          </div>
+
+          @if (showWeights()) {
+            @if (draft().weightsMode === 'custom') {
+              <div class="weight-grid">
+                @for (field of weightFields; track field) {
+                  <ui-field [label]="weightLabels[field]" [controlId]="'combo-weight-' + field">
+                    <ui-input
+                      type="number"
+                      inputmode="decimal"
+                      [value]="draft().weights[field].toString()"
+                      (valueChange)="setWeight(field, $event)"
+                    />
+                  </ui-field>
+                }
+              </div>
+              <p class="note">Weights are relative; at least one must be above zero.</p>
+            }
+          }
+        </section>
+      </div>
+
+      <div class="form-column">
         <section class="form-section">
           <header class="section-head">
             <h3>Capability filters</h3>
-            <p class="section-hint">
-              Narrow the members by what they can do. Nothing is filtered until you set it.
-            </p>
+            <ui-help label="About capability filters" [stretch]="true">
+              <p class="help-copy">
+                Narrow the members by what they can do. Nothing is filtered until you set it.
+              </p>
+            </ui-help>
           </header>
 
           <ui-switch
@@ -237,7 +384,7 @@
           <ui-field
             label="Required effort labels"
             controlId="combo-required-efforts"
-            hint="A member must accept every label you check. Members that never stated their labels do not qualify."
+            hint="Members must accept every label you check. No effort data means excluded."
           >
             <div class="effort-row">
               @for (label of effortLabels; track label) {
@@ -253,11 +400,11 @@
           @if (capabilityError()) {
             <p class="field-error" role="alert">{{ capabilityError() }}</p>
           }
-          <div class="constraint-grid">
+          <div class="field-grid">
             <ui-field
               label="Minimum context window (tokens)"
               controlId="combo-min-context"
-              hint="Blank means no floor. Members whose window is unknown do not qualify."
+              hint="Blank means no minimum. Models with an unknown window are excluded."
             >
               <ui-input
                 type="number"
@@ -270,7 +417,7 @@
             <ui-field
               label="Default effort"
               controlId="combo-default-effort"
-              hint="Sent when the caller names no reasoning effort. Blank leaves the request alone."
+              hint="Applied when the request sets no effort. Blank changes nothing."
             >
               <ui-select [value]="draft().defaultEffort" (valueChange)="setDefaultEffort($event)">
                 <option value="">Leave the request unchanged</option>
@@ -282,191 +429,54 @@
           </div>
         </section>
 
-        <ui-field
-          label="Mix profile"
-          controlId="combo-mix-profile"
-          hint="Overrides the global default for this combo's routing price."
-        >
-          <ui-select [value]="draft().mixProfile" (valueChange)="setMixProfile($event)">
-            <option value="">Global default</option>
-            @for (profile of mixProfiles(); track profile.id) {
-              <option [value]="profile.id">{{ profile.name }}</option>
-            }
-          </ui-select>
-        </ui-field>
-        <p class="note">Routing and previews use the mix price; billing keeps component prices.</p>
-      </section>
-
-      <section class="form-section">
-        <header class="section-head">
-          <h3>Strategy &amp; weights</h3>
-          <p class="section-hint">How the pool is ordered for each request.</p>
-        </header>
-        <div class="strategy-row">
-          <ui-field label="Strategy" controlId="combo-strategy" [hint]="strategyHint()">
-            <ui-select [value]="draft().strategy" (valueChange)="setStrategy($event)">
-              @for (strategy of strategies; track strategy) {
-                <option [value]="strategy" [disabled]="catalogPool() && strategy !== 'weighted'">
-                  {{ strategyLabels[strategy] }}
-                </option>
-              }
-            </ui-select>
-          </ui-field>
-
-          @if (showWeights()) {
-            <ui-field
-              label="Weights"
-              controlId="combo-weights-mode"
-              [error]="weightsError()"
-              hint="A named preset, or four custom components."
-            >
-              <ui-select [value]="draft().weightsMode" (valueChange)="setWeightsMode($event)">
-                <option value="balanced">balanced (default)</option>
-                <option value="cheapest">cheapest</option>
-                <option value="fastest">fastest</option>
-                <option value="best">best</option>
-                <option value="custom">custom</option>
-              </ui-select>
-            </ui-field>
-          }
-        </div>
-
-        @if (showWeights()) {
-          @if (draft().weightsMode === 'custom') {
-            <div class="weight-grid">
-              @for (field of weightFields; track field) {
-                <ui-field [label]="weightLabels[field]" [controlId]="'combo-weight-' + field">
-                  <ui-input
-                    type="number"
-                    inputmode="decimal"
-                    [value]="draft().weights[field].toString()"
-                    (valueChange)="setWeight(field, $event)"
-                  />
-                </ui-field>
-              }
-            </div>
-            <p class="note">Weights are relative; at least one must be above zero.</p>
-          }
-          <ui-banner tone="info">
-            Presets rank by one component with no health penalties (D24); balanced and custom
-            weights subtract them. Capability, budget, and breaker filters run first.
-          </ui-banner>
-        }
-      </section>
-
-      @if (!catalogPool()) {
         <section class="form-section">
           <header class="section-head">
-            <h3>Members</h3>
-            <p class="section-hint">
-              Order is the fallback chain for ordered and the rotation for round_robin.
-            </p>
+            <h3>Stickiness</h3>
+            <ui-help label="About stickiness" [stretch]="true">
+              <p class="help-copy">
+                Pin one offering per session to keep the provider's prompt cache warm.
+              </p>
+              <p class="help-copy">
+                Re-picking a model every turn turns a cached agent into an uncached one — up to ~5×
+                the price on the reference model.
+              </p>
+            </ui-help>
           </header>
 
-          @if (members().length > 0) {
-            <ol class="member-list">
-              @for (member of members(); track member.offering_id; let i = $index) {
-                <li class="member-row">
-                  <div class="member-head">
-                    <span class="order">{{ i + 1 }}</span>
-                    <span class="member-label">{{ offeringLabel(member.offering_id) }}</span>
-                  </div>
-                  <div class="member-controls">
-                    <div class="member-weight">
-                      <ui-field label="Weight">
-                        <ui-input
-                          type="number"
-                          inputmode="decimal"
-                          [value]="member.weight.toString()"
-                          (valueChange)="setMemberWeight(i, $event)"
-                        />
-                      </ui-field>
-                    </div>
-                    <ui-button
-                      size="sm"
-                      variant="ghost"
-                      [disabled]="i === 0"
-                      (clicked)="moveMember(i, -1)"
-                      >Up</ui-button
-                    >
-                    <ui-button
-                      size="sm"
-                      variant="ghost"
-                      [disabled]="i === members().length - 1"
-                      (clicked)="moveMember(i, 1)"
-                      >Down</ui-button
-                    >
-                    <ui-button size="sm" variant="ghost" (clicked)="removeMember(i)"
-                      >Remove</ui-button
-                    >
-                  </div>
-                </li>
-              }
-            </ol>
-          }
-
-          <ui-field label="Add offering" controlId="combo-member-picker">
-            <ui-combobox
-              [value]="memberPicker()"
-              placeholder="Choose an offering…"
-              [options]="addableOfferingOptions()"
-              (valueChange)="addMember($event)"
-            />
-          </ui-field>
-
-          @if (membersError()) {
-            <p class="field-error" role="alert">{{ membersError() }}</p>
-          }
-          @if (memberWeightsError()) {
-            <p class="field-error" role="alert">{{ memberWeightsError() }}</p>
-          }
-        </section>
-      }
-
-      <section class="form-section">
-        <header class="section-head">
-          <h3>Stickiness</h3>
-          <p class="section-hint">
-            Pin one offering per session to keep the provider's prompt cache warm.
-          </p>
-        </header>
-        <div class="stickiness-row">
           <ui-switch
             [checked]="draft().stickinessEnabled"
             label="Pin the chosen offering per session"
             (checkedChange)="setStickinessEnabled($event)"
           />
           @if (draft().stickinessEnabled) {
-            <ui-field label="Pin lifetime" controlId="combo-stickiness-ttl">
-              <ui-select
-                [value]="draft().stickinessTtl.toString()"
-                (valueChange)="setStickinessTtl($event)"
+            <div class="field-grid">
+              <ui-field label="Pin lifetime" controlId="combo-stickiness-ttl">
+                <ui-select
+                  [value]="draft().stickinessTtl.toString()"
+                  (valueChange)="setStickinessTtl($event)"
+                >
+                  @for (ttl of stickinessOptions(); track ttl.seconds) {
+                    <option [value]="ttl.seconds.toString()">{{ ttl.label }}</option>
+                  }
+                </ui-select>
+              </ui-field>
+              <ui-field
+                label="Session key"
+                controlId="combo-stickiness-key"
+                [hint]="stickinessHint()"
               >
-                @for (ttl of stickinessOptions(); track ttl.seconds) {
-                  <option [value]="ttl.seconds.toString()">{{ ttl.label }}</option>
-                }
-              </ui-select>
-            </ui-field>
-            <ui-field
-              label="Session key"
-              controlId="combo-stickiness-key"
-              [hint]="stickinessHint()"
-            >
-              <ui-select
-                [value]="draft().stickinessKeySource"
-                (valueChange)="setStickinessKeySource($event)"
-              >
-                <option value="auto">auto (derive from the request)</option>
-                <option value="header">header (X-Session-Id)</option>
-              </ui-select>
-            </ui-field>
+                <ui-select
+                  [value]="draft().stickinessKeySource"
+                  (valueChange)="setStickinessKeySource($event)"
+                >
+                  <option value="auto">auto (derive from the request)</option>
+                  <option value="header">header (X-Session-Id)</option>
+                </ui-select>
+              </ui-field>
+            </div>
           }
-        </div>
-        <p class="note">
-          Re-picking a model every turn turns a cached agent into an uncached one — up to ~5× the
-          price on the reference model (D35).
-        </p>
-      </section>
+        </section>
+      </div>
     </form>
   }
 
@@ -502,11 +512,7 @@
   }
   @if (previewIsSaved()) {
     <div class="preview-session">
-      <ui-field
-        label="Session key"
-        controlId="preview-session-key"
-        hint="Optional X-Session-Id value; shows that session's current sticky pin."
-      >
+      <ui-field label="Session key" controlId="preview-session-key">
         <ui-input
           [value]="previewSessionKey()"
           placeholder="session-key"
@@ -515,6 +521,7 @@
       </ui-field>
       <ui-button [loading]="previewLoading()" (clicked)="refreshPreview()"> Refresh pin </ui-button>
     </div>
+    <p class="note">Optional X-Session-Id value; shows that session's current sticky pin.</p>
   }
   @if (previewLoading() && preview() === null) {
     <p class="empty-note">Computing the routing preview…</p>

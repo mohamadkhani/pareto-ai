@@ -1,0 +1,68 @@
+:host
+  position: relative
+  display: inline-flex
+.trigger
+  display: inline-flex
+  align-items: center
+  justify-content: center
+  width: 1.5rem
+  height: 1.5rem
+  padding: 0
+  border: 0
+  border-radius: var(--radius-full)
+  background: none
+  color: var(--text-muted)
+  cursor: pointer
+.trigger:hover
+  color: var(--accent)
+  background: var(--accent-soft)
+.trigger:focus-visible
+  outline: var(--focus-ring-width) solid var(--focus-ring)
+  outline-offset: var(--focus-ring-offset)
+.trigger[aria-expanded='true']
+  color: var(--accent)
+  background: var(--accent-soft)
+svg
+  width: 1rem
+  height: 1rem
+.panel
+  position: absolute
+  z-index: 20
+  inset-block-start: calc(100% + var(--space-2))
+  inset-inline-start: 0
+  width: 22rem
+  max-width: calc(100vw - 6rem)
+  padding: var(--space-3)
+  border: 1px solid var(--border-subtle)
+  border-radius: var(--radius-sm)
+  background: var(--surface-raised)
+  box-shadow: var(--shadow-md)
+  color: var(--text-muted)
+  font-size: var(--text-small)
+  line-height: var(--leading-normal)
+/*
+ * Bridge the gap between the trigger and the panel: without it the pointer
+ * leaves the host on the way down and a hover-opened panel would close.
+ */
+.panel::before
+  content: ''
+  position: absolute
+  inset-block-start: calc(-1 * var(--space-2))
+  inset-inline: 0
+  block-size: var(--space-2)
+.panel[hidden]
+  display: none
+/*
+ * A hover preview must not swallow clicks aimed at the control underneath it:
+ * it disappears the moment the pointer leaves the trigger, and a click on the
+ * trigger pins the panel (removing this class) when the text is worth keeping.
+ */
+.panel.hover-only
+  pointer-events: none
+@media (max-width: 40rem)
+  :host(.stretch)
+    position: static
+  :host(.stretch) .panel
+    inset-inline: 0
+    width: auto
+    max-width: none

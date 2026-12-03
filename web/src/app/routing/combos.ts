@@ -15,6 +15,7 @@ import { type ComboboxOption, UiCombobox } from '../ui/combobox';
 import { UiDialog } from '../ui/dialog';
 import { UiEmpty } from '../ui/empty';
 import { UiField } from '../ui/field';
+import { UiHelp } from '../ui/help';
 import { UiInput } from '../ui/input';
 import { UiSelect } from '../ui/select';
 import { type SegmentedOption, UiSegmented } from '../ui/segmented';
@@ -117,10 +118,9 @@ const UNCONSTRAINED_POOL_MESSAGE =
   'pool = all requires at least one constraint (min_quality, max_mix_price_per_m, or ' +
   'price_class); an unconstrained catalog pool is almost always a mistake';
 
-/** The server's own words for a non-weighted catalog pool. */
+/** Why a catalog pool cannot use ordered or round_robin. */
 const CATALOG_POOL_STRATEGY_MESSAGE =
-  'pool = all only supports the weighted strategy: ordered and round_robin need an explicit ' +
-  'member list';
+  'A catalog pool always uses weighted; ordered and round-robin need a member list.';
 
 /** What a preview was computed from, so Refresh can recompute it. */
 type PreviewSource = { kind: 'draft'; input: ComboInput } | { kind: 'saved'; combo: Combo };
@@ -145,6 +145,7 @@ type PreviewSource = { kind: 'draft'; input: ComboInput } | { kind: 'saved'; com
     UiDialog,
     UiEmpty,
     UiField,
+    UiHelp,
     UiInput,
     UiSelect,
     UiSegmented,
@@ -325,7 +326,7 @@ export class Combos {
       case 'round_robin':
         return 'Requests rotate over the members, starting at the top of the stored order.';
       case 'weighted':
-        return 'The pool is scored; a member weight multiplies its score.';
+        return 'Candidates are scored; each member weight scales its total.';
     }
   });
 
@@ -594,7 +595,7 @@ export class Combos {
   protected stickinessHint(): string {
     return this.draft().stickinessKeySource === 'header'
       ? 'Reads X-Session-Id; requests without it are not pinned.'
-      : 'Derived from the user or API key and the first message; X-Session-Id wins.';
+      : 'Derived from the user or API key and the first message; X-Session-Id takes precedence.';
   }
 
   /** True for the weights editor: presets only matter to the weighted strategy. */
