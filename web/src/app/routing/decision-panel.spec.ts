@@ -1,5 +1,10 @@
 import { type ComponentFixture, TestBed } from '@angular/core/testing';
-import type { CandidateScore, DecisionCandidate, DecisionRecord } from './routing.types';
+import {
+  parseDecision,
+  type CandidateScore,
+  type DecisionCandidate,
+  type DecisionRecord,
+} from './routing.types';
 import { DecisionPanel } from './decision-panel';
 
 function score(overrides: Partial<CandidateScore> = {}): CandidateScore {
@@ -231,5 +236,97 @@ describe('DecisionPanel', () => {
   it('hides the sticky block for records written before stickiness existed', async () => {
     const fixture = await create(record());
     expect((fixture.nativeElement as HTMLElement).textContent).not.toContain('Stickiness');
+  });
+
+  it('summarizes the candidates the record did not store', async () => {
+    const fixture = await create(
+      record({
+        omitted: { not_tried: 812, context: 96 },
+      }),
+    );
+    const root = fixture.nativeElement as HTMLElement;
+    const summary = root.querySelector('p.omission-summary');
+    const text = summary?.textContent ?? '';
+
+    expect(root.querySelectorAll('tbody tr')).toHaveLength(1);
+    expect(text).toContain('908 more candidates were not stored');
+    expect(text).toContain('812 not reached');
+    expect(text).toContain('96 context too small');
+  });
+
+  it('labels the disabled and price buckets a catalog pool writes', async () => {
+    const fixture = await create(
+      record({
+        omitted: { disabled: 2, above_max_price: 3 },
+      }),
+    );
+    const text =
+      (fixture.nativeElement as HTMLElement).querySelector('p.omission-summary')?.textContent ?? '';
+
+    expect(text).toContain('3 above maximum mix price');
+    expect(text).toContain('2 offering disabled');
+  });
+
+  it('shows the omitted counts even when every row was dropped', async () => {
+    const fixture = await create(
+      record({ candidates: [], omitted: { failed: 3 }, truncated: true }),
+    );
+    const text = (fixture.nativeElement as HTMLElement).textContent ?? '';
+
+    expect(text).toContain('No candidates were recorded');
+    expect(text).toContain('3 more candidates were not stored: 3 excluded (failed).');
+    expect(text).toContain('hit the 64 KiB cap');
+  });
+
+  it('notes the byte-cap truncation alongside the omitted counts', async () => {
+    const fixture = await create(record({ omitted: { not_tried: 4 }, truncated: true }));
+    const text =
+      (fixture.nativeElement as HTMLElement).querySelector('p.omission-summary')?.textContent ?? '';
+
+    expect(text).toContain('4 more candidates were not stored: 4 not reached.');
+    expect(text).toContain('hit the 64 KiB cap');
+  });
+
+  it('renders legacy records without an omission summary', async () => {
+    const fixture = await create(record());
+    const root = fixture.nativeElement as HTMLElement;
+
+    expect(root.querySelector('p.omission-summary')).toBeNull();
+    expect(root.textContent).not.toContain('not stored');
+  });
+});
+
+describe('parseDecision bounds', () => {
+  it('parses omitted counts and the truncated flag', () => {
+    const decision = parseDecision(
+      JSON.stringify({
+        candidates: [{ id: 'off1', outcome: 'chosen' }],
+        chosen_offering_id: 'off1',
+        reason: 'chosen',
+        omitted: { not_tried: 12, skipped_context: 3 },
+        truncated: true,
+      }),
+    );
+
+    expect(decision?.omitted).toEqual({ not_tried: 12, skipped_context: 3 });
+    expect(decision?.truncated).toBe(true);
+  });
+
+  it('keeps a legacy full array readable without the new fields', () => {
+    const decision = parseDecision(
+      JSON.stringify({
+        candidates: [
+          { id: 'off1', outcome: 'chosen' },
+          { id: 'off2', outcome: 'not_tried' },
+        ],
+        chosen_offering_id: 'off1',
+        reason: 'chosen',
+        routing: { strategy: 'fixed_order' },
+      }),
+    );
+
+    expect(decision?.candidates).toHaveLength(2);
+    expect(decision?.omitted).toBeUndefined();
+    expect(decision?.truncated).toBeUndefined();
   });
 });

@@ -2,6 +2,7 @@ import { ChangeDetectionStrategy, Component, input } from '@angular/core';
 import { UiBadge, type BadgeTone } from '../ui/badge';
 import { UiCard } from '../ui/card';
 import { UiTable } from '../ui/table';
+import { POOL_REASON_LABELS } from './combos.types';
 import type { CandidateScore, DecisionCandidate, DecisionRecord } from './routing.types';
 
 /** What kind of marker a score component carries. */
@@ -123,6 +124,51 @@ export class DecisionPanel {
       return null;
     }
     return this.decision().candidates.find((candidate) => candidate.id === pinned) ?? null;
+  }
+
+  /**
+   * One line for the candidates the record did not store (D72): per-outcome
+   * counts plus the byte-cap note. Records written before the bound carry
+   * every candidate and return null.
+   */
+  protected omissionSummary(): string | null {
+    const counts = this.decision().omitted ?? {};
+    const parts = Object.entries(counts)
+      .filter(([, count]) => count > 0)
+      .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
+      .map(([outcome, count]) => `${count} ${this.omittedLabel(outcome)}`);
+    const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
+    const truncated = this.decision().truncated === true;
+    if (parts.length === 0) {
+      return truncated
+        ? 'The stored decision hit the 64 KiB cap; only the rows above are available.'
+        : null;
+    }
+    const summary =
+      `${total} more candidate${total === 1 ? '' : 's'} ` +
+      `${total === 1 ? 'was' : 'were'} not stored: ${parts.join('; ')}.`;
+    return truncated ? `${summary} The record also hit the 64 KiB cap.` : summary;
+  }
+
+  /**
+   * Plain-language name for one omitted outcome bucket. A catalog pool writes
+   * the bare `PoolReason` tokens (`context`, `disabled`, …), so reuse the
+   * preview's labels; an unknown token falls back to its words.
+   */
+  private omittedLabel(outcome: string): string {
+    if (outcome === 'not_tried') {
+      return 'not reached';
+    }
+    const label = POOL_REASON_LABELS[outcome];
+    if (label) {
+      return label.charAt(0).toLowerCase() + label.slice(1);
+    }
+    return `excluded (${this.humanize(outcome)})`;
+  }
+
+  /** Turns a server outcome token such as `above_max_price` into words. */
+  private humanize(outcome: string): string {
+    return outcome.replaceAll('_', ' ');
   }
 
   private hasChosenId(): boolean {

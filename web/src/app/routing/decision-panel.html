@@ -195,5 +195,8 @@
         [0, 1] — it can be negative (penalties, member weights) or above 1.
       </p>
     }
+    @if (omissionSummary(); as summary) {
+      <p class="omission-summary">{{ summary }}</p>
+    }
   </div>
 </ui-card>
