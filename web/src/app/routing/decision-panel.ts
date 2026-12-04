@@ -166,11 +166,16 @@ export class DecisionPanel {
         return 'excluded by capability';
       case 'skipped_access':
         return 'excluded by access grants';
+      case 'skipped_disabled':
+        return 'excluded because disabled';
       default:
-        return outcome.startsWith('skipped_')
-          ? `excluded (${outcome.slice('skipped_'.length)})`
-          : `omitted (${outcome})`;
+        return `excluded (${this.humanize(outcome.replace(/^skipped_/, ''))})`;
     }
+  }
+
+  /** Turns a server outcome token such as `above_max_price` into words. */
+  private humanize(outcome: string): string {
+    return outcome.replaceAll('_', ' ');
   }
 
   private hasChosenId(): boolean {

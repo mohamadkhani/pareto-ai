@@ -254,6 +254,19 @@ describe('DecisionPanel', () => {
     expect(text).toContain('96 excluded by context');
   });
 
+  it('names disabled rows and humanizes pool-specific omitted outcomes', async () => {
+    const fixture = await create(
+      record({
+        omitted: { skipped_disabled: 2, above_max_price: 3 },
+      }),
+    );
+    const text =
+      (fixture.nativeElement as HTMLElement).querySelector('p.omission-summary')?.textContent ?? '';
+
+    expect(text).toContain('3 excluded (above max price)');
+    expect(text).toContain('2 excluded because disabled');
+  });
+
   it('notes the byte-cap truncation alongside the omitted counts', async () => {
     const fixture = await create(record({ omitted: { not_tried: 4 }, truncated: true }));
     const text =

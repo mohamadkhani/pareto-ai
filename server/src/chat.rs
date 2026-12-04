@@ -102,20 +102,18 @@ const CLIENT_DISCONNECTED_STATUS: i64 = 499;
 /// How many leading ranked candidates `decision_json` keeps so a "why not the
 /// one above it" question stays answerable (D72).
 const DECISION_TOP_RANKED: usize = 10;
-/// Soft row budget for `decision_json`. The chosen candidate and every
-/// attempted candidate are always kept, even past this budget (D72).
+/// Row budget for `decision_json`. The chosen candidate is unconditional;
+/// attempted, ranked, and filter-sample rows fill the rest of it (D72).
 const DECISION_MAX_ROWS: usize = 40;
 /// How many rows to keep per filter reason before folding the rest into counts
 /// (D72).
 const DECISION_ROWS_PER_REASON: usize = 5;
-/// Hard cap on the serialized decision; the row tail is dropped first, then
-/// free text is shortened (D72).
+/// Hard cap on the serialized decision. Every row except the chosen candidate
+/// is droppable, so a catalog pool cannot recreate the unbounded payload (D72).
 const DECISION_MAX_BYTES: usize = 64 * 1024;
-/// Explanation length used after the byte cap has already dropped every
-/// unprotected row.
-const DECISION_MAX_EXPLANATION_CHARS: usize = 280;
-/// Reason length used with [`DECISION_MAX_EXPLANATION_CHARS`].
-const DECISION_MAX_REASON_CHARS: usize = 2_000;
+/// Explanation length used when the chosen row alone exceeds
+/// [`DECISION_MAX_BYTES`]; attempts are never dropped to meet the cap (D72).
+const DECISION_MAX_EXPLANATION_CHARS: usize = 2_000;
 
 /// Everything the pipeline knows about the HTTP request around the body.
 #[derive(Debug, Clone)]
@@ -1021,19 +1019,19 @@ impl Decision {
     /// Serializes the routing decision stored in `request_logs.decision_json`.
     ///
     /// A catalog pool can consider thousands of offerings, so the record keeps
-    /// the chosen candidate, every attempted candidate, the leading ranked
-    /// rows, and a small sample per filter reason; the rest fold into
+    /// the chosen candidate, attempted candidates in routing order, the leading
+    /// ranked rows, and a small sample per filter reason; the rest fold into
     /// per-outcome `omitted` counts. The serialized record is capped at
-    /// [`DECISION_MAX_BYTES`], dropping unprotected rows first and shortening
-    /// free text only when the protected rows alone exceed the cap (D72).
+    /// [`DECISION_MAX_BYTES`] by dropping every row except the chosen candidate;
+    /// if that row alone is still too large, its explanation is shortened
+    /// (D72).
     fn to_json(&self) -> Value {
         let mut kept = self.initial_kept_rows();
         let mut omitted = self.omitted_counts(&kept);
         let mut truncated = false;
         let mut explanation_cap = None;
-        let mut reason_cap = None;
         loop {
-            let value = self.build_json(&kept, &omitted, truncated, explanation_cap, reason_cap);
+            let value = self.build_json(&kept, &omitted, truncated, explanation_cap);
             let bytes = serde_json::to_vec(&value)
                 .map(|raw| raw.len())
                 .unwrap_or(usize::MAX);
@@ -1048,39 +1046,59 @@ impl Decision {
                 truncated = true;
                 continue;
             }
+            // Only the chosen row is left. Keep it and its attempts, but its
+            // explanation may be shortened to fit the cap.
             if explanation_cap.is_none() {
                 explanation_cap = Some(DECISION_MAX_EXPLANATION_CHARS);
-                reason_cap = Some(DECISION_MAX_REASON_CHARS);
                 truncated = true;
                 continue;
             }
-            if reason_cap != Some(0) {
-                explanation_cap = Some(0);
-                reason_cap = Some(0);
-                truncated = true;
-                continue;
-            }
-            // The chosen row and its attempts alone exceed the cap. Keeping
-            // them is the documented priority, so return the smallest shape.
+            // Attempts alone exceed the cap; they are the documented priority.
             return value;
         }
+    }
+
+    /// Index of the row that represents the chosen candidate, if any.
+    fn chosen_index(&self) -> Option<usize> {
+        if let Some(chosen) = self.chosen_offering_id.as_deref()
+            && let Some(index) = self
+                .candidates
+                .iter()
+                .position(|record| record.id == chosen)
+        {
+            return Some(index);
+        }
+        self.candidates
+            .iter()
+            .position(|record| record.outcome == "chosen")
     }
 
     /// Rows the normal (pre-cap) budget keeps, in their original order.
     fn initial_kept_rows(&self) -> Vec<usize> {
         let total = self.candidates.len();
-        // A plain-model list is small enough to store whole, including every
-        // provider route (D71); only a catalog pool needs the bound.
-        if total <= DECISION_MAX_ROWS {
+        // A plain model (no combo) keeps every candidate, including every
+        // provider route (D71); the byte cap is its only bound.
+        if self.routing.combo.is_none() {
             return (0..total).collect();
         }
         let mut keep = vec![false; total];
-        for (index, kept) in keep.iter_mut().enumerate() {
-            if self.is_protected(index) {
-                *kept = true;
+        let mut kept_count = 0;
+        // The chosen row is unconditional.
+        if let Some(index) = self.chosen_index() {
+            keep[index] = true;
+            kept_count += 1;
+        }
+        // Attempted rows fill the remaining budget in routing order; past it,
+        // they are counted like any other omitted row.
+        for (index, record) in self.candidates.iter().enumerate() {
+            if keep[index] || kept_count >= DECISION_MAX_ROWS {
+                continue;
+            }
+            if record.outcome == "failed" || !record.credential_attempts.is_empty() {
+                keep[index] = true;
+                kept_count += 1;
             }
         }
-        let mut kept_count = keep.iter().filter(|kept| **kept).count();
         // The leading ranked rows answer "why not the one above the winner".
         for kept in keep.iter_mut().take(DECISION_TOP_RANKED) {
             if *kept || kept_count >= DECISION_MAX_ROWS {
@@ -1111,13 +1129,9 @@ impl Decision {
         (0..total).filter(|index| keep[*index]).collect()
     }
 
-    /// A candidate that must survive the byte cap: the chosen offering and
-    /// every candidate that was actually attempted.
+    /// The one row the byte cap can never drop: the chosen candidate.
     fn is_protected(&self, index: usize) -> bool {
-        let record = &self.candidates[index];
-        Some(record.id.as_str()) == self.chosen_offering_id.as_deref()
-            || matches!(record.outcome, "chosen" | "failed")
-            || !record.credential_attempts.is_empty()
+        self.chosen_index() == Some(index)
     }
 
     /// Per-outcome counts of the candidates not in `kept`; together with
@@ -1137,23 +1151,17 @@ impl Decision {
     }
 
     /// Builds the wire value for the chosen rows and their omitted counts.
-    #[allow(clippy::too_many_arguments)]
     fn build_json(
         &self,
         kept: &[usize],
         omitted: &BTreeMap<String, usize>,
         truncated: bool,
         explanation_cap: Option<usize>,
-        reason_cap: Option<usize>,
     ) -> Value {
         let any_attempted = self
             .candidates
             .iter()
             .any(|record| matches!(record.outcome, "failed" | "chosen"));
-        let reason = match reason_cap {
-            Some(cap) => truncate_text(&self.reason, cap),
-            None => self.reason.clone(),
-        };
         let candidates = kept
             .iter()
             .map(|index| {
@@ -1201,7 +1209,7 @@ impl Decision {
         let mut value = json!({
             "candidates": candidates,
             "chosen_offering_id": self.chosen_offering_id,
-            "reason": reason,
+            "reason": self.reason,
             "routing": {
                 "strategy": self.routing.strategy,
                 "combo": self.routing.combo,
@@ -1235,9 +1243,6 @@ fn is_filter_reason(outcome: &str) -> bool {
 
 /// Shortens free text to `cap` characters, adding an ellipsis when cut.
 fn truncate_text(text: &str, cap: usize) -> String {
-    if cap == 0 {
-        return String::new();
-    }
     if text.chars().count() <= cap {
         return text.to_string();
     }
@@ -5184,16 +5189,24 @@ mod tests {
             .unwrap_or_default()
     }
 
+    fn combo_decision(chosen: &str) -> Decision {
+        Decision {
+            chosen_offering_id: Some(chosen.to_string()),
+            routing: RoutingInfo {
+                combo: Some("catalog-pool".to_string()),
+                ..RoutingInfo::default()
+            },
+            ..Decision::default()
+        }
+    }
+
     // -----------------------------------------------------------------------
     // decision_json bounds (D72)
     // -----------------------------------------------------------------------
 
     #[test]
     fn catalog_pool_decision_is_bounded_and_counts_add_up() {
-        let mut decision = Decision {
-            chosen_offering_id: Some("off-900".to_string()),
-            ..Decision::default()
-        };
+        let mut decision = combo_decision("off-900");
         for index in 0..1_000 {
             let outcome = match index {
                 10..=109 => "skipped_context",
@@ -5236,9 +5249,9 @@ mod tests {
             chosen_offering_id: Some("off-0".to_string()),
             ..Decision::default()
         };
-        // More rows than the top-ranked window: a plain model with many
-        // provider routes must still be stored whole.
-        for index in 0..25 {
+        // More rows than the row budget: a plain model with many provider
+        // routes must still be stored whole.
+        for index in 0..45 {
             let outcome = if index == 0 { "chosen" } else { "not_tried" };
             decision
                 .candidates
@@ -5248,17 +5261,14 @@ mod tests {
         let value = decision.to_json();
         let rows = value["candidates"].as_array().expect("candidates");
 
-        assert_eq!(rows.len(), 25);
+        assert_eq!(rows.len(), 45);
         assert!(value.get("omitted").is_none());
         assert!(value.get("truncated").is_none());
     }
 
     #[test]
-    fn decision_truncates_to_the_byte_cap_and_keeps_the_chosen_attempts() {
-        let mut decision = Decision {
-            chosen_offering_id: Some("off-0".to_string()),
-            ..Decision::default()
-        };
+    fn decision_truncates_to_the_byte_cap_and_keeps_the_chosen_row() {
+        let mut decision = combo_decision("off-0");
         for index in 0..50 {
             let outcome = match index {
                 0 => "chosen",
@@ -5284,17 +5294,64 @@ mod tests {
 
         assert!(raw.len() <= DECISION_MAX_BYTES, "{} bytes", raw.len());
         assert_eq!(value["truncated"], true);
+        assert!(rows.len() < DECISION_TOP_RANKED, "{} rows", rows.len());
         let chosen = rows
             .iter()
             .find(|row| row["id"] == "off-0")
             .expect("the chosen candidate survives truncation");
         assert_eq!(chosen["credential_attempts"].as_array().unwrap().len(), 1);
-        let failed = rows
-            .iter()
-            .find(|row| row["id"] == "off-1")
-            .expect("an attempted candidate survives truncation");
-        assert_eq!(failed["credential_attempts"].as_array().unwrap().len(), 1);
         assert_eq!(omitted_total(&value) + rows.len(), 50);
+    }
+
+    #[test]
+    fn mass_outage_attempts_fill_the_row_budget_instead_of_bypassing_it() {
+        let mut decision = combo_decision("off-499");
+        for index in 0..500 {
+            let mut record = candidate_record(&format!("off-{index}"), "failed");
+            record.credential_attempts = vec![CredentialAttempt {
+                credential_id: format!("cred-{index}"),
+                outcome: "failed",
+                error_class: Some("unauthorized"),
+                status: Some(401),
+            }];
+            decision.candidates.push(record);
+        }
+        decision.candidates[499].outcome = "chosen";
+
+        let value = decision.to_json();
+        let raw = value.to_string();
+        let rows = value["candidates"].as_array().expect("candidates");
+
+        assert!(rows.len() <= DECISION_MAX_ROWS, "{} rows", rows.len());
+        assert!(raw.len() <= DECISION_MAX_BYTES, "{} bytes", raw.len());
+        assert!(
+            rows.iter().any(|row| row["id"] == "off-499"),
+            "the chosen candidate survives"
+        );
+        assert_eq!(omitted_total(&value) + rows.len(), 500);
+        assert!(value["omitted"]["failed"].as_u64().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn chosen_row_alone_is_shortened_to_fit_the_byte_cap() {
+        let mut decision = combo_decision("off-0");
+        let mut record = candidate_record("off-0", "chosen");
+        record.explanation = Some("x".repeat(DECISION_MAX_BYTES * 2));
+        decision.candidates.push(record);
+
+        let value = decision.to_json();
+        let raw = value.to_string();
+        let rows = value["candidates"].as_array().expect("candidates");
+
+        assert!(raw.len() <= DECISION_MAX_BYTES, "{} bytes", raw.len());
+        assert_eq!(value["truncated"], true);
+        assert_eq!(rows.len(), 1);
+        let explanation = rows[0]["explanation"].as_str().expect("explanation");
+        assert_eq!(
+            explanation.chars().count(),
+            DECISION_MAX_EXPLANATION_CHARS + 1
+        );
+        assert!(explanation.ends_with('…'));
     }
 
     async fn cooldown_of(app: &TestApp, credential_id: &str) -> Option<String> {
