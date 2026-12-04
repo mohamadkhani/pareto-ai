@@ -141,6 +141,7 @@ impl TestApp {
             breaker: Arc::new(crate::breaker::BreakerRegistry::new(breaker_config)),
             benchmark_sync: Arc::new(tokio::sync::Mutex::new(())),
             openrouter_sync: Arc::new(crate::pricing::openrouter::SyncCoordinator::default()),
+            openrouter_fetchers: crate::pricing::openrouter::SyncFetchers::default(),
             tls,
             live_logs: Arc::new(crate::reports::LiveLogHub::new()),
         };

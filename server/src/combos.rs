@@ -1149,12 +1149,9 @@ pub struct PoolOutcome {
 
 /// The shared resolution engine behind the runtime `weighted` path and the
 /// preview endpoints (D35): applies access/enabled/cooldown/breaker filters,
-/// then the price class, the inclusive quality floor, and the inclusive mix-price
-/// cap, then [`routing::weighted_order`] with the combo's weights. Deterministic
-/// — the same items, constraints, and weights always produce the same order.
-/// then the inclusive quality and mix-price constraints, then
-/// [`routing::weighted_order`] with the combo's weights, and finally the D71
-/// pool ordering (model axis, then provider axis within one model).
+/// then the price class and the inclusive quality and mix-price constraints,
+/// then [`routing::weighted_order`] with the combo's weights, and finally the
+/// D71 pool ordering (model axis, then provider axis within one model).
 /// Deterministic — the same items, constraints, weights, and ordering always
 /// produce the same order.
 pub fn resolve_pool(
@@ -2235,9 +2232,10 @@ where
 }
 
 /// `(model_id, offering_id)` of every offering that is routable right now —
-/// its offering, provider, and model are all enabled — sorted by offering id.
-/// A [`Pool::All`] combo draws its candidates from this set, and the route
-/// filters it against the caller's grants.
+/// its offering, provider, and model are all enabled and the sync has not
+/// marked its route removed — sorted by offering id. A [`Pool::All`] combo
+/// draws its candidates from this set, and the route filters it against the
+/// caller's grants.
 pub async fn every_routable_offering(
     pool: &SqlitePool,
 ) -> Result<Vec<(String, String)>, ComboError> {
@@ -2250,6 +2248,7 @@ pub async fn every_routable_offering(
          JOIN models m ON m.id = o.model_id \
          JOIN providers pr ON pr.id = o.provider_id \
          WHERE o.enabled = 1 AND pr.enabled = 1 AND m.enabled = 1 \
+           AND o.route_removed_at IS NULL \
          ORDER BY o.id",
     )
     .fetch_all(pool)
@@ -2439,6 +2438,30 @@ mod tests {
             uid,
             offering_ids,
         }
+    }
+
+    #[tokio::test]
+    async fn every_routable_offering_skips_a_removed_route() {
+        let seeded = seeded().await;
+        sqlx::query("UPDATE offerings SET route_removed_at = ? WHERE id = ?")
+            .bind("2026-12-04T00:00:00.000Z")
+            .bind(&seeded.offering_ids[0])
+            .execute(&seeded.app.state.pool)
+            .await
+            .expect("mark the route removed");
+
+        let routable = every_routable_offering(&seeded.app.state.pool)
+            .await
+            .expect("routable offerings");
+        let ids: Vec<&str> = routable
+            .iter()
+            .map(|(_, offering_id)| offering_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![seeded.offering_ids[1].as_str()],
+            "a route the sync marked removed is not routable"
+        );
     }
 
     fn input<S: AsRef<str>>(name: &str, strategy: &str, members: &[S]) -> ComboInput {

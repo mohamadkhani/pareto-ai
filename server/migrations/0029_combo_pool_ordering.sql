@@ -28,4 +28,5 @@ ALTER TABLE combo_models
     ADD COLUMN provider_selection TEXT NOT NULL DEFAULT 'mix_price'
     CHECK (provider_selection IN ('mix_price', 'speed', 'reliability'));
 ALTER TABLE combo_models
-    ADD COLUMN sticky_price_tolerance_pct REAL NOT NULL DEFAULT 5.0;
+    ADD COLUMN sticky_price_tolerance_pct REAL NOT NULL DEFAULT 5.0
+    CHECK (sticky_price_tolerance_pct BETWEEN 0 AND 100);

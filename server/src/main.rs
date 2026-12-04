@@ -95,6 +95,9 @@ pub struct AppState {
     /// Coordinates the single in-flight OpenRouter price sync. The admin
     /// trigger returns immediately; the status endpoint reads the start time.
     pub openrouter_sync: Arc<crate::pricing::openrouter::SyncCoordinator>,
+    /// The fetchers the OpenRouter sync runs on. Production uses the live
+    /// endpoints; tests replace them with fixtures.
+    pub openrouter_fetchers: crate::pricing::openrouter::SyncFetchers,
     /// Automatic TLS state and the status reported by `/api/setup/status`
     /// (D54). Always present; inert when the decision kept TLS off.
     pub tls: Arc<tls::TlsRuntime>,
@@ -250,6 +253,7 @@ async fn main() -> Result<()> {
         })),
         benchmark_sync: Arc::new(tokio::sync::Mutex::new(())),
         openrouter_sync: Arc::new(crate::pricing::openrouter::SyncCoordinator::default()),
+        openrouter_fetchers: crate::pricing::openrouter::SyncFetchers::default(),
         tls: tls_runtime,
         live_logs: Arc::new(reports::LiveLogHub::new()),
     };

@@ -65,6 +65,7 @@ pub async fn trigger(
         state.pool.clone(),
         admin.user_id.clone(),
         ip.0.clone(),
+        state.openrouter_fetchers.clone(),
     )
     .ok_or_else(|| {
         ApiError::conflict("an OpenRouter sync is already running").with_request_id(rid)
@@ -145,6 +146,20 @@ mod tests {
         Box::pin(std::future::ready(Ok(
             "{\"data\":{\"endpoints\":[]}}".to_string()
         )))
+    }
+
+    /// The fetchers the spawned background run uses: the catalog fixture and
+    /// no per-provider endpoints, so the trigger test never touches the
+    /// network.
+    fn fixture_fetchers() -> openrouter::SyncFetchers {
+        openrouter::SyncFetchers {
+            models: std::sync::Arc::new(|| Box::pin(std::future::ready(Ok(FIXTURE.to_string())))),
+            endpoints: std::sync::Arc::new(|_model_id: String| {
+                Box::pin(std::future::ready(Ok(
+                    "{\"data\":{\"endpoints\":[]}}".to_string()
+                )))
+            }),
+        }
     }
 
     #[tokio::test]
@@ -288,6 +303,66 @@ mod tests {
         .await;
         assert_eq!(finished.body["running"], false);
         assert!(finished.body["running_since"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_trigger_returns_202_with_the_run_it_started() {
+        let mut app = TestApp::new().await;
+        app.state.openrouter_fetchers = fixture_fetchers();
+        app.create_user("admin@example.com", Role::Admin, true)
+            .await;
+        let router = app.router();
+        let (cookie, csrf) = test_support::login(&router, "admin@example.com").await;
+
+        let response = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                "/api/sync/openrouter",
+                None,
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::ACCEPTED, "{}", response.body);
+        assert_eq!(response.body["status"], "running");
+        let run_id = response.body["run_id"]
+            .as_str()
+            .expect("the trigger returns the run id")
+            .to_string();
+        let started_at = response.body["started_at"]
+            .as_str()
+            .expect("the trigger returns the start timestamp")
+            .to_string();
+        assert!(!run_id.is_empty());
+        assert!(started_at.ends_with('Z'));
+
+        // The spawned task records exactly the run the response named and
+        // clears the in-flight flag when it finishes.
+        let mut status = serde_json::Value::Null;
+        for _ in 0..200 {
+            status = send(
+                router.clone(),
+                api_request(
+                    Method::GET,
+                    "/api/sync/openrouter/status",
+                    None,
+                    Some(&cookie),
+                    None,
+                ),
+            )
+            .await
+            .body;
+            if status["running"] == false {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(status["running"], false, "the spawned run finished");
+        assert_eq!(status["last_run"]["id"], run_id);
+        assert_eq!(status["last_run"]["started_at"], started_at);
+        assert_eq!(status["last_run"]["status"], "success");
     }
 
     #[tokio::test]

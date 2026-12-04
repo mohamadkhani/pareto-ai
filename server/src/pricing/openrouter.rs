@@ -165,15 +165,38 @@ impl SyncCoordinator {
     }
 }
 
+/// The two network fetchers a sync runs on. Production uses the live
+/// OpenRouter endpoints; tests replace them with fixtures so the trigger's
+/// spawned task never touches the network.
+#[derive(Clone)]
+pub struct SyncFetchers {
+    pub models: Arc<dyn Fn() -> BoxFuture<'static, Result<String, SyncError>> + Send + Sync>,
+    pub endpoints:
+        Arc<dyn Fn(String) -> BoxFuture<'static, Result<String, SyncError>> + Send + Sync>,
+}
+
+impl Default for SyncFetchers {
+    fn default() -> Self {
+        Self {
+            models: Arc::new(|| Box::pin(fetch_models())),
+            endpoints: Arc::new(fetch_endpoints),
+        }
+    }
+}
+
 /// Takes the single-run slot and spawns the sync. The lease moves into the
 /// task, not the request: a client disconnect cannot cancel the run or leave it
 /// unrecorded. `None` means another run is already in flight. Failure of the
 /// run itself is recorded in `price_sync_runs` and logged by the task.
+///
+/// The fetchers are injected, as in [`run_sync_with_id`], so a test can assert
+/// that the trigger's response names the run the task records.
 pub fn start_sync(
     coordinator: &Arc<SyncCoordinator>,
     pool: SqlitePool,
     user_id: String,
     ip: String,
+    fetchers: SyncFetchers,
 ) -> Option<SyncStart> {
     let start = SyncStart {
         run_id: crate::ulid::new_id(),
@@ -187,12 +210,13 @@ pub fn start_sync(
             user_id: &user_id,
             ip: &ip,
         };
+        let SyncFetchers { models, endpoints } = fetchers;
         match run_sync_with_id(
             &pool,
             &task_start.run_id,
             &task_start.started_at,
-            fetch_models,
-            fetch_endpoints,
+            move || models(),
+            move |model_id| endpoints(model_id),
             &actor,
         )
         .await
@@ -602,12 +626,14 @@ fn is_route_slug(value: &str) -> bool {
 }
 
 fn parse_endpoint(entry: &serde_json::Value) -> Option<OrEndpoint> {
+    // Both derivations must yield a route-shaped slug: a pin with
+    // `allow_fallbacks=false` sends the raw value upstream, so a tag with a
+    // space or uppercase would fail every request instead of falling back.
     let route = entry
         .get("tag")
         .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
+        .map(|value| value.trim().to_lowercase())
+        .filter(|value| is_route_slug(value))
         .or_else(|| {
             entry
                 .get("provider_name")
@@ -3117,6 +3143,21 @@ mod tests {
             "only the slug-shaped fallback is kept: {endpoints:?}"
         );
         assert_eq!(endpoints[0].route, "deepinfra-2");
+    }
+
+    #[test]
+    fn a_tag_that_is_not_a_slug_falls_back_to_the_provider_name() {
+        // A pin sends the route verbatim, so a tag with a space or a slash
+        // cannot be stored: it would fail every request instead of falling
+        // back. An uppercase tag is normalised to its slug form.
+        let raw = r#"{"data":{"endpoints":[
+            {"tag":"Amazon Bedrock","provider_name":"Bedrock","pricing":{"prompt":"0.000001"}},
+            {"tag":"gpt-4o/eu","provider_name":"EU","pricing":{"prompt":"0.000002"}},
+            {"tag":"DeepInfra","pricing":{"prompt":"0.000003"}}
+        ]}}"#;
+        let endpoints = parse_endpoints(raw).expect("parses");
+        let routes: Vec<&str> = endpoints.iter().map(|e| e.route.as_str()).collect();
+        assert_eq!(routes, vec!["bedrock", "eu", "deepinfra"]);
     }
 
     #[test]
