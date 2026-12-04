@@ -521,6 +521,42 @@ describe('Combos', () => {
     });
   });
 
+  it('drops a member whose route the sync removed when editing', async () => {
+    const combo = comboFixture({
+      members: [
+        { offering_id: 'off1', weight: 1 },
+        { offering_id: 'off2', weight: 2 },
+      ],
+    });
+    queueLoad(
+      fetchMock,
+      [combo],
+      [
+        offeringFixture({ route_removed_at: '2026-11-27T00:00:00.000Z' }),
+        offeringFixture({ id: 'off2' }),
+      ],
+    );
+    fetchMock.respond(jsonResponse(200, combo));
+    queueLoad(fetchMock, [combo]);
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    buttonByText(root, 'Edit').click();
+    fixture.detectChanges();
+
+    // The dead route cannot serve, so it is not shown as a live member and a
+    // save persists the cleaned list. The offering row itself is kept.
+    expect(memberRows(root)).toHaveLength(1);
+
+    submit(root);
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const call = fetchMock.requests[5];
+    expect(call.method).toBe('PUT');
+    expect(call.body).toMatchObject({ members: [{ offering_id: 'off2', weight: 2 }] });
+  });
+
   it('deletes a combo after the confirmation dialog', async () => {
     queueLoad(fetchMock, [comboFixture()]);
     fetchMock.respond(noContentResponse());

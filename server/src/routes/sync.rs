@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 
 use crate::AppState;
 use crate::auth::{ClientIp, RequireAdmin};
-use crate::catalog::{Actor, SyncRunView, SyncStartView, SyncStatusView};
+use crate::catalog::{SyncRunView, SyncStartStatus, SyncStartView, SyncStatusView};
 use crate::error::{self, ApiError, ErrorBody};
 use crate::pricing::openrouter::{self, SyncRunRow};
 
@@ -60,61 +60,22 @@ pub async fn trigger(
     headers: HeaderMap,
 ) -> Result<(StatusCode, Json<SyncStartView>), ApiError> {
     let rid = error::request_id(&headers);
-    let run_id = crate::ulid::new_id();
-    let started_at = crate::catalog::now_ts();
-    let lease = state
-        .openrouter_sync
-        .try_start(run_id.clone(), started_at.clone())
-        .ok_or_else(|| {
-            ApiError::conflict("an OpenRouter sync is already running").with_request_id(rid.clone())
-        })?;
-
-    let task_run_id = run_id.clone();
-    let task_started_at = started_at.clone();
-    let user_id = admin.user_id.clone();
-    let ip = ip.0.clone();
-    let pool = state.pool.clone();
-    // The lease lives in the task, not the request: the slot is released when
-    // the run finishes (or the task is cancelled), never when the HTTP request
-    // ends. A client disconnect therefore cannot leave the run unrecorded.
-    tokio::spawn(async move {
-        let _lease = lease;
-        let actor = Actor {
-            user_id: &user_id,
-            ip: &ip,
-        };
-        match openrouter::run_sync_with_id(
-            &pool,
-            &task_run_id,
-            &task_started_at,
-            openrouter::fetch_models,
-            openrouter::fetch_endpoints,
-            &actor,
-        )
-        .await
-        {
-            Ok(outcome) => tracing::info!(
-                run_id = %outcome.run_id,
-                status = outcome.status.as_str(),
-                model_count = outcome.model_count,
-                stale = outcome.stale,
-                started_at = %outcome.started_at,
-                finished_at = %outcome.finished_at,
-                error = ?outcome.error,
-                "the OpenRouter sync finished"
-            ),
-            Err(error) => {
-                tracing::error!(error = %error, "the OpenRouter sync could not be recorded")
-            }
-        }
-    });
+    let start = openrouter::start_sync(
+        &state.openrouter_sync,
+        state.pool.clone(),
+        admin.user_id.clone(),
+        ip.0.clone(),
+    )
+    .ok_or_else(|| {
+        ApiError::conflict("an OpenRouter sync is already running").with_request_id(rid)
+    })?;
 
     Ok((
         StatusCode::ACCEPTED,
         Json(SyncStartView {
-            run_id,
-            status: "running".to_string(),
-            started_at,
+            run_id: start.run_id,
+            status: SyncStartStatus::Running,
+            started_at: start.started_at,
         }),
     ))
 }
@@ -153,7 +114,7 @@ pub async fn status(
     Ok(Json(SyncStatusView {
         last_run: last.as_ref().map(run_view),
         running: running.is_some(),
-        running_since: running.map(|(_, started_at)| started_at),
+        running_since: running.map(|run| run.started_at),
         snapshot_stale,
         ttl_hours: (openrouter::SNAPSHOT_TTL.as_secs() / 3600) as i64,
     }))

@@ -1,4 +1,4 @@
-import type { SyncStatus } from './catalog.types';
+import { runError, type SyncStatus } from './catalog.types';
 
 /** How often a background price sync is polled for completion. */
 const PRICE_SYNC_POLL_MS = 2000;
@@ -51,4 +51,56 @@ export async function pollPriceSync(
     }
     await new Promise<void>((resolve) => setTimeout(resolve, intervalMs));
   }
+}
+
+/** The notice or error a settled price sync produces. */
+export interface PriceSyncOutcome {
+  notice: string | null;
+  error: string | null;
+}
+
+/**
+ * Maps a settled run to the notice or error both pages show.
+ *
+ * `expectedRunId` is the run the page started (null when an already-running run
+ * is being watched); a settled row with another id means this run could not be
+ * recorded. The completed row is the only proof the sync happened, so the
+ * mapping lives here instead of in each page.
+ */
+export function describePriceSyncResult(
+  status: SyncStatus,
+  expectedRunId: string | null,
+): PriceSyncOutcome {
+  const run = status.last_run;
+  if (run === null) {
+    return {
+      notice: null,
+      error: 'The price sync finished without recording a run.',
+    };
+  }
+  if (expectedRunId !== null && run.id !== expectedRunId) {
+    return {
+      notice: null,
+      error: 'The price sync could not be recorded; check the server logs.',
+    };
+  }
+  const error = runError(run);
+  if (run.status === 'error') {
+    return {
+      notice: null,
+      error: error ?? 'The price sync failed and no snapshot was kept.',
+    };
+  }
+  if (run.status === 'stale-if-error') {
+    return {
+      notice: null,
+      error: `The price sync failed; the previous snapshot is being served.${
+        error === null ? '' : ` ${error}`
+      }`,
+    };
+  }
+  return {
+    notice: `Price sync finished: ${run.model_count} models imported.`,
+    error: null,
+  };
 }

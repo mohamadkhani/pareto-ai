@@ -130,13 +130,15 @@ pub struct SyncRunRow {
 /// one is running, and a second trigger is rejected while a lease is held.
 #[derive(Default)]
 pub struct SyncCoordinator {
-    in_flight: Mutex<Option<InFlight>>,
+    in_flight: Mutex<Option<SyncStart>>,
 }
 
+/// A started background sync: the identity the trigger returns and the run
+/// row records.
 #[derive(Clone, Debug)]
-struct InFlight {
-    run_id: String,
-    started_at: String,
+pub struct SyncStart {
+    pub run_id: String,
+    pub started_at: String,
 }
 
 impl SyncCoordinator {
@@ -148,20 +150,69 @@ impl SyncCoordinator {
         if slot.is_some() {
             return None;
         }
-        *slot = Some(InFlight { run_id, started_at });
+        *slot = Some(SyncStart { run_id, started_at });
         Some(SyncLease {
             coordinator: Arc::clone(self),
         })
     }
 
-    /// The run id and start timestamp of the in-flight sync, when one exists.
-    pub fn running(&self) -> Option<(String, String)> {
+    /// The in-flight sync, when one exists.
+    pub fn running(&self) -> Option<SyncStart> {
         self.in_flight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|run| (run.run_id.clone(), run.started_at.clone()))
+            .clone()
     }
+}
+
+/// Takes the single-run slot and spawns the sync. The lease moves into the
+/// task, not the request: a client disconnect cannot cancel the run or leave it
+/// unrecorded. `None` means another run is already in flight. Failure of the
+/// run itself is recorded in `price_sync_runs` and logged by the task.
+pub fn start_sync(
+    coordinator: &Arc<SyncCoordinator>,
+    pool: SqlitePool,
+    user_id: String,
+    ip: String,
+) -> Option<SyncStart> {
+    let start = SyncStart {
+        run_id: crate::ulid::new_id(),
+        started_at: catalog::now_ts(),
+    };
+    let lease = coordinator.try_start(start.run_id.clone(), start.started_at.clone())?;
+    let task_start = start.clone();
+    tokio::spawn(async move {
+        let _lease = lease;
+        let actor = Actor {
+            user_id: &user_id,
+            ip: &ip,
+        };
+        match run_sync_with_id(
+            &pool,
+            &task_start.run_id,
+            &task_start.started_at,
+            fetch_models,
+            fetch_endpoints,
+            &actor,
+        )
+        .await
+        {
+            Ok(outcome) => tracing::info!(
+                run_id = %outcome.run_id,
+                status = outcome.status.as_str(),
+                model_count = outcome.model_count,
+                stale = outcome.stale,
+                started_at = %outcome.started_at,
+                finished_at = %outcome.finished_at,
+                error = ?outcome.error,
+                "the OpenRouter sync finished"
+            ),
+            Err(error) => {
+                tracing::error!(error = %error, "the OpenRouter sync could not be recorded")
+            }
+        }
+    });
+    Some(start)
 }
 
 /// Held for the lifetime of one sync; dropping it releases the slot.
@@ -2114,10 +2165,9 @@ mod tests {
         let lease = coordinator
             .try_start("run-1".to_string(), "t0".to_string())
             .expect("the slot is free");
-        assert_eq!(
-            coordinator.running(),
-            Some(("run-1".to_string(), "t0".to_string()))
-        );
+        let running = coordinator.running().expect("the slot is taken");
+        assert_eq!(running.run_id, "run-1");
+        assert_eq!(running.started_at, "t0");
         assert!(
             coordinator
                 .try_start("run-2".to_string(), "t1".to_string())
@@ -2156,11 +2206,18 @@ mod tests {
         .expect("sync");
         assert_eq!(outcome.run_id, "run-fixed");
         assert_eq!(outcome.started_at, "2026-12-04T00:00:00.000Z");
-        let stored: String = sqlx::query_scalar("SELECT id FROM price_sync_runs")
+        let stored: (String, String) = sqlx::query_as("SELECT id, started_at FROM price_sync_runs")
             .fetch_one(&app.state.pool)
             .await
             .expect("run row");
-        assert_eq!(stored, "run-fixed", "the caller's id is the recorded run");
+        assert_eq!(
+            stored,
+            (
+                "run-fixed".to_string(),
+                "2026-12-04T00:00:00.000Z".to_string()
+            ),
+            "the caller's id and start are the recorded run"
+        );
     }
 
     #[tokio::test]

@@ -11,11 +11,10 @@ import { AuthService } from '../auth/auth.service';
 import { ApiError } from '../api';
 import { CatalogService } from '../catalog/catalog.service';
 import type { Credential, Offering, Provider, SyncStatus } from '../catalog/catalog.types';
-import { runError } from '../catalog/catalog.types';
 import { describeError, isForbidden } from '../catalog/errors';
 import { formatAge, formatUsd } from '../catalog/format';
 import type { ModelsOverview } from '../catalog/overview.types';
-import { pollPriceSync } from '../catalog/sync-watch';
+import { describePriceSyncResult, pollPriceSync } from '../catalog/sync-watch';
 import type { BenchmarkSyncRun, BenchmarkSyncStatus } from '../routing/routing.types';
 import { RoutingService } from '../routing/routing.service';
 import { UiBadge, type BadgeTone } from '../ui/badge';
@@ -497,7 +496,14 @@ export class Dashboard {
   protected loadPriceStatus(): void {
     void this.catalog
       .syncStatus()
-      .then((status) => this.priceStatus.set(status))
+      .then((status) => {
+        this.priceStatus.set(status);
+        // A run started before this page loaded (another tab, or a reload)
+        // keeps being watched: the server is the source of truth.
+        if (status.running && !this.destroyed && !this.syncingPrices()) {
+          void this.awaitPriceSync(null);
+        }
+      })
       .catch((err: unknown) => this.catalogError.set(mapError(err, 'Loading sync status failed.')));
   }
 
@@ -593,8 +599,12 @@ export class Dashboard {
     this.syncingPrices.set(true);
     this.actionError.set(null);
     this.actionNotice.set(null);
+    let startedRunId: string | null = null;
     try {
-      await this.catalog.syncOpenRouter();
+      const start = await this.catalog.syncOpenRouter();
+      startedRunId = start.run_id;
+      this.markPriceRunning(start.started_at);
+      this.actionNotice.set('Price sync started; it keeps running if you leave this page.');
     } catch (err) {
       // 409 means a run is already in flight (another tab, or one started
       // before a reload); watch that run instead of reporting a failure.
@@ -603,8 +613,26 @@ export class Dashboard {
         this.syncingPrices.set(false);
         return;
       }
+      this.actionNotice.set('Another price sync is already running; watching it.');
     }
-    this.actionNotice.set('Price sync started; it keeps running if you leave this page.');
+    await this.awaitPriceSync(startedRunId);
+  }
+
+  /** Shows the run as in flight before the first status poll lands. */
+  private markPriceRunning(startedAt: string): void {
+    const current = this.priceStatus();
+    if (current !== null) {
+      this.priceStatus.set({ ...current, running: true, running_since: startedAt });
+    }
+  }
+
+  /**
+   * Polls the background run until it settles. `expectedRunId` is the run this
+   * page started (null when an already-running run is being watched); it
+   * confirms that the completed row is the one this page is waiting for.
+   */
+  private async awaitPriceSync(expectedRunId: string | null): Promise<void> {
+    this.syncingPrices.set(true);
     try {
       const status = await pollPriceSync(
         () => this.catalog.syncStatus(),
@@ -617,20 +645,11 @@ export class Dashboard {
         }
         return;
       }
-      const run = status.last_run;
-      const error = run === null ? null : runError(run);
-      if (run === null) {
-        this.actionError.set('Price sync finished without recording a run.');
-      } else if (run.status === 'error') {
-        this.actionError.set(error ?? 'The price sync failed and no snapshot was kept.');
-      } else if (run.status === 'stale-if-error') {
-        this.actionError.set(
-          `The price sync failed; the previous snapshot is being served.${
-            error === null ? '' : ` ${error}`
-          }`,
-        );
-      } else {
-        this.actionNotice.set(`Price sync finished: ${run.model_count} models imported.`);
+      const outcome = describePriceSyncResult(status, expectedRunId);
+      if (outcome.error !== null) {
+        this.actionError.set(outcome.error);
+      } else if (outcome.notice !== null) {
+        this.actionNotice.set(outcome.notice);
       }
       this.loadOverview();
     } finally {

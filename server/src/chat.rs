@@ -381,25 +381,21 @@ const OFFERING_JOIN_COLUMNS: &str = "o.id AS offering_id, o.model_id, o.upstream
      JOIN models m ON m.id = o.model_id \
      JOIN providers pr ON pr.id = o.provider_id";
 
-const SELECT_OFFERING_JOIN: &str = "SELECT o.id AS offering_id, o.model_id, o.upstream_model_id, \
-     o.route AS offering_route, o.routing_json AS offering_routing_json, \
-     o.route_removed_at AS offering_route_removed_at, \
-     o.context_override, o.max_output_override, o.headers_json AS offering_headers_json, \
-     m.canonical_name, m.context_length, m.max_output_tokens, m.modalities_input, \
-     pr.id AS provider_id, pr.name AS provider_name, pr.base_url, \
-     o.enabled AS offering_enabled, pr.enabled AS provider_enabled, \
-     m.enabled AS model_enabled \
-     FROM offerings o \
-     JOIN models m ON m.id = o.model_id \
-     JOIN providers pr ON pr.id = o.provider_id \
-     WHERE pr.enabled = 1 AND o.enabled = 1 AND m.enabled = 1 \
-       AND o.route_removed_at IS NULL";
-
 /// The "can serve at all" predicate: the provider, the offering, and its model
-/// are enabled. [`SELECT_OFFERING_JOIN`] adds the route-removal filter; a
+/// are enabled. [`serving_offerings_query`] adds the route-removal filter; a
 /// member preview keeps removed rows so it can report the `removed` reason
 /// (D71).
 const ENABLED_OFFERING_FILTER: &str = "pr.enabled = 1 AND o.enabled = 1 AND m.enabled = 1";
+
+/// The serving query: candidates that are enabled and whose route the sync has
+/// not removed. Built from [`OFFERING_JOIN_COLUMNS`] and
+/// [`ENABLED_OFFERING_FILTER`] so the predicate exists once.
+fn serving_offerings_query() -> String {
+    format!(
+        "SELECT {OFFERING_JOIN_COLUMNS} WHERE {ENABLED_OFFERING_FILTER} \
+         AND o.route_removed_at IS NULL"
+    )
+}
 
 /// Builds one candidate from its join row, picking the provider credential
 /// (M3 cooldown demotion plus M5 breaker avoidance, see [`ordered_credentials`]).
@@ -534,19 +530,20 @@ async fn resolve_candidates(
     requested: &str,
     now: &str,
 ) -> Result<Vec<Candidate>, ChatFailure> {
-    let rows = sqlx::query_as::<_, OfferingJoin>(&format!(
-        "{SELECT_OFFERING_JOIN} \
-         AND (o.upstream_model_id = ? OR m.canonical_name = ?) \
-         ORDER BY o.created_at, o.id"
-    ))
-    .bind(requested)
-    .bind(requested)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "resolving offerings failed");
-        ChatFailure::internal()
-    })?;
+    let query = format!(
+        "{} AND (o.upstream_model_id = ? OR m.canonical_name = ?) \
+         ORDER BY o.created_at, o.id",
+        serving_offerings_query()
+    );
+    let rows = sqlx::query_as::<_, OfferingJoin>(&query)
+        .bind(requested)
+        .bind(requested)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "resolving offerings failed");
+            ChatFailure::internal()
+        })?;
 
     let mut credentials = load_credentials(pool, &rows).await?;
     let mut candidates = Vec::with_capacity(rows.len());

@@ -8,7 +8,7 @@ import {
   signal,
   viewChild,
 } from '@angular/core';
-import { Location } from '@angular/common';
+import { Location, NgTemplateOutlet } from '@angular/common';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { ApiError } from '../api';
 import { AuthService } from '../auth/auth.service';
@@ -51,7 +51,7 @@ import {
   isProviderRow,
   overviewRowKey,
 } from './overview.types';
-import { pollPriceSync } from './sync-watch';
+import { describePriceSyncResult, pollPriceSync } from './sync-watch';
 import { UiBadge, type BadgeTone } from '../ui/badge';
 import { UiBanner } from '../ui/banner';
 import { UiButton } from '../ui/button';
@@ -190,6 +190,7 @@ function emptyPriceDraft(): PriceDraft {
 @Component({
   selector: 'app-models',
   imports: [
+    NgTemplateOutlet,
     RouterLink,
     HeadersEditor,
     MixProfiles,
@@ -1862,7 +1863,7 @@ export class Models {
     try {
       const start = await this.catalog.syncOpenRouter();
       startedRunId = start.run_id;
-      this.markPriceRunning();
+      this.markPriceRunning(start.started_at);
     } catch (err) {
       // 409 means another run is already in flight (another tab, or a sync
       // started before a reload). Poll it instead of reporting a failure.
@@ -1901,35 +1902,20 @@ export class Models {
   }
 
   /** Shows the run as in flight before the first status poll lands. */
-  private markPriceRunning(): void {
+  private markPriceRunning(startedAt: string): void {
     const current = this.syncStatus();
     if (current !== null) {
-      this.syncStatus.set({ ...current, running: true });
+      this.syncStatus.set({ ...current, running: true, running_since: startedAt });
     }
   }
 
   private finishPriceSync(status: SyncStatus, expectedRunId: string | null): void {
     this.syncingPrices.set(false);
-    const run = status.last_run;
-    if (run === null) {
-      this.actionError.set('The price sync finished without recording a run.');
-      return;
-    }
-    if (expectedRunId !== null && run.id !== expectedRunId) {
-      this.actionError.set('The price sync could not be recorded; check the server logs.');
-      return;
-    }
-    const error = runError(run);
-    if (run.status === 'error') {
-      this.actionError.set(error ?? 'The price sync failed and no snapshot was kept.');
-    } else if (run.status === 'stale-if-error') {
-      this.actionError.set(
-        `The price sync failed; the previous snapshot is being served.${
-          error === null ? '' : ` ${error}`
-        }`,
-      );
-    } else {
-      this.notice.set(`Price sync finished: ${run.model_count} models imported.`);
+    const outcome = describePriceSyncResult(status, expectedRunId);
+    if (outcome.error !== null) {
+      this.actionError.set(outcome.error);
+    } else if (outcome.notice !== null) {
+      this.notice.set(outcome.notice);
     }
     void this.loadOverviewQuietly();
   }

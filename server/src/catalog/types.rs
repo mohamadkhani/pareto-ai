@@ -783,9 +783,17 @@ pub struct CredentialTestView {
 pub struct SyncStartView {
     /// The id the background run will record.
     pub run_id: String,
-    /// Always `running`.
-    pub status: String,
+    /// The trigger answers before the run finishes, so this is always
+    /// `running`.
+    pub status: SyncStartStatus,
     pub started_at: String,
+}
+
+/// The only state a start response can report: the run has not finished yet.
+#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+pub enum SyncStartStatus {
+    #[serde(rename = "running")]
+    Running,
 }
 
 /// One recorded sync run, as returned by the status endpoint.

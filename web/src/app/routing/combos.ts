@@ -488,6 +488,14 @@ export class Combos {
   }
 
   protected openEdit(combo: Combo): void {
+    // A route the sync removed cannot serve, so it is not a member any more.
+    // The offering row is kept for history, but the saved combo drops it;
+    // leaving it in the form would show a member that never takes traffic.
+    const removed = new Set(
+      this.offerings()
+        .filter((offering) => offering.route_removed_at !== null)
+        .map((offering) => offering.id),
+    );
     this.draft.set({
       name: combo.name,
       strategy: combo.strategy,
@@ -513,7 +521,11 @@ export class Combos {
       stickinessKeySource: combo.stickiness.key_source,
       stickinessTolerance: String(combo.stickiness.price_tolerance_pct),
     });
-    this.members.set(combo.members.map((member) => ({ ...member })));
+    this.members.set(
+      combo.members
+        .filter((member) => !removed.has(member.offering_id))
+        .map((member) => ({ ...member })),
+    );
     this.memberPicker.set('');
     this.attempted.set(false);
     this.formError.set(null);

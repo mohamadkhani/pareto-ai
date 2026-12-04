@@ -1715,7 +1715,7 @@ OpenRouter model as one aggregated offering:
    lookup per managed model (~477 on 2026-12), the fan-out has an overall
    120 s deadline in addition to the 30 s per-request timeout: a model the
    deadline does not reach keeps its aggregated offering, so a slow upstream
-   cannot make one admin request unbounded. `POST /api/sync/openrouter`
+   cannot make one sync run unbounded. `POST /api/sync/openrouter`
    starts the run in a spawned task and answers `202` with the run id instead
    of holding one admin request open for up to two minutes;
    `GET /api/sync/openrouter/status` reports `running` and `running_since`
@@ -1724,8 +1724,10 @@ OpenRouter model as one aggregated offering:
    so a client disconnect cannot cancel it after the catalog write but before
    the run and audit rows are recorded.
    Removed routes stay in `GET /api/offerings` for the admin to inspect,
-   disable, or delete; the member picker and the routing queries filter them
-   out, so the runtime still never selects one.
+   disable, or delete. The member picker and the routing queries filter them
+   out, so the runtime still never selects one; editing a combo drops such a
+   member from its saved list, because a row that cannot take traffic should
+   not stay in the member chain.
 3. **Routing.** The request path merges `routing_json` into the upstream body
    (the fragment wins over a client-supplied `provider`; `model`, `messages`,
    `stream`, and `max_tokens` are written last and never overridden), so the
