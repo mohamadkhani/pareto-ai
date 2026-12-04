@@ -1799,13 +1799,16 @@ decision keeps a bounded, useful subset instead of the full array:
   the remaining space in a 40-row budget; attempted rows that do not fit are
   counted like any other omitted row.
 - **Omitted counts.** Every candidate not kept is counted under `omitted` by
-  its outcome string, e.g. `{"not_tried": 812, "skipped_context": 96}`.
-  `candidates.len()` plus the sum of the counts equals the total considered.
-- **Byte cap.** The serialized decision is capped at 64 KiB. If the selected
-  rows exceed it, every row except the chosen candidate is dropped from the
-  tail and its outcome joins `omitted`; if the chosen row alone still exceeds
-  the cap, its explanation is shortened but the row and its credential
-  attempts stay. `truncated: true` marks either fallback.
+  its outcome string — the bare `PoolReason` token a catalog pool writes, e.g.
+  `{"not_tried": 812, "context": 96}`. `candidates.len()` plus the sum of the
+  counts equals the total considered.
+- **Byte cap.** The serialized decision is capped at 64 KiB. Once the kept rows
+  exceed it, samples and ranked rows are dropped from the tail and join
+  `omitted`; then every remaining explanation is shortened (2,000, 400, then 80
+  characters) before an attempted row is given up. Only the chosen row is never
+  dropped. The free-text `reason` names at most 10 failures and is cut to
+  4 KiB, and a final pass trims it further if the record is still over.
+  `truncated: true` marks any of these fallbacks.
 - **Plain models.** A decision without a combo skips the row budget entirely,
   so a plain model and all its provider routes keep the complete list; the
   byte cap still applies.
@@ -1826,10 +1829,12 @@ after the row budget.
 **Consequences, accepted deliberately:** the exact tail of a catalog pool can
 no longer be recovered from the log; a filter reason with more than 5 excluded
 candidates shows a representative sample plus a count; during a mass outage,
-attempted rows past the 40-row budget are counted instead of stored, while the
-chosen row's own attempts always survive; and the cap can shorten the chosen
-row's explanation text. A full capture for debugging would need a separate
-opt-in, and retention/pruning of `request_logs` remains its own work.
+attempted rows past the 40-row budget are counted instead of stored, and rows
+inside it are kept while their explanations shrink, so an attempt is lost only
+when even 80-character explanations cannot fit; `reason` names ten failures and
+summarizes the rest; and the cap can shorten explanation text. A full capture
+for debugging would need a separate opt-in, and retention/pruning of
+`request_logs` remains its own work.
 
 ## Open questions
 

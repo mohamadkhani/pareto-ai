@@ -2,6 +2,7 @@ import { ChangeDetectionStrategy, Component, input } from '@angular/core';
 import { UiBadge, type BadgeTone } from '../ui/badge';
 import { UiCard } from '../ui/card';
 import { UiTable } from '../ui/table';
+import { POOL_REASON_LABELS } from './combos.types';
 import type { CandidateScore, DecisionCandidate, DecisionRecord } from './routing.types';
 
 /** What kind of marker a score component carries. */
@@ -149,28 +150,20 @@ export class DecisionPanel {
     return truncated ? `${summary} The record also hit the 64 KiB cap.` : summary;
   }
 
-  /** Plain-language name for one omitted outcome bucket. */
+  /**
+   * Plain-language name for one omitted outcome bucket. A catalog pool writes
+   * the bare `PoolReason` tokens (`context`, `disabled`, …), so reuse the
+   * preview's labels; an unknown token falls back to its words.
+   */
   private omittedLabel(outcome: string): string {
-    switch (outcome) {
-      case 'not_tried':
-        return 'not reached';
-      case 'skipped_context':
-        return 'excluded by context';
-      case 'skipped_no_credential':
-        return 'had no usable credential';
-      case 'skipped_breaker_open':
-        return 'excluded by an open breaker';
-      case 'skipped_budget':
-        return 'excluded by budget';
-      case 'skipped_capability':
-        return 'excluded by capability';
-      case 'skipped_access':
-        return 'excluded by access grants';
-      case 'skipped_disabled':
-        return 'excluded because disabled';
-      default:
-        return `excluded (${this.humanize(outcome.replace(/^skipped_/, ''))})`;
+    if (outcome === 'not_tried') {
+      return 'not reached';
     }
+    const label = POOL_REASON_LABELS[outcome];
+    if (label) {
+      return label.charAt(0).toLowerCase() + label.slice(1);
+    }
+    return `excluded (${this.humanize(outcome)})`;
   }
 
   /** Turns a server outcome token such as `above_max_price` into words. */

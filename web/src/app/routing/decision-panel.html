@@ -187,9 +187,6 @@
           </tbody>
         </table>
       </ui-table>
-      @if (omissionSummary(); as summary) {
-        <p class="omission-summary">{{ summary }}</p>
-      }
       <p class="legend">
         <sup class="marker" [attr.title]="markerHelp('imputed')">imp</sup>
         imputed at the neutral 0.5 (no data) ·
@@ -197,6 +194,9 @@
         shrunk toward 0.5 (fewer than 10 samples) · total is a raw weighted score, not clamped to
         [0, 1] — it can be negative (penalties, member weights) or above 1.
       </p>
+    }
+    @if (omissionSummary(); as summary) {
+      <p class="omission-summary">{{ summary }}</p>
     }
   </div>
 </ui-card>

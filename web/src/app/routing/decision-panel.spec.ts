@@ -241,7 +241,7 @@ describe('DecisionPanel', () => {
   it('summarizes the candidates the record did not store', async () => {
     const fixture = await create(
       record({
-        omitted: { not_tried: 812, skipped_context: 96 },
+        omitted: { not_tried: 812, context: 96 },
       }),
     );
     const root = fixture.nativeElement as HTMLElement;
@@ -251,20 +251,31 @@ describe('DecisionPanel', () => {
     expect(root.querySelectorAll('tbody tr')).toHaveLength(1);
     expect(text).toContain('908 more candidates were not stored');
     expect(text).toContain('812 not reached');
-    expect(text).toContain('96 excluded by context');
+    expect(text).toContain('96 context too small');
   });
 
-  it('names disabled rows and humanizes pool-specific omitted outcomes', async () => {
+  it('labels the disabled and price buckets a catalog pool writes', async () => {
     const fixture = await create(
       record({
-        omitted: { skipped_disabled: 2, above_max_price: 3 },
+        omitted: { disabled: 2, above_max_price: 3 },
       }),
     );
     const text =
       (fixture.nativeElement as HTMLElement).querySelector('p.omission-summary')?.textContent ?? '';
 
-    expect(text).toContain('3 excluded (above max price)');
-    expect(text).toContain('2 excluded because disabled');
+    expect(text).toContain('3 above maximum mix price');
+    expect(text).toContain('2 offering disabled');
+  });
+
+  it('shows the omitted counts even when every row was dropped', async () => {
+    const fixture = await create(
+      record({ candidates: [], omitted: { failed: 3 }, truncated: true }),
+    );
+    const text = (fixture.nativeElement as HTMLElement).textContent ?? '';
+
+    expect(text).toContain('No candidates were recorded');
+    expect(text).toContain('3 more candidates were not stored: 3 excluded (failed).');
+    expect(text).toContain('hit the 64 KiB cap');
   });
 
   it('notes the byte-cap truncation alongside the omitted counts', async () => {
