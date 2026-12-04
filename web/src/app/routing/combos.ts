@@ -223,10 +223,14 @@ export class Combos {
     () => new Map(this.models().map((model) => [model.id, model])),
   );
 
-  /** Offerings not yet in the combo, for the member picker. */
+  /** Offerings not yet in the combo, for the member picker. Routes the sync
+   * marked removed are kept in `offerings` (existing members still render)
+   * but cannot be added. */
   protected readonly addableOfferings = computed(() =>
     this.offerings().filter(
-      (offering) => !this.members().some((member) => member.offering_id === offering.id),
+      (offering) =>
+        offering.route_removed_at === null &&
+        !this.members().some((member) => member.offering_id === offering.id),
     ),
   );
 

@@ -241,7 +241,13 @@ function queueReload(
   fetchMock.respond(
     jsonResponse(
       200,
-      options.priceStatus ?? { last_run: null, snapshot_stale: true, ttl_hours: 24 },
+      options.priceStatus ?? {
+        last_run: null,
+        running: false,
+        running_since: null,
+        snapshot_stale: true,
+        ttl_hours: 24,
+      },
     ),
   );
   fetchMock.respond(
@@ -1184,24 +1190,35 @@ describe('Models', () => {
     expect(call.body).toEqual({ score: 1500 });
   });
 
-  it('triggers the OpenRouter price sync from the toolbar', async () => {
+  it('starts the OpenRouter price sync in the background and reports the finished run', async () => {
     queueReload(fetchMock, allOverview);
     const fixture = await create();
     const root = fixture.nativeElement as HTMLElement;
 
     fetchMock.respond(
-      jsonResponse(200, {
+      jsonResponse(202, {
         run_id: 'r1',
-        status: 'success',
-        model_count: 5,
-        stale: false,
+        status: 'running',
         started_at: '2026-01-01T00:00:00.000Z',
-        finished_at: '2026-01-01T00:00:02.000Z',
-        error: null,
       }),
     );
-    fetchMock.respond(jsonResponse(200, { last_run: null, snapshot_stale: false, ttl_hours: 24 }));
-    fetchMock.respond(jsonResponse(200, { sources: [] }));
+    fetchMock.respondTo('/api/sync/openrouter/status', () =>
+      jsonResponse(200, {
+        last_run: {
+          id: 'r1',
+          source: 'openrouter',
+          started_at: '2026-01-01T00:00:00.000Z',
+          finished_at: '2026-01-01T00:00:02.000Z',
+          status: 'success',
+          model_count: 5,
+          detail: null,
+        },
+        running: false,
+        running_since: null,
+        snapshot_stale: false,
+        ttl_hours: 24,
+      }),
+    );
     fetchMock.respond(jsonResponse(200, allOverview));
 
     buttonByText(root, 'Sync prices').click();
@@ -1213,6 +1230,74 @@ describe('Models', () => {
     expect(call.url).toBe('/api/sync/openrouter');
     expect(call.headers.get('X-CSRF-Token')).toBe('csrf-1');
     expect(root.textContent).toContain('5 models imported');
+    // The table is refreshed once the run settles.
+    expect(
+      fetchMock.requests.some((request) => request.url.startsWith('/api/models/overview')),
+    ).toBe(true);
+  });
+
+  it('polls an in-flight price sync until it settles', async () => {
+    queueReload(fetchMock, allOverview);
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    fetchMock.respond(
+      jsonResponse(202, {
+        run_id: 'r2',
+        status: 'running',
+        started_at: '2026-01-01T00:00:00.000Z',
+      }),
+    );
+    let polls = 0;
+    fetchMock.respondTo(
+      '/api/sync/openrouter/status',
+      () => {
+        polls += 1;
+        const running = polls === 1;
+        return jsonResponse(200, {
+          last_run: running
+            ? null
+            : {
+                id: 'r2',
+                source: 'openrouter',
+                started_at: '2026-01-01T00:00:00.000Z',
+                finished_at: '2026-01-01T00:00:09.000Z',
+                status: 'stale-if-error',
+                model_count: 4,
+                detail: { error: 'upstream 502' },
+              },
+          running,
+          running_since: running ? '2026-01-01T00:00:00.000Z' : null,
+          snapshot_stale: !running,
+          ttl_hours: 24,
+        });
+      },
+      true,
+    );
+    fetchMock.respond(jsonResponse(200, allOverview));
+
+    vi.useFakeTimers();
+    try {
+      buttonByText(root, 'Sync prices').click();
+      await vi.advanceTimersByTimeAsync(0);
+      fixture.detectChanges();
+
+      // Still running: the summary shows a running badge and the button spins.
+      const pricesItem = Array.from(root.querySelectorAll('.sync-summary__item')).find((item) =>
+        item.textContent?.includes('Prices'),
+      );
+      expect(pricesItem?.textContent).toContain('running');
+
+      // The next poll is one interval away and reports the settled run.
+      await vi.advanceTimersByTimeAsync(2000);
+      fixture.detectChanges();
+
+      expect(polls).toBe(2);
+      expect(root.textContent).toContain('the previous snapshot is being served');
+      expect(root.textContent).toContain('upstream 502');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('disables the benchmark sync when the endpoint is absent', async () => {
@@ -1337,7 +1422,15 @@ describe('Models', () => {
         ],
       }),
     );
-    fetchMock.respond(jsonResponse(200, { last_run: null, snapshot_stale: false, ttl_hours: 24 }));
+    fetchMock.respond(
+      jsonResponse(200, {
+        last_run: null,
+        running: false,
+        running_since: null,
+        snapshot_stale: false,
+        ttl_hours: 24,
+      }),
+    );
     fetchMock.respond(jsonResponse(200, { sources: [] }));
     fetchMock.respond(jsonResponse(200, allOverview));
 
@@ -1376,7 +1469,15 @@ describe('Models', () => {
         ],
       }),
     );
-    fetchMock.respond(jsonResponse(200, { last_run: null, snapshot_stale: false, ttl_hours: 24 }));
+    fetchMock.respond(
+      jsonResponse(200, {
+        last_run: null,
+        running: false,
+        running_since: null,
+        snapshot_stale: false,
+        ttl_hours: 24,
+      }),
+    );
     fetchMock.respond(jsonResponse(200, { sources: [] }));
     fetchMock.respond(jsonResponse(200, allOverview));
 
@@ -1836,7 +1937,15 @@ describe('Models', () => {
     fetchMock.respond(jsonResponse(200, [codeAgent, chatProfile]));
     fetchMock.respond(jsonResponse(200, pricingSettings()));
     queueSearch(fetchMock, emptyOverview, allOverview);
-    fetchMock.respond(jsonResponse(200, { last_run: null, snapshot_stale: true, ttl_hours: 24 }));
+    fetchMock.respond(
+      jsonResponse(200, {
+        last_run: null,
+        running: false,
+        running_since: null,
+        snapshot_stale: true,
+        ttl_hours: 24,
+      }),
+    );
     fetchMock.respond(jsonResponse(200, { sources: [] }));
     const fixture = await create('admin', 'p1', null, 'gpt', '0', null);
     const root = fixture.nativeElement as HTMLElement;

@@ -1,11 +1,21 @@
-import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  DestroyRef,
+  computed,
+  inject,
+  signal,
+} from '@angular/core';
 import { Router, RouterLink } from '@angular/router';
 import { AuthService } from '../auth/auth.service';
+import { ApiError } from '../api';
 import { CatalogService } from '../catalog/catalog.service';
 import type { Credential, Offering, Provider, SyncStatus } from '../catalog/catalog.types';
+import { runError } from '../catalog/catalog.types';
 import { describeError, isForbidden } from '../catalog/errors';
 import { formatAge, formatUsd } from '../catalog/format';
 import type { ModelsOverview } from '../catalog/overview.types';
+import { pollPriceSync } from '../catalog/sync-watch';
 import type { BenchmarkSyncRun, BenchmarkSyncStatus } from '../routing/routing.types';
 import { RoutingService } from '../routing/routing.service';
 import { UiBadge, type BadgeTone } from '../ui/badge';
@@ -122,6 +132,9 @@ export class Dashboard {
   private readonly usersService = inject(UsersService);
   private readonly catalog = inject(CatalogService);
   private readonly routing = inject(RoutingService);
+  private readonly destroyRef = inject(DestroyRef);
+  /** Set on destroy so an in-flight price-sync poll stops asking for status. */
+  private destroyed = false;
 
   protected readonly forbidden = signal(!this.auth.isAdmin());
 
@@ -394,6 +407,9 @@ export class Dashboard {
   });
 
   constructor() {
+    this.destroyRef.onDestroy(() => {
+      this.destroyed = true;
+    });
     if (!this.auth.isAdmin()) {
       return;
     }
@@ -578,18 +594,45 @@ export class Dashboard {
     this.actionError.set(null);
     this.actionNotice.set(null);
     try {
-      const outcome = await this.catalog.syncOpenRouter();
-      this.actionNotice.set(
-        outcome.status === 'success'
-          ? `Price sync finished: ${outcome.model_count} models imported.`
-          : `Price sync returned ${outcome.status}${
-              outcome.error === null ? '.' : `: ${outcome.error}`
-            }`,
-      );
-      this.loadPriceStatus();
-      this.loadOverview();
+      await this.catalog.syncOpenRouter();
     } catch (err) {
-      this.actionError.set(mapError(err, 'The price sync failed to start.'));
+      // 409 means a run is already in flight (another tab, or one started
+      // before a reload); watch that run instead of reporting a failure.
+      if (!(err instanceof ApiError && err.status === 409)) {
+        this.actionError.set(mapError(err, 'The price sync failed to start.'));
+        this.syncingPrices.set(false);
+        return;
+      }
+    }
+    this.actionNotice.set('Price sync started; it keeps running if you leave this page.');
+    try {
+      const status = await pollPriceSync(
+        () => this.catalog.syncStatus(),
+        (next) => this.priceStatus.set(next),
+        { isCancelled: () => this.destroyed },
+      );
+      if (status === null) {
+        if (!this.destroyed) {
+          this.actionError.set('The price sync status could not be read.');
+        }
+        return;
+      }
+      const run = status.last_run;
+      const error = run === null ? null : runError(run);
+      if (run === null) {
+        this.actionError.set('Price sync finished without recording a run.');
+      } else if (run.status === 'error') {
+        this.actionError.set(error ?? 'The price sync failed and no snapshot was kept.');
+      } else if (run.status === 'stale-if-error') {
+        this.actionError.set(
+          `The price sync failed; the previous snapshot is being served.${
+            error === null ? '' : ` ${error}`
+          }`,
+        );
+      } else {
+        this.actionNotice.set(`Price sync finished: ${run.model_count} models imported.`);
+      }
+      this.loadOverview();
     } finally {
       this.syncingPrices.set(false);
     }

@@ -61,6 +61,8 @@ const offering = {
   context_override: null,
   max_output_override: null,
   enabled: true,
+  route: '',
+  route_removed_at: null,
   header_names: [],
   created_at: '2026-01-01T00:00:00.000Z',
   updated_at: '2026-01-01T00:00:00.000Z',
@@ -178,6 +180,8 @@ const syncStatus = {
     detail: null,
   },
   snapshot_stale: false,
+  running: false,
+  running_since: null,
   ttl_hours: 6,
 };
 
@@ -303,7 +307,15 @@ describe('Dashboard', () => {
     fetchMock.respond(jsonResponse(200, { entries: [] }));
     fetchMock.respond(jsonResponse(200, []));
     fetchMock.respond(jsonResponse(200, overview([])));
-    fetchMock.respond(jsonResponse(200, { last_run: null, snapshot_stale: true, ttl_hours: 6 }));
+    fetchMock.respond(
+      jsonResponse(200, {
+        last_run: null,
+        running: false,
+        running_since: null,
+        snapshot_stale: true,
+        ttl_hours: 6,
+      }),
+    );
     fetchMock.respond(jsonResponse(200, { ttl_hours: 5, sources: [] }));
     fetchMock.respond(jsonResponse(200, []));
     fetchMock.respond(jsonResponse(200, []));

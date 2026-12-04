@@ -40,6 +40,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -122,6 +123,61 @@ pub struct SyncRunRow {
     pub status: String,
     pub model_count: i64,
     pub detail_json: Option<String>,
+}
+
+/// Tracks the single in-flight OpenRouter sync. The admin trigger spawns the
+/// run and returns immediately; the status endpoint reads this to report that
+/// one is running, and a second trigger is rejected while a lease is held.
+#[derive(Default)]
+pub struct SyncCoordinator {
+    in_flight: Mutex<Option<InFlight>>,
+}
+
+#[derive(Clone, Debug)]
+struct InFlight {
+    run_id: String,
+    started_at: String,
+}
+
+impl SyncCoordinator {
+    /// Takes the single sync slot; `None` means another run is already in
+    /// flight. The returned lease clears the slot when dropped, including on
+    /// task cancellation or panic.
+    pub fn try_start(self: &Arc<Self>, run_id: String, started_at: String) -> Option<SyncLease> {
+        let mut slot = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return None;
+        }
+        *slot = Some(InFlight { run_id, started_at });
+        Some(SyncLease {
+            coordinator: Arc::clone(self),
+        })
+    }
+
+    /// The run id and start timestamp of the in-flight sync, when one exists.
+    pub fn running(&self) -> Option<(String, String)> {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|run| (run.run_id.clone(), run.started_at.clone()))
+    }
+}
+
+/// Held for the lifetime of one sync; dropping it releases the slot.
+pub struct SyncLease {
+    coordinator: Arc<SyncCoordinator>,
+}
+
+impl Drop for SyncLease {
+    fn drop(&mut self) {
+        let mut slot = self
+            .coordinator
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+    }
 }
 
 /// A parsed catalog entry.
@@ -706,18 +762,8 @@ fn modalities(entry: &serde_json::Value) -> (Vec<String>, Vec<String>) {
     }
 }
 
-/// Runs one sync attempt: fetch the catalog, then each managed model's
-/// per-provider endpoints (D71), then apply everything inside one transaction
-/// that also records the `price_sync_runs` row and exactly one `sync.openrouter`
-/// audit row.
-///
-/// A fetch or parse failure of the *catalog* is not an `Err`: the previous
-/// snapshot keeps serving (outcome `stale-if-error`, or `error` when none
-/// exists) and the failed run is still recorded. A failed *endpoints* lookup
-/// for a single model is logged and that model keeps its aggregated offering;
-/// the run still succeeds. `Err` is reserved for database failures. The two
-/// fetchers are injected so tests drive them from fixtures instead of the live
-/// endpoints.
+/// Test helper: runs one sync with a generated run id.
+#[cfg(test)]
 pub async fn run_sync<M, MF, E>(
     pool: &SqlitePool,
     fetch_models: M,
@@ -729,25 +775,84 @@ where
     MF: Future<Output = Result<String, SyncError>>,
     E: Fn(String) -> BoxFuture<'static, Result<String, SyncError>>,
 {
+    let run_id = crate::ulid::new_id();
     let started_at = catalog::now_ts();
+    run_sync_with_id(
+        pool,
+        &run_id,
+        &started_at,
+        fetch_models,
+        fetch_endpoints,
+        actor,
+    )
+    .await
+}
+
+/// Runs one sync attempt: fetch the catalog, then each managed model's
+/// per-provider endpoints (D71), then apply everything inside one transaction
+/// that also records the `price_sync_runs` row and exactly one `sync.openrouter`
+/// audit row.
+///
+/// A fetch or parse failure of the *catalog* is not an `Err`: the previous
+/// snapshot keeps serving (outcome `stale-if-error`, or `error` when none
+/// exists) and the failed run is still recorded. A failed *endpoints* lookup
+/// for a single model is logged and that model keeps its aggregated offering;
+/// so is a model the [`ENDPOINT_FANOUT_BUDGET`] deadline did not reach. The run
+/// still succeeds. `Err` is reserved for database failures. The two fetchers
+/// are injected so tests drive them from fixtures instead of the live
+/// endpoints.
+///
+/// The caller-chosen `run_id` and `started_at` let the admin trigger return them
+/// before the run starts, so the client can confirm that the completed row is
+/// the run it launched and that its timestamps match.
+pub async fn run_sync_with_id<M, MF, E>(
+    pool: &SqlitePool,
+    run_id: &str,
+    started_at: &str,
+    fetch_models: M,
+    fetch_endpoints: E,
+    actor: &Actor<'_>,
+) -> Result<SyncOutcome, SyncError>
+where
+    M: FnOnce() -> MF,
+    MF: Future<Output = Result<String, SyncError>>,
+    E: Fn(String) -> BoxFuture<'static, Result<String, SyncError>>,
+{
     let parsed = match fetch_models().await.and_then(|raw| parse_catalog(&raw)) {
         Ok(parsed) => parsed,
-        Err(error) => return apply_failure(pool, actor, &started_at, &error.to_string()).await,
+        Err(error) => {
+            return apply_failure(pool, actor, run_id, started_at, &error.to_string()).await;
+        }
     };
 
     // Network work happens before the transaction: the per-model lookups must
-    // not hold the write lock. Models whose lookup fails are simply absent
-    // from the map and keep their aggregated offering.
-    let routes = fetch_routes(&parsed.models, &fetch_endpoints).await;
+    // not hold the write lock. Models whose lookup fails, or whose lookup the
+    // fan-out deadline did not reach, are simply absent from the map and keep
+    // their aggregated offering.
+    let routes = fetch_routes(&parsed.models, &fetch_endpoints, ENDPOINT_FANOUT_BUDGET).await;
 
-    apply_success(pool, actor, &started_at, parsed, routes).await
+    apply_success(pool, actor, run_id, started_at, parsed, routes).await
 }
 
 /// Bounded concurrency for the per-model endpoint lookups.
 const ENDPOINT_CONCURRENCY: usize = 8;
 
-/// Fetches every managed model's endpoints, tolerating per-model failures.
-async fn fetch_routes<E>(models: &[OrModel], fetch: &E) -> HashMap<String, Vec<OrEndpoint>>
+/// Overall wall-clock budget for the per-model endpoint fan-out.
+///
+/// A full sync makes one lookup per managed model (~477 on 2026-12). With
+/// [`ENDPOINT_CONCURRENCY`] lookups in flight and a 30 s per-request timeout,
+/// an ungoverned fan-out could outlive every sensible admin request. When the
+/// budget is spent the remaining models keep their aggregated offering (a
+/// model absent from the map is never pruned) and the run still records.
+const ENDPOINT_FANOUT_BUDGET: Duration = Duration::from_secs(120);
+
+/// Fetches every managed model's endpoints, tolerating per-model failures and
+/// stopping after `budget` so a slow upstream cannot make the sync unbounded.
+async fn fetch_routes<E>(
+    models: &[OrModel],
+    fetch: &E,
+    budget: Duration,
+) -> HashMap<String, Vec<OrEndpoint>>
 where
     E: Fn(String) -> BoxFuture<'static, Result<String, SyncError>>,
 {
@@ -756,6 +861,7 @@ where
         .filter(|model| model.managed)
         .map(|model| model.id.clone())
         .collect();
+    let total = ids.len();
     let fetched: Vec<(String, Result<Vec<OrEndpoint>, SyncError>)> = stream::iter(ids)
         .map(|id| async move {
             let parsed = fetch(id.clone())
@@ -764,8 +870,17 @@ where
             (id, parsed)
         })
         .buffer_unordered(ENDPOINT_CONCURRENCY)
+        .take_until(tokio::time::sleep(budget))
         .collect()
         .await;
+    if fetched.len() < total {
+        tracing::warn!(
+            looked_up = fetched.len(),
+            models = total,
+            "the endpoint fan-out hit its time budget; the remaining models keep \
+             their aggregated offering"
+        );
+    }
 
     let mut routes = HashMap::new();
     for (id, parsed) in fetched {
@@ -792,12 +907,12 @@ where
 async fn apply_success(
     pool: &SqlitePool,
     actor: &Actor<'_>,
+    run_id: &str,
     started_at: &str,
     parsed: Catalog,
     routes: HashMap<String, Vec<OrEndpoint>>,
 ) -> Result<SyncOutcome, SyncError> {
     let finished_at = catalog::now_ts();
-    let run_id = crate::ulid::new_id();
     let mut tx = pool.begin().await?;
 
     let provider_id = ensure_provider(&mut tx).await?;
@@ -1021,7 +1136,7 @@ async fn apply_success(
            (id, source, started_at, finished_at, status, model_count, detail_json) \
          VALUES (?, ?, ?, ?, 'success', ?, ?)",
     )
-    .bind(&run_id)
+    .bind(run_id)
     .bind(SOURCE)
     .bind(started_at)
     .bind(&finished_at)
@@ -1035,7 +1150,7 @@ async fn apply_success(
         actor,
         "sync.openrouter",
         "price_sync_run",
-        &run_id,
+        run_id,
         &serde_json::json!({
             "status": SyncStatus::Success.as_str(),
             "model_count": model_count,
@@ -1048,7 +1163,7 @@ async fn apply_success(
     tx.commit().await?;
 
     Ok(SyncOutcome {
-        run_id,
+        run_id: run_id.to_string(),
         status: SyncStatus::Success,
         model_count,
         stale: false,
@@ -1063,11 +1178,11 @@ async fn apply_success(
 async fn apply_failure(
     pool: &SqlitePool,
     actor: &Actor<'_>,
+    run_id: &str,
     started_at: &str,
     error: &str,
 ) -> Result<SyncOutcome, SyncError> {
     let finished_at = catalog::now_ts();
-    let run_id = crate::ulid::new_id();
     let mut tx = pool.begin().await?;
 
     let previous = last_success(&mut tx).await?;
@@ -1089,7 +1204,7 @@ async fn apply_failure(
            (id, source, started_at, finished_at, status, model_count, detail_json) \
          VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
-    .bind(&run_id)
+    .bind(run_id)
     .bind(SOURCE)
     .bind(started_at)
     .bind(&finished_at)
@@ -1104,7 +1219,7 @@ async fn apply_failure(
         actor,
         "sync.openrouter",
         "price_sync_run",
-        &run_id,
+        run_id,
         &serde_json::json!({
             "status": status.as_str(),
             "model_count": model_count,
@@ -1116,7 +1231,7 @@ async fn apply_failure(
     tx.commit().await?;
 
     Ok(SyncOutcome {
-        run_id,
+        run_id: run_id.to_string(),
         status,
         model_count,
         stale: status == SyncStatus::StaleIfError,
@@ -1989,6 +2104,63 @@ mod tests {
                 .await
                 .expect("audit count");
         assert_eq!(audits, 1);
+    }
+
+    #[test]
+    fn the_sync_coordinator_allows_one_run_and_releases_on_drop() {
+        let coordinator = Arc::new(SyncCoordinator::default());
+        assert!(coordinator.running().is_none());
+
+        let lease = coordinator
+            .try_start("run-1".to_string(), "t0".to_string())
+            .expect("the slot is free");
+        assert_eq!(
+            coordinator.running(),
+            Some(("run-1".to_string(), "t0".to_string()))
+        );
+        assert!(
+            coordinator
+                .try_start("run-2".to_string(), "t1".to_string())
+                .is_none(),
+            "a second run is refused while the first is in flight"
+        );
+
+        drop(lease);
+        assert!(coordinator.running().is_none());
+        assert!(
+            coordinator
+                .try_start("run-3".to_string(), "t2".to_string())
+                .is_some(),
+            "the slot is reusable after the lease ends"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_caller_chosen_run_id_is_the_recorded_run() {
+        let app = TestApp::new().await;
+        let user_id = admin_id(&app).await;
+        let actor = Actor {
+            user_id: &user_id,
+            ip: "127.0.0.1",
+        };
+
+        let outcome = run_sync_with_id(
+            &app.state.pool,
+            "run-fixed",
+            "2026-12-04T00:00:00.000Z",
+            fixture_fetch,
+            no_endpoints,
+            &actor,
+        )
+        .await
+        .expect("sync");
+        assert_eq!(outcome.run_id, "run-fixed");
+        assert_eq!(outcome.started_at, "2026-12-04T00:00:00.000Z");
+        let stored: String = sqlx::query_scalar("SELECT id FROM price_sync_runs")
+            .fetch_one(&app.state.pool)
+            .await
+            .expect("run row");
+        assert_eq!(stored, "run-fixed", "the caller's id is the recorded run");
     }
 
     #[tokio::test]
@@ -3299,6 +3471,28 @@ mod tests {
         .await
         .expect("aggregate");
         assert_eq!(aggregate, (1, 0), "the aggregate is not superseded");
+    }
+
+    #[tokio::test]
+    async fn the_endpoint_fanout_stops_at_its_budget() {
+        // A lookup that never answers must not hold the sync forever: the
+        // fan-out returns at the budget with the models absent from the map,
+        // so the sync keeps their aggregated offerings and records its run.
+        let catalog = parse_catalog(FIXTURE).expect("fixture parses");
+        fn hanging_endpoints(_id: String) -> BoxFuture<'static, Result<String, SyncError>> {
+            Box::pin(std::future::pending::<Result<String, SyncError>>())
+        }
+        let routes = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch_routes(
+                &catalog.models,
+                &hanging_endpoints,
+                Duration::from_millis(20),
+            ),
+        )
+        .await
+        .expect("the fan-out must respect its budget, not hang");
+        assert!(routes.is_empty(), "an unreached lookup keeps the aggregate");
     }
 
     #[tokio::test]

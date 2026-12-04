@@ -1711,7 +1711,21 @@ OpenRouter model as one aggregated offering:
    route and refreshing its routing fragment. A lookup that *errors* leaves the
    model's rows untouched, and a successful lookup with an empty endpoint list
    marks every route removed. The routed models and any changed route prices
-   are recorded in the run's `detail_json`.
+   are recorded in the run's `detail_json`. Because a full sync makes one
+   lookup per managed model (~477 on 2026-12), the fan-out has an overall
+   120 s deadline in addition to the 30 s per-request timeout: a model the
+   deadline does not reach keeps its aggregated offering, so a slow upstream
+   cannot make one admin request unbounded. `POST /api/sync/openrouter`
+   starts the run in a spawned task and answers `202` with the run id instead
+   of holding one admin request open for up to two minutes;
+   `GET /api/sync/openrouter/status` reports `running` and `running_since`
+   while it is in flight, the console polls it, and a second trigger answers
+   `409` rather than queueing a duplicate. The spawned task owns a pool clone,
+   so a client disconnect cannot cancel it after the catalog write but before
+   the run and audit rows are recorded.
+   Removed routes stay in `GET /api/offerings` for the admin to inspect,
+   disable, or delete; the member picker and the routing queries filter them
+   out, so the runtime still never selects one.
 3. **Routing.** The request path merges `routing_json` into the upstream body
    (the fragment wins over a client-supplied `provider`; `model`, `messages`,
    `stream`, and `max_tokens` are written last and never overridden), so the
@@ -1763,13 +1777,13 @@ vector cannot express.
 **Migration numbers.** The work ships as `0028_offering_routes.sql` (the
 offerings rebuild), `0029_combo_pool_ordering.sql` (the combo columns, provider
 selection, and stickiness tolerance), and `0030_combo_sort_chain.sql` (the two
-tie-break axes). `main` owns 22–27 (D65–D70), so the earlier numbering of this
-branch — 21 through 23 — cannot be reused. A database migrated by a build from
-this branch before it merged `main` still records those older numbers; the
-migrator is left authoritative and such a development database is deleted and
-rebuilt rather than renumbered. Adopting the old rows would mark migrations as
-applied without their SQL ever running, which leaves columns missing at
-runtime.
+tie-break axes). `main` owns 22–27 (D65–D70), so the branch's earlier numbering
+— 21 through 24 — cannot be reused. Because nothing was released, no repair
+ships in the binary: a database that already carries this schema without
+recording these files is aligned once with SQL — drop `pool_sort`,
+`provider_selection`, `sticky_price_tolerance_pct`, `sort_2`, and `sort_3` from
+`combo_models` — and the next start applies 0028–0030 itself. 0028 rebuilds
+`offerings`, so saved `route` values are lost in that pass.
 
 
 ## Open questions

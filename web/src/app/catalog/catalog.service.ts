@@ -21,7 +21,7 @@ import type {
   ProviderInput,
   ProviderPatch,
   ProviderPreset,
-  SyncOutcome,
+  SyncStart,
   SyncStatus,
 } from './catalog.types';
 import type {
@@ -382,12 +382,12 @@ export class CatalogService {
   // --- OpenRouter sync -----------------------------------------------------
 
   /**
-   * Triggers an OpenRouter catalog/price sync and returns the recorded
-   * outcome. A failed fetch is not an error response: the run comes back as
-   * `stale-if-error` (or `error` without a previous snapshot).
+   * Starts an OpenRouter catalog/price sync. The server accepts the run and
+   * returns immediately; poll `syncStatus()` until `running` is false, then
+   * check `last_run.id` matches `run_id`.
    */
-  syncOpenRouter(): Promise<SyncOutcome> {
-    return requestJson<SyncOutcome>('/api/sync/openrouter', {
+  syncOpenRouter(): Promise<SyncStart> {
+    return requestJson<SyncStart>('/api/sync/openrouter', {
       method: 'POST',
       csrfToken: this.auth.csrfToken(),
     });

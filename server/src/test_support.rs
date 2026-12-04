@@ -140,6 +140,7 @@ impl TestApp {
             telemetry: Arc::new(crate::telemetry::TelemetryStore::new()),
             breaker: Arc::new(crate::breaker::BreakerRegistry::new(breaker_config)),
             benchmark_sync: Arc::new(tokio::sync::Mutex::new(())),
+            openrouter_sync: Arc::new(crate::pricing::openrouter::SyncCoordinator::default()),
             tls,
             live_logs: Arc::new(crate::reports::LiveLogHub::new()),
         };

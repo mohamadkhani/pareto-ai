@@ -1484,7 +1484,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_removed_route_is_absent_from_v1_models() {
+    async fn a_removed_route_is_absent_from_v1_models_but_listed_for_admins() {
         let app = TestApp::new().await;
         app.create_user("admin@example.com", Role::Admin, true)
             .await;
@@ -1526,26 +1526,27 @@ mod tests {
         assert_eq!(ids, ["brain-1"], "the removed route is not advertised");
         assert!(!ids.contains(&"brain-1-old"));
 
-        // The member picker (`GET /api/offerings`) hides it too, so an
-        // operator cannot add a member the router would silently drop.
+        // The admin offering list keeps the removed route, with
+        // `route_removed_at` set, so an operator can still disable or delete a
+        // row that telemetry references. The member picker in the admin UI
+        // filters those rows out itself.
         let offerings = send(
             router.clone(),
             api_request(Method::GET, "/api/offerings", None, Some(&cookie), None),
         )
         .await;
         assert_eq!(offerings.status, StatusCode::OK, "{}", offerings.body);
-        let listed: Vec<&str> = offerings
-            .body
-            .as_array()
-            .expect("offerings")
+        let rows = offerings.body.as_array().expect("offerings");
+        let listed: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+        assert_eq!(listed.len(), 2, "both offerings stay in the admin list");
+        assert!(listed.contains(&kept.as_str()));
+        assert!(listed.contains(&removed.as_str()));
+        let removed_row = rows
             .iter()
-            .filter_map(|row| row["id"].as_str())
-            .collect();
-        assert_eq!(
-            listed,
-            [kept.as_str()],
-            "the removed offering is hidden from the picker"
-        );
+            .find(|row| row["id"] == removed)
+            .expect("removed row");
+        assert_eq!(removed_row["route"], "removed-provider");
+        assert_eq!(removed_row["route_removed_at"], "2026-11-27T00:00:00.000Z");
     }
 
     #[tokio::test]

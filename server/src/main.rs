@@ -92,6 +92,9 @@ pub struct AppState {
     /// Guard shared by the background benchmark sync and the admin trigger,
     /// so two syncs never overlap (D31).
     pub benchmark_sync: Arc<tokio::sync::Mutex<()>>,
+    /// Coordinates the single in-flight OpenRouter price sync. The admin
+    /// trigger returns immediately; the status endpoint reads the start time.
+    pub openrouter_sync: Arc<crate::pricing::openrouter::SyncCoordinator>,
     /// Automatic TLS state and the status reported by `/api/setup/status`
     /// (D54). Always present; inert when the decision kept TLS off.
     pub tls: Arc<tls::TlsRuntime>,
@@ -246,6 +249,7 @@ async fn main() -> Result<()> {
             cooldown: breaker_cooldown,
         })),
         benchmark_sync: Arc::new(tokio::sync::Mutex::new(())),
+        openrouter_sync: Arc::new(crate::pricing::openrouter::SyncCoordinator::default()),
         tls: tls_runtime,
         live_logs: Arc::new(reports::LiveLogHub::new()),
     };

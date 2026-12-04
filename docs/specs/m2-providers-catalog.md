@@ -92,7 +92,7 @@ prices(id TEXT PK, offering_id TEXT NOT NULL REFERENCES offerings(id) ON DELETE 
 | `GET/POST /api/offerings`, `PATCH/DELETE /api/offerings/{id}` | CRUD; manual `upstream_model_id` + overrides |
 | `PUT /api/offerings/{id}/price` | manual price override (`source='manual'`, `updated_by`) |
 | `GET/PUT /api/offerings/{id}/capabilities` | what the offering can do (D67): the merged claim, and the operator's `manual` source. `PUT {"reasoning": null}` clears the manual claim |
-| `POST /api/sync/openrouter`, `GET /api/sync/openrouter/status` | trigger sync / read last run |
+| `POST /api/sync/openrouter`, `GET /api/sync/openrouter/status` | start a background sync (`202` + run id) / read in-flight state and last run |
 | `GET /v1/models` | `{data: [{id, name, context_length, max_output_tokens, modalities, price, reasoning}]}` for enabled offerings (admin session until M4). `reasoning` is `null` when unknown, else `{supported, efforts?, default_effort?}` derived from **the offering's own capability claims** (`offering_capabilities`, D67): the provider's declaration, an operator's `PUT /api/offerings/{id}/capabilities`, and what real traffic observed; a `combo:<name>` entry reports only the modalities and reasoning every eligible member shares |
 
 Errors use the standard shape. `#[utoipa::path]` on every handler.

@@ -46,6 +46,8 @@ function offering(overrides: Partial<Offering> = {}): Offering {
     context_override: null,
     max_output_override: null,
     enabled: true,
+    route: '',
+    route_removed_at: null,
     header_names: [],
     created_at: '2026-01-01T00:00:00.000Z',
     updated_at: '2026-01-01T00:00:00.000Z',

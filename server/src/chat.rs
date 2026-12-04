@@ -395,6 +395,12 @@ const SELECT_OFFERING_JOIN: &str = "SELECT o.id AS offering_id, o.model_id, o.up
      WHERE pr.enabled = 1 AND o.enabled = 1 AND m.enabled = 1 \
        AND o.route_removed_at IS NULL";
 
+/// The "can serve at all" predicate: the provider, the offering, and its model
+/// are enabled. [`SELECT_OFFERING_JOIN`] adds the route-removal filter; a
+/// member preview keeps removed rows so it can report the `removed` reason
+/// (D71).
+const ENABLED_OFFERING_FILTER: &str = "pr.enabled = 1 AND o.enabled = 1 AND m.enabled = 1";
+
 /// Builds one candidate from its join row, picking the provider credential
 /// (M3 cooldown demotion plus M5 breaker avoidance, see [`ordered_credentials`]).
 fn build_candidate(
@@ -552,13 +558,16 @@ async fn resolve_candidates(
 
 /// Resolves a combo's member offerings in member order. Members pointing at
 /// missing or disabled offerings are dropped with a warning (their provider or
-/// offering row is gone or switched off). Failure mode: `500 internal` on
-/// database errors.
+/// offering row is gone or switched off). With `include_removed`, a member
+/// whose route the sync removed is kept so the preview can report why it
+/// cannot serve (D71); the request path passes `false`. Failure mode: `500
+/// internal` on database errors.
 async fn resolve_members(
     pool: &sqlx::SqlitePool,
     breaker: &crate::breaker::BreakerRegistry,
     combo: &combos::Combo,
     now: &str,
+    include_removed: bool,
 ) -> Result<Vec<Candidate>, ChatFailure> {
     let ids: Vec<&str> = combo
         .members
@@ -566,7 +575,15 @@ async fn resolve_members(
         .map(|member| member.offering_id.as_str())
         .collect();
     let placeholders = vec!["?"; ids.len()].join(", ");
-    let members_sql = format!("{SELECT_OFFERING_JOIN} AND o.id IN ({placeholders})");
+    let route_filter = if include_removed {
+        ""
+    } else {
+        " AND o.route_removed_at IS NULL"
+    };
+    let members_sql = format!(
+        "SELECT {OFFERING_JOIN_COLUMNS} WHERE {ENABLED_OFFERING_FILTER}{route_filter} \
+         AND o.id IN ({placeholders})"
+    );
     let mut query = sqlx::query_as::<_, OfferingJoin>(&members_sql);
     for id in &ids {
         query = query.bind(id);
@@ -1526,7 +1543,7 @@ pub async fn execute(
         Some(combo) if combo.pool == combos::Pool::All => {
             resolve_pool_candidates(state, &now).await?
         }
-        Some(combo) => resolve_members(&state.pool, &state.breaker, combo, &now).await?,
+        Some(combo) => resolve_members(&state.pool, &state.breaker, combo, &now, false).await?,
         None => resolve_candidates(&state.pool, &state.breaker, &parsed.model, &now).await?,
     };
     if candidates.is_empty() {
@@ -4353,7 +4370,9 @@ pub(crate) async fn combo_effective_members(
     let now = crate::catalog::now_ts();
     let candidates = match combo.pool {
         combos::Pool::All => resolve_pool_candidates(state, &now).await?,
-        combos::Pool::Members => resolve_members(&state.pool, &state.breaker, combo, &now).await?,
+        combos::Pool::Members => {
+            resolve_members(&state.pool, &state.breaker, combo, &now, false).await?
+        }
     };
     let mix_profile = resolve_combo_mix_profile(state, combo).await;
     let items = pool_items(state, combo, &candidates, &mix_profile).await;
@@ -4426,7 +4445,9 @@ pub(crate) async fn preview_combo(
     let now = crate::catalog::now_ts();
     let candidates = match combo.pool {
         combos::Pool::All => resolve_pool_candidates(state, &now).await?,
-        combos::Pool::Members => resolve_members(&state.pool, &state.breaker, combo, &now).await?,
+        combos::Pool::Members => {
+            resolve_members(&state.pool, &state.breaker, combo, &now, true).await?
+        }
     };
 
     let mix_profile = resolve_combo_mix_profile(state, combo).await;
@@ -10162,6 +10183,78 @@ mod tests {
         assert_eq!(decision["candidates"][0]["id"], cheap.as_str());
         assert_eq!(decision["routing"]["strategy"], "weighted");
         assert_eq!(decision["sticky"]["enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn a_member_route_the_sync_removed_is_previewed_as_removed() {
+        let s = seeded().await;
+        let model_id = model(&s.app, &s.uid, "m", None, None).await;
+        let (p1, _) =
+            provider_with_credential(&s.app, &s.uid, "p1", "http://127.0.0.1:1", None).await;
+        let (p2, _) =
+            provider_with_credential(&s.app, &s.uid, "p2", "http://127.0.0.1:1", None).await;
+        let live = offering(
+            &s.app,
+            &s.uid,
+            &p1,
+            &model_id,
+            "live",
+            "2026-01-01T00:00:01.000Z",
+            None,
+        )
+        .await;
+        let removed = offering(
+            &s.app,
+            &s.uid,
+            &p2,
+            &model_id,
+            "old",
+            "2026-01-01T00:00:02.000Z",
+            None,
+        )
+        .await;
+        price_offering(&s, &live, 1.0).await;
+        sqlx::query("UPDATE offerings SET route_removed_at = ? WHERE id = ?")
+            .bind("2026-11-27T00:00:00.000Z")
+            .bind(&removed)
+            .execute(&s.app.state.pool)
+            .await
+            .expect("mark removed");
+
+        let preview = send(
+            s.app.router(),
+            api_request(
+                Method::POST,
+                "/api/combos/preview",
+                Some(json!({
+                    "name": "members",
+                    "strategy": "ordered",
+                    "members": [
+                        {"offering_id": removed.clone()},
+                        {"offering_id": live.clone()}
+                    ],
+                    "pool": "members",
+                    "limit": 5
+                })),
+                Some(&s.cookie),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(preview.status, StatusCode::OK, "{}", preview.body);
+
+        // A member whose route the sync removed is reported with the stable
+        // `removed` reason instead of silently disappearing from the preview
+        // (D71); the runtime still skips it.
+        let excluded = preview.body["excluded"].as_array().expect("excluded");
+        let row = excluded
+            .iter()
+            .find(|row| row["offering_id"] == removed)
+            .expect("the removed member is reported, not dropped");
+        assert_eq!(row["reason"], "removed");
+        let candidates = preview.body["candidates"].as_array().expect("candidates");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0]["offering_id"], live.as_str());
     }
 
     #[tokio::test]

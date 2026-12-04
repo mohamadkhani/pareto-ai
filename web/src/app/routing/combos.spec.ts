@@ -68,6 +68,8 @@ function offeringFixture(overrides: Partial<Offering> = {}): Offering {
     context_override: null,
     max_output_override: null,
     enabled: true,
+    route: '',
+    route_removed_at: null,
     header_names: [],
     created_at: '2026-01-01T00:00:00.000Z',
     updated_at: '2026-01-01T00:00:00.000Z',
@@ -320,6 +322,34 @@ describe('Combos', () => {
     expect(text).toContain('addressable as combo:<name>');
     const link = root.querySelector('a.empty-link');
     expect(link?.getAttribute('href')).toBe('/models');
+  });
+
+  it('does not offer a route the sync removed as a new member', async () => {
+    queueLoad(
+      fetchMock,
+      [],
+      [
+        offeringFixture(),
+        offeringFixture({
+          id: 'off2',
+          route: 'azure',
+          route_removed_at: '2026-11-27T00:00:00.000Z',
+        }),
+      ],
+    );
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    buttonByText(root, 'New combo').click();
+    fixture.detectChanges();
+    const input = root.querySelector<HTMLInputElement>('#combo-member-picker');
+    input?.dispatchEvent(new FocusEvent('focus'));
+    fixture.detectChanges();
+    const values = Array.from(root.querySelectorAll<HTMLElement>('[role="option"]')).map(
+      (candidate) => candidate.dataset['value'],
+    );
+    expect(values).toContain('off1');
+    expect(values).not.toContain('off2');
   });
 
   it('creates a combo with a preset and its members', async () => {

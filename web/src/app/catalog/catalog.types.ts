@@ -299,6 +299,13 @@ export interface Offering {
   context_override: number | null;
   max_output_override: number | null;
   enabled: boolean;
+  /** The upstream route slug; empty for a direct or aggregated offering (D71). */
+  route: string;
+  /**
+   * Non-null when the sync no longer lists this route (D71). The row stays in
+   * the admin list, but the routing and member picker paths skip it.
+   */
+  route_removed_at: string | null;
   header_names: string[];
   created_at: string;
   updated_at: string;
@@ -389,23 +396,23 @@ export interface SyncRun {
   detail: SyncRunDetail | null;
 }
 
-/** Outcome of `POST /api/sync/openrouter` (always 200, run recorded). */
-export interface SyncOutcome {
+/** Response to `POST /api/sync/openrouter`: the run continues in the background. */
+export interface SyncStart {
+  /** The id the background run will record. */
   run_id: string;
-  status: SyncRunStatus;
-  /** Models applied or served from the previous snapshot; 0 without one. */
-  model_count: number;
-  /** True when the previous snapshot is being served after a failed fetch. */
-  stale: boolean;
+  /** Always `running`; poll `syncStatus()` until `running` is false. */
+  status: 'running';
   started_at: string;
-  finished_at: string;
-  error: string | null;
 }
 
 /** `GET /api/sync/openrouter/status`. */
 export interface SyncStatus {
-  /** The most recent run, when one exists. */
+  /** The most recent completed run, when one exists. */
   last_run: SyncRun | null;
+  /** True while a background sync is in flight. */
+  running: boolean;
+  /** When the in-flight run started; null when nothing is running. */
+  running_since: string | null;
   /** True when the last successful snapshot is older than the TTL or absent. */
   snapshot_stale: boolean;
   ttl_hours: number;
