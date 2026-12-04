@@ -68,6 +68,8 @@ function offeringFixture(overrides: Partial<Offering> = {}): Offering {
     context_override: null,
     max_output_override: null,
     enabled: true,
+    route: '',
+    route_removed_at: null,
     header_names: [],
     created_at: '2026-01-01T00:00:00.000Z',
     updated_at: '2026-01-01T00:00:00.000Z',
@@ -91,10 +93,14 @@ function comboFixture(overrides: Partial<Combo> = {}): Combo {
     min_context_length: null,
     default_effort: null,
     price_class: 'any',
+    sort: 'price',
+    sort_2: 'quality',
+    sort_3: 'reliability',
+    provider_selection: 'mix_price',
     members: [{ offering_id: 'off1', weight: 1 }],
     enabled: true,
     rr_cursor: 0,
-    stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto' },
+    stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto', price_tolerance_pct: 5 },
     ...overrides,
   };
 }
@@ -318,6 +324,34 @@ describe('Combos', () => {
     expect(link?.getAttribute('href')).toBe('/models');
   });
 
+  it('does not offer a route the sync removed as a new member', async () => {
+    queueLoad(
+      fetchMock,
+      [],
+      [
+        offeringFixture(),
+        offeringFixture({
+          id: 'off2',
+          route: 'azure',
+          route_removed_at: '2026-11-27T00:00:00.000Z',
+        }),
+      ],
+    );
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    buttonByText(root, 'New combo').click();
+    fixture.detectChanges();
+    const input = root.querySelector<HTMLInputElement>('#combo-member-picker');
+    input?.dispatchEvent(new FocusEvent('focus'));
+    fixture.detectChanges();
+    const values = Array.from(root.querySelectorAll<HTMLElement>('[role="option"]')).map(
+      (candidate) => candidate.dataset['value'],
+    );
+    expect(values).toContain('off1');
+    expect(values).not.toContain('off2');
+  });
+
   it('creates a combo with a preset and its members', async () => {
     queueLoad(fetchMock);
     fetchMock.respond(jsonResponse(201, comboFixture()));
@@ -354,7 +388,7 @@ describe('Combos', () => {
       default_effort: null,
       price_class: 'any',
       mix_profile: null,
-      stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto' },
+      stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto', price_tolerance_pct: 5 },
     });
     expect(root.textContent).toContain('Combo saved.');
     expect(root.textContent).toContain('combo:shared-fast');
@@ -398,7 +432,7 @@ describe('Combos', () => {
       default_effort: null,
       price_class: 'any',
       mix_profile: null,
-      stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto' },
+      stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto', price_tolerance_pct: 5 },
     });
   });
 
@@ -483,8 +517,44 @@ describe('Combos', () => {
       default_effort: null,
       price_class: 'any',
       mix_profile: null,
-      stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto' },
+      stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto', price_tolerance_pct: 5 },
     });
+  });
+
+  it('drops a member whose route the sync removed when editing', async () => {
+    const combo = comboFixture({
+      members: [
+        { offering_id: 'off1', weight: 1 },
+        { offering_id: 'off2', weight: 2 },
+      ],
+    });
+    queueLoad(
+      fetchMock,
+      [combo],
+      [
+        offeringFixture({ route_removed_at: '2026-11-27T00:00:00.000Z' }),
+        offeringFixture({ id: 'off2' }),
+      ],
+    );
+    fetchMock.respond(jsonResponse(200, combo));
+    queueLoad(fetchMock, [combo]);
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    buttonByText(root, 'Edit').click();
+    fixture.detectChanges();
+
+    // The dead route cannot serve, so it is not shown as a live member and a
+    // save persists the cleaned list. The offering row itself is kept.
+    expect(memberRows(root)).toHaveLength(1);
+
+    submit(root);
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const call = fetchMock.requests[5];
+    expect(call.method).toBe('PUT');
+    expect(call.body).toMatchObject({ members: [{ offering_id: 'off2', weight: 2 }] });
   });
 
   it('deletes a combo after the confirmation dialog', async () => {
@@ -646,7 +716,7 @@ describe('Combos', () => {
     expect(root.textContent).toContain('min_context_length must be a whole number');
   });
 
-  it('creates an all-models combo with constraints, a mix profile, and stickiness', async () => {
+  it('creates an all-models combo with constraints, ordering knobs, mix profile, and stickiness', async () => {
     queueLoad(fetchMock);
     fetchMock.respond(jsonResponse(201, comboFixture({ pool: 'all', min_quality: 1400 })));
     queueLoad(fetchMock, [comboFixture({ pool: 'all', min_quality: 1400 })]);
@@ -674,6 +744,10 @@ describe('Combos', () => {
     typeInto(root, '#combo-min-quality', '1400');
     typeInto(root, '#combo-max-mix-price', '2.5');
     selectInto(root, '#combo-mix-profile', 'mix-chat');
+    selectInto(root, '#combo-pool-sort', 'quality');
+    selectInto(root, '#combo-pool-sort-2', 'price');
+    selectInto(root, '#combo-pool-sort-3', 'speed');
+    selectInto(root, '#combo-provider-selection', 'reliability');
 
     const pinSwitch = Array.from(
       root.querySelectorAll<HTMLButtonElement>('button[role="switch"]'),
@@ -685,6 +759,7 @@ describe('Combos', () => {
     fixture.detectChanges();
     selectInto(root, '#combo-stickiness-ttl', '3600');
     selectInto(root, '#combo-stickiness-key', 'header');
+    typeInto(root, '#combo-stickiness-tolerance', '12');
     fixture.detectChanges();
     expect(root.textContent).toContain('X-Session-Id');
     // Header mode has no derived-key fallback: no header means no pin.
@@ -712,7 +787,16 @@ describe('Combos', () => {
       default_effort: null,
       price_class: 'any',
       mix_profile: 'mix-chat',
-      stickiness: { enabled: true, ttl_seconds: 3600, key_source: 'header' },
+      stickiness: {
+        enabled: true,
+        ttl_seconds: 3600,
+        key_source: 'header',
+        price_tolerance_pct: 12,
+      },
+      sort: 'quality',
+      sort_2: 'price',
+      sort_3: 'speed',
+      provider_selection: 'reliability',
     });
   });
 
@@ -755,9 +839,35 @@ describe('Combos', () => {
       default_effort: null,
       price_class: 'free',
       mix_profile: null,
-      stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto' },
+      stickiness: { enabled: false, ttl_seconds: 1800, key_source: 'auto', price_tolerance_pct: 5 },
+      sort: 'price',
+      sort_2: 'quality',
+      sort_3: 'reliability',
+      provider_selection: 'mix_price',
     });
     expect(root.textContent).toContain('free only');
+  });
+
+  it('keeps the sort chain distinct when the operator changes an axis', async () => {
+    queueLoad(fetchMock);
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    buttonByText(root, 'New combo').click();
+    fixture.detectChanges();
+    buttonByText(root, 'All models with constraints').click();
+    fixture.detectChanges();
+
+    // Choosing "reliability" as the primary axis evicts it from the two
+    // tie-break slots, so no duplicate axis can be submitted.
+    selectInto(root, '#combo-pool-sort', 'reliability');
+    fixture.detectChanges();
+    const select = (id: string): string =>
+      (root.querySelector(id) as HTMLSelectElement | null)?.value ?? '';
+    expect(select('#combo-pool-sort')).toBe('reliability');
+    expect(select('#combo-pool-sort-2')).not.toBe('reliability');
+    expect(select('#combo-pool-sort-3')).not.toBe('reliability');
+    expect(select('#combo-pool-sort-2')).not.toBe(select('#combo-pool-sort-3'));
   });
 
   it('refuses an all-models combo with no constraint and mirrors the server message', async () => {

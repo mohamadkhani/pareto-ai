@@ -130,12 +130,15 @@ export class Grants {
           searchText: model.family ?? '',
         }));
       case 'offering':
-        return this.offerings().map((offering) => ({
-          value: offering.id,
-          label: `${this.providerName(offering.provider_id)} → ${this.modelName(
-            offering.model_id,
-          )} (${offering.upstream_model_id})`,
-        }));
+        // A route the sync removed cannot serve, so it is not grantable.
+        return this.offerings()
+          .filter((offering) => offering.route_removed_at === null)
+          .map((offering) => ({
+            value: offering.id,
+            label: `${this.providerName(offering.provider_id)} → ${this.modelName(
+              offering.model_id,
+            )} (${offering.upstream_model_id})`,
+          }));
       case 'credential':
         return this.credentials().map((credential) => ({
           value: credential.id,

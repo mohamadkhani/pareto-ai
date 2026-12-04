@@ -1,18 +1,19 @@
 //! OpenRouter catalog/price sync trigger and status.
 //!
-//! `POST /api/sync/openrouter` runs a sync (audited as `sync.openrouter` by
-//! the sync itself, in the same transaction as the run row). A failed fetch
-//! is not a 5xx: the previous snapshot keeps serving and the outcome reports
-//! `stale-if-error` (D10). `GET /api/sync/openrouter/status` reads the last
-//! run and the snapshot's freshness against the 24h TTL.
+//! `POST /api/sync/openrouter` starts a sync and returns immediately; the sync
+//! runs in a spawned task and writes the `price_sync_runs` row and exactly one
+//! `sync.openrouter` audit row when it finishes (D10). A failed fetch is not a
+//! 5xx: the previous snapshot keeps serving and the run is recorded as
+//! `stale-if-error`. `GET /api/sync/openrouter/status` reads the last run, the
+//! in-flight state, and the snapshot's freshness against the 24h TTL.
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 
 use crate::AppState;
 use crate::auth::{ClientIp, RequireAdmin};
-use crate::catalog::{Actor, SyncOutcomeView, SyncRunView, SyncStatusView};
+use crate::catalog::{SyncRunView, SyncStartStatus, SyncStartView, SyncStatusView};
 use crate::error::{self, ApiError, ErrorBody};
 use crate::pricing::openrouter::{self, SyncRunRow};
 
@@ -32,21 +33,24 @@ fn run_view(row: &SyncRunRow) -> SyncRunView {
     }
 }
 
-/// Triggers an OpenRouter catalog/price sync. Admin only.
+/// Starts an OpenRouter catalog/price sync in the background. Admin only.
 ///
-/// The response is always 200 with the recorded outcome: `success`,
-/// `stale-if-error` (fetch failed, previous snapshot served), or `error`
-/// (fetch failed and no snapshot exists). Exactly one `price_sync_runs` row
-/// and one `sync.openrouter` audit row are written per trigger.
+/// The response is `202 Accepted` with the run id; the run and its
+/// `sync.openrouter` audit row are written when the task finishes. A trigger
+/// while another run is in flight is `409`. The client polls
+/// `GET /api/sync/openrouter/status` until `running` is false, then confirms
+/// `last_run.id` matches `run_id` (a mismatch means the run could not be
+/// recorded). The spawned task owns a pool clone, so a client disconnect
+/// cannot cancel it; the endpoint fan-out has its own deadline.
 #[utoipa::path(
     post,
     path = "/api/sync/openrouter",
     tag = "catalog",
     responses(
-        (status = 200, description = "sync outcome (also recorded in price_sync_runs)", body = SyncOutcomeView),
+        (status = 202, description = "sync started; poll the status endpoint", body = SyncStartView),
         (status = 401, description = "not authenticated", body = ErrorBody),
         (status = 403, description = "forbidden or CSRF failure", body = ErrorBody),
-        (status = 500, description = "the run could not be recorded", body = ErrorBody)
+        (status = 409, description = "another sync is already running", body = ErrorBody)
     )
 )]
 pub async fn trigger(
@@ -54,35 +58,37 @@ pub async fn trigger(
     RequireAdmin(admin): RequireAdmin,
     ip: ClientIp,
     headers: HeaderMap,
-) -> Result<Json<SyncOutcomeView>, ApiError> {
+) -> Result<(StatusCode, Json<SyncStartView>), ApiError> {
     let rid = error::request_id(&headers);
-    let actor = Actor {
-        user_id: &admin.user_id,
-        ip: &ip.0,
-    };
-    let outcome = openrouter::run_sync(&state.pool, openrouter::fetch_models, &actor)
-        .await
-        .map_err(|e| ApiError::internal("openrouter sync", e).with_request_id(rid))?;
+    let start = openrouter::start_sync(
+        &state.openrouter_sync,
+        state.pool.clone(),
+        admin.user_id.clone(),
+        ip.0.clone(),
+        state.openrouter_fetchers.clone(),
+    )
+    .ok_or_else(|| {
+        ApiError::conflict("an OpenRouter sync is already running").with_request_id(rid)
+    })?;
 
-    Ok(Json(SyncOutcomeView {
-        run_id: outcome.run_id,
-        status: outcome.status.as_str().to_string(),
-        model_count: outcome.model_count,
-        stale: outcome.stale,
-        started_at: outcome.started_at,
-        finished_at: outcome.finished_at,
-        error: outcome.error,
-    }))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(SyncStartView {
+            run_id: start.run_id,
+            status: SyncStartStatus::Running,
+            started_at: start.started_at,
+        }),
+    ))
 }
 
-/// Reads the last sync run and whether the snapshot is past its 24h TTL.
-/// Admin only, read-only (not audited).
+/// Reads the last sync run, whether one is in flight, and whether the snapshot
+/// is past its 24h TTL. Admin only, read-only (not audited).
 #[utoipa::path(
     get,
     path = "/api/sync/openrouter/status",
     tag = "catalog",
     responses(
-        (status = 200, description = "last sync run and snapshot freshness", body = SyncStatusView),
+        (status = 200, description = "in-flight state, last run, and snapshot freshness", body = SyncStatusView),
         (status = 401, description = "not authenticated", body = ErrorBody),
         (status = 403, description = "not an admin", body = ErrorBody)
     )
@@ -104,9 +110,12 @@ pub async fn status(
         .map_err(|e| ApiError::internal("reading sync status", e).with_request_id(rid))?;
     let now = chrono::Utc::now();
     let snapshot_stale = !openrouter::snapshot_is_fresh(snapshot_at.as_deref(), &now);
+    let running = state.openrouter_sync.running();
 
     Ok(Json(SyncStatusView {
         last_run: last.as_ref().map(run_view),
+        running: running.is_some(),
+        running_since: running.map(|run| run.started_at),
         snapshot_stale,
         ttl_hours: (openrouter::SNAPSHOT_TTL.as_secs() / 3600) as i64,
     }))
@@ -127,6 +136,30 @@ mod tests {
 
     fn fixture_fetch() -> impl Future<Output = Result<String, openrouter::SyncError>> {
         std::future::ready(Ok(FIXTURE.to_string()))
+    }
+
+    /// An endpoints fetcher that finds no per-provider endpoints, so the sync
+    /// keeps one aggregated offering per model (the pre-D71 behaviour).
+    fn no_endpoints(
+        _model_id: String,
+    ) -> futures_util::future::BoxFuture<'static, Result<String, openrouter::SyncError>> {
+        Box::pin(std::future::ready(Ok(
+            "{\"data\":{\"endpoints\":[]}}".to_string()
+        )))
+    }
+
+    /// The fetchers the spawned background run uses: the catalog fixture and
+    /// no per-provider endpoints, so the trigger test never touches the
+    /// network.
+    fn fixture_fetchers() -> openrouter::SyncFetchers {
+        openrouter::SyncFetchers {
+            models: std::sync::Arc::new(|| Box::pin(std::future::ready(Ok(FIXTURE.to_string())))),
+            endpoints: std::sync::Arc::new(|_model_id: String| {
+                Box::pin(std::future::ready(Ok(
+                    "{\"data\":{\"endpoints\":[]}}".to_string()
+                )))
+            }),
+        }
     }
 
     #[tokio::test]
@@ -152,6 +185,8 @@ mod tests {
         .await;
         assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
         assert!(empty.body["last_run"].is_null());
+        assert_eq!(empty.body["running"], false);
+        assert!(empty.body["running_since"].is_null());
         assert_eq!(empty.body["snapshot_stale"], true);
         assert_eq!(empty.body["ttl_hours"], 24);
 
@@ -160,6 +195,7 @@ mod tests {
         let outcome = openrouter::run_sync(
             &app.state.pool,
             fixture_fetch,
+            no_endpoints,
             &Actor {
                 user_id: &admin_id,
                 ip: "127.0.0.1",
@@ -195,6 +231,7 @@ mod tests {
         openrouter::run_sync(
             &app.state.pool,
             || std::future::ready(Err(openrouter::SyncError::Fetch("timed out".to_string()))),
+            no_endpoints,
             &Actor {
                 user_id: &admin_id,
                 ip: "127.0.0.1",
@@ -215,6 +252,147 @@ mod tests {
         .await;
         assert_eq!(after_failure.body["last_run"]["status"], "stale-if-error");
         assert_eq!(after_failure.body["snapshot_stale"], false);
+    }
+
+    #[tokio::test]
+    async fn sync_status_reports_an_in_flight_run() {
+        let app = TestApp::new().await;
+        app.create_user("admin@example.com", Role::Admin, true)
+            .await;
+        let router = app.router();
+        let (cookie, _) = test_support::login(&router, "admin@example.com").await;
+
+        let lease = app
+            .state
+            .openrouter_sync
+            .try_start(
+                "run-in-flight".to_string(),
+                "2026-12-04T00:00:00.000Z".to_string(),
+            )
+            .expect("the sync slot is free");
+
+        let status = send(
+            router.clone(),
+            api_request(
+                Method::GET,
+                "/api/sync/openrouter/status",
+                None,
+                Some(&cookie),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+        assert_eq!(status.body["running"], true);
+        assert_eq!(status.body["running_since"], "2026-12-04T00:00:00.000Z");
+        assert!(status.body["last_run"].is_null());
+
+        // Dropping the lease (what the spawned task does when it ends) makes
+        // the next poll report the run as finished.
+        drop(lease);
+        let finished = send(
+            router.clone(),
+            api_request(
+                Method::GET,
+                "/api/sync/openrouter/status",
+                None,
+                Some(&cookie),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(finished.body["running"], false);
+        assert!(finished.body["running_since"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_trigger_returns_202_with_the_run_it_started() {
+        let mut app = TestApp::new().await;
+        app.state.openrouter_fetchers = fixture_fetchers();
+        app.create_user("admin@example.com", Role::Admin, true)
+            .await;
+        let router = app.router();
+        let (cookie, csrf) = test_support::login(&router, "admin@example.com").await;
+
+        let response = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                "/api/sync/openrouter",
+                None,
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::ACCEPTED, "{}", response.body);
+        assert_eq!(response.body["status"], "running");
+        let run_id = response.body["run_id"]
+            .as_str()
+            .expect("the trigger returns the run id")
+            .to_string();
+        let started_at = response.body["started_at"]
+            .as_str()
+            .expect("the trigger returns the start timestamp")
+            .to_string();
+        assert!(!run_id.is_empty());
+        assert!(started_at.ends_with('Z'));
+
+        // The spawned task records exactly the run the response named and
+        // clears the in-flight flag when it finishes.
+        let mut status = serde_json::Value::Null;
+        for _ in 0..200 {
+            status = send(
+                router.clone(),
+                api_request(
+                    Method::GET,
+                    "/api/sync/openrouter/status",
+                    None,
+                    Some(&cookie),
+                    None,
+                ),
+            )
+            .await
+            .body;
+            if status["running"] == false {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(status["running"], false, "the spawned run finished");
+        assert_eq!(status["last_run"]["id"], run_id);
+        assert_eq!(status["last_run"]["started_at"], started_at);
+        assert_eq!(status["last_run"]["status"], "success");
+    }
+
+    #[tokio::test]
+    async fn a_second_trigger_is_rejected_while_a_run_is_in_flight() {
+        let app = TestApp::new().await;
+        app.create_user("admin@example.com", Role::Admin, true)
+            .await;
+        let router = app.router();
+        let (cookie, csrf) = test_support::login(&router, "admin@example.com").await;
+        let _lease = app
+            .state
+            .openrouter_sync
+            .try_start("run-1".to_string(), "2026-12-04T00:00:00.000Z".to_string())
+            .expect("the sync slot is free");
+
+        // The guard is taken before the task starts, so this never reaches the
+        // live fetchers.
+        let response = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                "/api/sync/openrouter",
+                None,
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::CONFLICT, "{}", response.body);
+        assert_eq!(response.body["error"]["code"], "conflict");
     }
 
     #[tokio::test]
@@ -277,7 +455,7 @@ mod tests {
         };
 
         // The fixture sync creates the openrouter provider and offerings.
-        openrouter::run_sync(&app.state.pool, fixture_fetch, &actor)
+        openrouter::run_sync(&app.state.pool, fixture_fetch, no_endpoints, &actor)
             .await
             .expect("first sync");
         let offering_id: String = sqlx::query_scalar(
@@ -309,7 +487,7 @@ mod tests {
         assert_eq!(override_response.body["source"], "manual");
 
         // A later sync updates everything else but leaves the manual row.
-        openrouter::run_sync(&app.state.pool, fixture_fetch, &actor)
+        openrouter::run_sync(&app.state.pool, fixture_fetch, no_endpoints, &actor)
             .await
             .expect("second sync");
         let (source, input, output): (String, Option<f64>, Option<f64>) = sqlx::query_as(

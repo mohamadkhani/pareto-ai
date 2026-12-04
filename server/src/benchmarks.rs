@@ -6,7 +6,7 @@
 //! endpoint, which is unreachable from this environment
 //! (docs/research/09-environment.md). **Follow-up**: swap the fixture read in
 //! the caller for a live fetch of the LMArena leaderboard (the `fetch` seam
-//! mirrors [`crate::pricing::openrouter::run_sync`]).
+//! mirrors [`crate::pricing::openrouter::run_sync_with_id`]).
 //!
 //! Guarantees:
 //! * **Idempotent**: one row per `(model_id, source, category)` under the

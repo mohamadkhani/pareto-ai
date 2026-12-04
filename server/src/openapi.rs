@@ -201,7 +201,7 @@ use utoipa::OpenApi;
         crate::catalog::OfferingPatch,
         crate::catalog::PriceView,
         crate::catalog::PriceInput,
-        crate::catalog::SyncOutcomeView,
+        crate::catalog::SyncStartView,
         crate::catalog::SyncRunView,
         crate::catalog::SyncStatusView,
         crate::catalog::V1Model,

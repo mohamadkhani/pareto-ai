@@ -126,14 +126,18 @@
     </div>
 
     <section class="sync-panel" aria-label="Sync status">
+      <ng-template #priceRunningBadge><ui-badge tone="info">running</ui-badge></ng-template>
       <div class="sync-summary">
         <span class="sync-summary__title">Sync status</span>
         <span class="sync-summary__item">
           <span class="sync-summary__label">Prices</span>
+          @if (syncStatus()?.running) {
+            <ng-container [ngTemplateOutlet]="priceRunningBadge" />
+          }
           @if (priceRun(); as run) {
             <ui-badge [tone]="syncTone(run.status)">{{ run.status }}</ui-badge>
             <span class="sync-summary__meta">{{ formatAge(run.finished_at) }}</span>
-          } @else {
+          } @else if (!syncStatus()?.running) {
             <ui-badge tone="neutral">never</ui-badge>
           }
           @if (missingCatalogConnector()) {
@@ -167,10 +171,13 @@
       <div id="sync-details" class="sync-details" [hidden]="!syncDetailsOpen()">
         <div class="sync-row">
           <span class="sync-row__name">Prices</span>
+          @if (syncStatus()?.running) {
+            <ng-container [ngTemplateOutlet]="priceRunningBadge" />
+          }
           @if (priceRun(); as run) {
             <ui-badge [tone]="syncTone(run.status)">{{ run.status }}</ui-badge>
             <span class="sync-row__age">{{ formatAge(run.finished_at) }}</span>
-          } @else {
+          } @else if (!syncStatus()?.running) {
             <ui-badge tone="neutral">never</ui-badge>
           }
           <span class="sync-row__spacer"></span>

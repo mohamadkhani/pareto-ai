@@ -8,7 +8,7 @@ import {
   signal,
   viewChild,
 } from '@angular/core';
-import { Location } from '@angular/common';
+import { Location, NgTemplateOutlet } from '@angular/common';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { ApiError } from '../api';
 import { AuthService } from '../auth/auth.service';
@@ -51,6 +51,7 @@ import {
   isProviderRow,
   overviewRowKey,
 } from './overview.types';
+import { describePriceSyncResult, pollPriceSync } from './sync-watch';
 import { UiBadge, type BadgeTone } from '../ui/badge';
 import { UiBanner } from '../ui/banner';
 import { UiButton } from '../ui/button';
@@ -189,6 +190,7 @@ function emptyPriceDraft(): PriceDraft {
 @Component({
   selector: 'app-models',
   imports: [
+    NgTemplateOutlet,
     RouterLink,
     HeadersEditor,
     MixProfiles,
@@ -474,6 +476,10 @@ export class Models {
   });
 
   private searchTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Bumped to cancel a running price-sync poll when a newer one starts. */
+  private pricePollToken = 0;
+  /** Set when the component is destroyed so an in-flight poll stops. */
+  private destroyed = false;
 
   constructor() {
     // A link from Providers ("View models for …") arrives as `?provider=<id>`;
@@ -510,6 +516,7 @@ export class Models {
     }
     this.syncDetailsOpen.set(this.storedSyncDetails());
     this.destroyRef.onDestroy(() => {
+      this.destroyed = true;
       if (this.searchTimer !== null) {
         clearTimeout(this.searchTimer);
       }
@@ -1852,26 +1859,65 @@ export class Models {
     this.syncingPrices.set(true);
     this.actionError.set(null);
     this.notice.set(null);
+    let startedRunId: string | null = null;
     try {
-      const outcome = await this.catalog.syncOpenRouter();
-      if (outcome.status === 'error') {
-        this.actionError.set(outcome.error ?? 'The price sync failed and no snapshot was kept.');
-      } else if (outcome.status === 'stale-if-error') {
-        this.actionError.set(
-          `The price sync failed; the previous snapshot is being served.${
-            outcome.error === null ? '' : ` ${outcome.error}`
-          }`,
-        );
-      } else {
-        this.notice.set(`Price sync finished: ${outcome.model_count} models imported.`);
-      }
-      await this.loadSyncStatuses();
-      await this.loadOverviewQuietly();
+      const start = await this.catalog.syncOpenRouter();
+      startedRunId = start.run_id;
+      this.markPriceRunning(start.started_at);
     } catch (err) {
-      this.actionError.set(describeError(err, 'The price sync failed to start.'));
-    } finally {
-      this.syncingPrices.set(false);
+      // 409 means another run is already in flight (another tab, or a sync
+      // started before a reload). Poll it instead of reporting a failure.
+      if (!(err instanceof ApiError && err.status === 409)) {
+        this.actionError.set(describeError(err, 'The price sync failed to start.'));
+        this.syncingPrices.set(false);
+        return;
+      }
     }
+    await this.awaitPriceSync(startedRunId);
+  }
+
+  /**
+   * Polls the background run until it finishes. `expectedRunId` is the run this
+   * page started (null when an already-running run is being watched); it
+   * confirms that the completed row is the one the client asked for.
+   */
+  private async awaitPriceSync(expectedRunId: string | null): Promise<void> {
+    const token = ++this.pricePollToken;
+    const status = await pollPriceSync(
+      () => this.catalog.syncStatus(),
+      (next) => this.syncStatus.set(next),
+      { isCancelled: () => token !== this.pricePollToken || this.destroyed },
+    );
+    if (token !== this.pricePollToken) {
+      return; // A newer sync owns the spinner and the notices.
+    }
+    if (status === null) {
+      this.syncingPrices.set(false);
+      if (!this.destroyed) {
+        this.actionError.set('The price sync status could not be read.');
+      }
+      return;
+    }
+    this.finishPriceSync(status, expectedRunId);
+  }
+
+  /** Shows the run as in flight before the first status poll lands. */
+  private markPriceRunning(startedAt: string): void {
+    const current = this.syncStatus();
+    if (current !== null) {
+      this.syncStatus.set({ ...current, running: true, running_since: startedAt });
+    }
+  }
+
+  private finishPriceSync(status: SyncStatus, expectedRunId: string | null): void {
+    this.syncingPrices.set(false);
+    const outcome = describePriceSyncResult(status, expectedRunId);
+    if (outcome.error !== null) {
+      this.actionError.set(outcome.error);
+    } else if (outcome.notice !== null) {
+      this.notice.set(outcome.notice);
+    }
+    void this.loadOverviewQuietly();
   }
 
   protected async syncBenchmarks(): Promise<void> {
@@ -1931,6 +1977,12 @@ export class Models {
     this.syncStatus.set(price);
     this.benchmarkStatus.set(benchmarks);
     this.benchmarkSyncAvailable.set(benchmarks !== null);
+    // A page reload (or another tab) can find a sync already in flight; keep
+    // the button busy and resume polling so the outcome is still shown here.
+    if (price?.running) {
+      this.syncingPrices.set(true);
+      void this.awaitPriceSync(null);
+    }
   }
 
   private selectedProvider(): string | null {

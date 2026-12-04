@@ -61,6 +61,8 @@ const offering = {
   context_override: null,
   max_output_override: null,
   enabled: true,
+  route: '',
+  route_removed_at: null,
   header_names: [],
   created_at: '2026-01-01T00:00:00.000Z',
   updated_at: '2026-01-01T00:00:00.000Z',
@@ -178,6 +180,8 @@ const syncStatus = {
     detail: null,
   },
   snapshot_stale: false,
+  running: false,
+  running_since: null,
   ttl_hours: 6,
 };
 
@@ -227,7 +231,7 @@ describe('Dashboard', () => {
     return fixture;
   }
 
-  function queueHappyPath(): void {
+  function queueHappyPath(options: { syncStatus?: boolean } = {}): void {
     const today = dayKey(new Date());
     fetchMock.respond(
       jsonResponse(200, {
@@ -242,7 +246,9 @@ describe('Dashboard', () => {
     );
     fetchMock.respond(jsonResponse(200, [provider]));
     fetchMock.respond(jsonResponse(200, overview([modelRow(true)])));
-    fetchMock.respond(jsonResponse(200, syncStatus));
+    if (options.syncStatus ?? true) {
+      fetchMock.respond(jsonResponse(200, syncStatus));
+    }
     fetchMock.respond(jsonResponse(200, benchmarkStatus));
     fetchMock.respond(jsonResponse(200, [user]));
     fetchMock.respond(jsonResponse(200, [offering]));
@@ -303,7 +309,15 @@ describe('Dashboard', () => {
     fetchMock.respond(jsonResponse(200, { entries: [] }));
     fetchMock.respond(jsonResponse(200, []));
     fetchMock.respond(jsonResponse(200, overview([])));
-    fetchMock.respond(jsonResponse(200, { last_run: null, snapshot_stale: true, ttl_hours: 6 }));
+    fetchMock.respond(
+      jsonResponse(200, {
+        last_run: null,
+        running: false,
+        running_since: null,
+        snapshot_stale: true,
+        ttl_hours: 6,
+      }),
+    );
     fetchMock.respond(jsonResponse(200, { ttl_hours: 5, sources: [] }));
     fetchMock.respond(jsonResponse(200, []));
     fetchMock.respond(jsonResponse(200, []));
@@ -323,5 +337,151 @@ describe('Dashboard', () => {
 
     expect(root.textContent).toContain('Forbidden');
     expect(fetchMock.requests).toHaveLength(0);
+  });
+
+  describe('price sync', () => {
+    function statusBody(overrides: Record<string, unknown> = {}): unknown {
+      return { ...syncStatus, ...overrides };
+    }
+
+    function buttonByText(root: HTMLElement, label: string): HTMLButtonElement {
+      const button = Array.from(root.querySelectorAll('button')).find((candidate) =>
+        candidate.textContent?.includes(label),
+      );
+      if (button === undefined) {
+        throw new Error(`no button labelled ${label}`);
+      }
+      return button;
+    }
+
+    it('keeps watching a run that was already in flight on load', async () => {
+      const running = statusBody({
+        last_run: null,
+        running: true,
+        running_since: '2026-01-01T00:00:00.000Z',
+      });
+      const reads = [running, running, statusBody()];
+      fetchMock.respondTo(
+        '/api/sync/openrouter/status',
+        () => jsonResponse(200, reads.shift() ?? statusBody()),
+        true,
+      );
+      queueHappyPath({ syncStatus: false });
+      fetchMock.respond(jsonResponse(200, overview([modelRow(true)])));
+
+      vi.useFakeTimers();
+      try {
+        TestBed.configureTestingModule({
+          imports: [Dashboard],
+          providers: [
+            { provide: AuthService, useValue: authStub('admin') },
+            provideRouter([{ path: 'logs', component: Dashboard }]),
+          ],
+        });
+        await TestBed.compileComponents();
+        const fixture = TestBed.createComponent(Dashboard);
+        fixture.detectChanges();
+        await vi.advanceTimersByTimeAsync(0);
+        fixture.detectChanges();
+
+        const root = fixture.nativeElement as HTMLElement;
+        expect(buttonByText(root, 'Sync prices').getAttribute('aria-busy')).toBe('true');
+
+        await vi.advanceTimersByTimeAsync(2000);
+        fixture.detectChanges();
+
+        expect(fetchMock.requests.filter((call) => call.method === 'POST')).toHaveLength(0);
+        expect(root.textContent).toContain('Price sync finished: 12 models imported.');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('waits for the run it started and reports its recorded result', async () => {
+      let polls = 0;
+      fetchMock.respondTo(
+        '/api/sync/openrouter/status',
+        () => {
+          polls += 1;
+          if (polls === 1) {
+            return jsonResponse(200, statusBody({ last_run: null }));
+          }
+          return jsonResponse(
+            200,
+            polls === 2
+              ? statusBody({ running: true, running_since: '2026-01-01T00:00:00.000Z' })
+              : statusBody(),
+          );
+        },
+        true,
+      );
+      fetchMock.respondTo(
+        '/api/sync/openrouter',
+        () =>
+          jsonResponse(202, {
+            run_id: 'run1',
+            status: 'running',
+            started_at: '2026-01-01T00:00:00.000Z',
+          }),
+        true,
+      );
+      queueHappyPath({ syncStatus: false });
+      fetchMock.respond(jsonResponse(200, overview([modelRow(true)])));
+
+      const fixture = await create();
+      const root = fixture.nativeElement as HTMLElement;
+
+      vi.useFakeTimers();
+      try {
+        buttonByText(root, 'Sync prices').click();
+        await vi.advanceTimersByTimeAsync(0);
+        fixture.detectChanges();
+
+        await vi.advanceTimersByTimeAsync(2000);
+        fixture.detectChanges();
+
+        expect(polls).toBe(3);
+        expect(root.textContent).toContain('Price sync finished: 12 models imported.');
+        expect(root.querySelector('ui-banner[tone="danger"]')).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('refuses to call another run a success', async () => {
+      fetchMock.respondTo(
+        '/api/sync/openrouter/status',
+        () =>
+          jsonResponse(200, statusBody({ last_run: { ...syncStatus.last_run, id: 'run-old' } })),
+        true,
+      );
+      fetchMock.respondTo(
+        '/api/sync/openrouter',
+        () =>
+          jsonResponse(202, {
+            run_id: 'run-new',
+            status: 'running',
+            started_at: '2026-01-01T00:00:00.000Z',
+          }),
+        true,
+      );
+      queueHappyPath({ syncStatus: false });
+      fetchMock.respond(jsonResponse(200, overview([modelRow(true)])));
+
+      const fixture = await create();
+      const root = fixture.nativeElement as HTMLElement;
+
+      vi.useFakeTimers();
+      try {
+        buttonByText(root, 'Sync prices').click();
+        await vi.advanceTimersByTimeAsync(0);
+        fixture.detectChanges();
+
+        expect(root.textContent).toContain('The price sync could not be recorded');
+        expect(root.textContent).not.toContain('Price sync finished:');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });

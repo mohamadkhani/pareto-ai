@@ -1484,6 +1484,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_removed_route_is_absent_from_v1_models_but_listed_for_admins() {
+        let app = TestApp::new().await;
+        app.create_user("admin@example.com", Role::Admin, true)
+            .await;
+        let router = app.router();
+        let (cookie, csrf) = test_support::login(&router, "admin@example.com").await;
+        let (provider_id, model_id) = provider_and_model(&router, &cookie, &csrf).await;
+        let kept =
+            create_offering(&router, &cookie, &csrf, &provider_id, &model_id, "brain-1").await;
+        let removed = create_offering(
+            &router,
+            &cookie,
+            &csrf,
+            &provider_id,
+            &model_id,
+            "brain-1-old",
+        )
+        .await;
+        // The price sync marks a route OpenRouter no longer lists removed.
+        sqlx::query("UPDATE offerings SET route_removed_at = ?, route = ? WHERE id = ?")
+            .bind("2026-11-27T00:00:00.000Z")
+            .bind("removed-provider")
+            .bind(&removed)
+            .execute(&app.state.pool)
+            .await
+            .expect("mark removed");
+
+        let listing = send(
+            router.clone(),
+            api_request(Method::GET, "/v1/models", None, Some(&cookie), None),
+        )
+        .await;
+        assert_eq!(listing.status, StatusCode::OK, "{}", listing.body);
+        let ids: Vec<&str> = listing.body["data"]
+            .as_array()
+            .expect("data")
+            .iter()
+            .filter_map(|entry| entry["id"].as_str())
+            .collect();
+        assert_eq!(ids, ["brain-1"], "the removed route is not advertised");
+        assert!(!ids.contains(&"brain-1-old"));
+
+        // The admin offering list keeps the removed route, with
+        // `route_removed_at` set, so an operator can still disable or delete a
+        // row that telemetry references. The member picker in the admin UI
+        // filters those rows out itself.
+        let offerings = send(
+            router.clone(),
+            api_request(Method::GET, "/api/offerings", None, Some(&cookie), None),
+        )
+        .await;
+        assert_eq!(offerings.status, StatusCode::OK, "{}", offerings.body);
+        let rows = offerings.body.as_array().expect("offerings");
+        let listed: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+        assert_eq!(listed.len(), 2, "both offerings stay in the admin list");
+        assert!(listed.contains(&kept.as_str()));
+        assert!(listed.contains(&removed.as_str()));
+        let removed_row = rows
+            .iter()
+            .find(|row| row["id"] == removed)
+            .expect("removed row");
+        assert_eq!(removed_row["route"], "removed-provider");
+        assert_eq!(removed_row["route_removed_at"], "2026-11-27T00:00:00.000Z");
+    }
+
+    #[tokio::test]
     async fn a_model_disabled_for_all_providers_stays_out_of_v1_models_after_a_new_offering() {
         let app = TestApp::new().await;
         app.create_user("admin@example.com", Role::Admin, true)

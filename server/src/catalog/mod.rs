@@ -117,7 +117,8 @@ const SELECT_MODEL_COLUMNS: &str = "id, canonical_name, family, modalities_input
      modalities_output, context_length, max_output_tokens, capabilities_json, enabled, \
      created_at, updated_at";
 const SELECT_OFFERING_COLUMNS: &str = "id, provider_id, model_id, upstream_model_id, \
-     context_override, max_output_override, enabled, headers_json, created_at, updated_at";
+     context_override, max_output_override, enabled, route, route_removed_at, headers_json, \
+     created_at, updated_at";
 const SELECT_PRICE_COLUMNS: &str = "offering_id, input_per_m, output_per_m, cache_read_per_m, \
      cache_write_per_m, reasoning_per_m, request_fee, variable_price, currency, source, source_url, \
      fetched_at, updated_by, created_at, updated_at";
@@ -1210,7 +1211,11 @@ pub async fn delete_model(
 // Offerings
 // ---------------------------------------------------------------------------
 
-/// Lists offerings, optionally filtered by provider and/or model.
+/// Lists offerings, optionally filtered by provider and/or model. Every row is
+/// returned, including routes the sync marked removed (`route_removed_at`):
+/// the admin still needs to see, disable, or delete rows that telemetry and
+/// usage reference. Callers that choose what may serve filter those rows
+/// themselves (the combo member picker and routing do).
 pub async fn list_offerings(
     pool: &sqlx::SqlitePool,
     provider_id: Option<&str>,
@@ -1739,7 +1744,8 @@ pub struct V1ModelEntry {
 }
 
 /// The enabled offerings as advertised by `GET /v1/models`: one entry per
-/// enabled offering of an enabled provider and an enabled model, with
+/// enabled offering of an enabled provider and an enabled model that the sync
+/// has not marked removed (`route_removed_at IS NULL`), with
 /// effective (override-aware) limits and the offering's price row. Unknown
 /// prices stay null.
 pub async fn list_v1_models(pool: &sqlx::SqlitePool) -> Result<Vec<V1ModelEntry>, CatalogError> {
@@ -1754,6 +1760,7 @@ pub async fn list_v1_models(pool: &sqlx::SqlitePool) -> Result<Vec<V1ModelEntry>
          JOIN providers pr ON pr.id = o.provider_id \
          LEFT JOIN prices p ON p.offering_id = o.id \
          WHERE o.enabled = 1 AND pr.enabled = 1 AND m.enabled = 1 \
+           AND o.route_removed_at IS NULL \
          ORDER BY m.canonical_name, o.upstream_model_id",
     )
     .fetch_all(pool)

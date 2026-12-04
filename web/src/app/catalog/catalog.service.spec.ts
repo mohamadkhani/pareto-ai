@@ -9,7 +9,7 @@ import {
 } from '../../testing/fetch-mock';
 import { AuthService, type User } from '../auth/auth.service';
 import { CatalogService } from './catalog.service';
-import type { Credential, Price, PriceInput, Provider, SyncOutcome } from './catalog.types';
+import type { Credential, Price, PriceInput, Provider, SyncStart } from './catalog.types';
 import type { ModelsOverview } from './overview.types';
 import { emptyConnectorConfig } from './connectors.types';
 
@@ -254,7 +254,13 @@ describe('CatalogService', () => {
   });
 
   it('syncStatus returns the status object with a null run before the first sync', async () => {
-    const status = { last_run: null, snapshot_stale: true, ttl_hours: 24 };
+    const status = {
+      last_run: null,
+      running: false,
+      running_since: null,
+      snapshot_stale: true,
+      ttl_hours: 24,
+    };
     fetchMock.respond(jsonResponse(200, status));
     const catalog = TestBed.inject(CatalogService);
 
@@ -262,20 +268,16 @@ describe('CatalogService', () => {
     expect(fetchMock.requests[0].url).toBe('/api/sync/openrouter/status');
   });
 
-  it('syncOpenRouter triggers a run and returns the recorded outcome', async () => {
-    const outcome: SyncOutcome = {
+  it('syncOpenRouter starts a background run and returns its id', async () => {
+    const start: SyncStart = {
       run_id: 'r1',
-      status: 'success',
-      model_count: 42,
-      stale: false,
+      status: 'running',
       started_at: '2026-01-01T00:00:00.000Z',
-      finished_at: '2026-01-01T00:00:02.000Z',
-      error: null,
     };
-    fetchMock.respond(jsonResponse(200, outcome));
+    fetchMock.respond(jsonResponse(202, start));
     const catalog = TestBed.inject(CatalogService);
 
-    await expect(catalog.syncOpenRouter()).resolves.toEqual(outcome);
+    await expect(catalog.syncOpenRouter()).resolves.toEqual(start);
 
     const call = fetchMock.requests[0];
     expect(call.url).toBe('/api/sync/openrouter');

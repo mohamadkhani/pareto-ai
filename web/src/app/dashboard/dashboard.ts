@@ -1,11 +1,20 @@
-import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  DestroyRef,
+  computed,
+  inject,
+  signal,
+} from '@angular/core';
 import { Router, RouterLink } from '@angular/router';
 import { AuthService } from '../auth/auth.service';
+import { ApiError } from '../api';
 import { CatalogService } from '../catalog/catalog.service';
 import type { Credential, Offering, Provider, SyncStatus } from '../catalog/catalog.types';
 import { describeError, isForbidden } from '../catalog/errors';
 import { formatAge, formatUsd } from '../catalog/format';
 import type { ModelsOverview } from '../catalog/overview.types';
+import { describePriceSyncResult, pollPriceSync } from '../catalog/sync-watch';
 import type { BenchmarkSyncRun, BenchmarkSyncStatus } from '../routing/routing.types';
 import { RoutingService } from '../routing/routing.service';
 import { UiBadge, type BadgeTone } from '../ui/badge';
@@ -122,6 +131,9 @@ export class Dashboard {
   private readonly usersService = inject(UsersService);
   private readonly catalog = inject(CatalogService);
   private readonly routing = inject(RoutingService);
+  private readonly destroyRef = inject(DestroyRef);
+  /** Set on destroy so an in-flight price-sync poll stops asking for status. */
+  private destroyed = false;
 
   protected readonly forbidden = signal(!this.auth.isAdmin());
 
@@ -394,6 +406,9 @@ export class Dashboard {
   });
 
   constructor() {
+    this.destroyRef.onDestroy(() => {
+      this.destroyed = true;
+    });
     if (!this.auth.isAdmin()) {
       return;
     }
@@ -481,7 +496,14 @@ export class Dashboard {
   protected loadPriceStatus(): void {
     void this.catalog
       .syncStatus()
-      .then((status) => this.priceStatus.set(status))
+      .then((status) => {
+        this.priceStatus.set(status);
+        // A run started before this page loaded (another tab, or a reload)
+        // keeps being watched: the server is the source of truth.
+        if (status.running && !this.destroyed && !this.syncingPrices()) {
+          void this.awaitPriceSync(null);
+        }
+      })
       .catch((err: unknown) => this.catalogError.set(mapError(err, 'Loading sync status failed.')));
   }
 
@@ -577,19 +599,59 @@ export class Dashboard {
     this.syncingPrices.set(true);
     this.actionError.set(null);
     this.actionNotice.set(null);
+    let startedRunId: string | null = null;
     try {
-      const outcome = await this.catalog.syncOpenRouter();
-      this.actionNotice.set(
-        outcome.status === 'success'
-          ? `Price sync finished: ${outcome.model_count} models imported.`
-          : `Price sync returned ${outcome.status}${
-              outcome.error === null ? '.' : `: ${outcome.error}`
-            }`,
-      );
-      this.loadPriceStatus();
-      this.loadOverview();
+      const start = await this.catalog.syncOpenRouter();
+      startedRunId = start.run_id;
+      this.markPriceRunning(start.started_at);
+      this.actionNotice.set('Price sync started; it keeps running if you leave this page.');
     } catch (err) {
-      this.actionError.set(mapError(err, 'The price sync failed to start.'));
+      // 409 means a run is already in flight (another tab, or one started
+      // before a reload); watch that run instead of reporting a failure.
+      if (!(err instanceof ApiError && err.status === 409)) {
+        this.actionError.set(mapError(err, 'The price sync failed to start.'));
+        this.syncingPrices.set(false);
+        return;
+      }
+      this.actionNotice.set('Another price sync is already running; watching it.');
+    }
+    await this.awaitPriceSync(startedRunId);
+  }
+
+  /** Shows the run as in flight before the first status poll lands. */
+  private markPriceRunning(startedAt: string): void {
+    const current = this.priceStatus();
+    if (current !== null) {
+      this.priceStatus.set({ ...current, running: true, running_since: startedAt });
+    }
+  }
+
+  /**
+   * Polls the background run until it settles. `expectedRunId` is the run this
+   * page started (null when an already-running run is being watched); it
+   * confirms that the completed row is the one this page is waiting for.
+   */
+  private async awaitPriceSync(expectedRunId: string | null): Promise<void> {
+    this.syncingPrices.set(true);
+    try {
+      const status = await pollPriceSync(
+        () => this.catalog.syncStatus(),
+        (next) => this.priceStatus.set(next),
+        { isCancelled: () => this.destroyed },
+      );
+      if (status === null) {
+        if (!this.destroyed) {
+          this.actionError.set('The price sync status could not be read.');
+        }
+        return;
+      }
+      const outcome = describePriceSyncResult(status, expectedRunId);
+      if (outcome.error !== null) {
+        this.actionError.set(outcome.error);
+      } else if (outcome.notice !== null) {
+        this.actionNotice.set(outcome.notice);
+      }
+      this.loadOverview();
     } finally {
       this.syncingPrices.set(false);
     }

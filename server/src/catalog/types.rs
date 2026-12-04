@@ -145,6 +145,11 @@ pub struct OfferingRow {
     pub context_override: Option<i64>,
     pub max_output_override: Option<i64>,
     pub enabled: i64,
+    /// The OpenRouter upstream provider slug (`''` when unrouted, D71).
+    pub route: String,
+    /// Non-NULL when the sync no longer lists this route (D71); the row is
+    /// kept so the admin can still see and manage what telemetry references.
+    pub route_removed_at: Option<String>,
     /// Sealed `{"names", "values"}` envelope (D17): names are plain, values
     /// are AEAD ciphertext. Write-only by contract.
     pub headers_json: Option<String>,
@@ -395,6 +400,12 @@ pub struct OfferingView {
     pub context_override: Option<i64>,
     pub max_output_override: Option<i64>,
     pub enabled: bool,
+    /// The upstream route slug; empty for a direct or aggregated offering
+    /// (D71).
+    pub route: String,
+    /// Non-NULL when the sync marked this route removed (D71). The admin list
+    /// shows these rows; the routing and picker paths skip them.
+    pub route_removed_at: Option<String>,
     /// Custom header names only; values are never returned or logged.
     pub header_names: Vec<String>,
     pub created_at: String,
@@ -411,6 +422,8 @@ impl From<&OfferingRow> for OfferingView {
             context_override: row.context_override,
             max_output_override: row.max_output_override,
             enabled: row.enabled != 0,
+            route: row.route.clone(),
+            route_removed_at: row.route_removed_at.clone(),
             header_names: headers::names(row.headers_json.as_deref()),
             created_at: row.created_at.clone(),
             updated_at: row.updated_at.clone(),
@@ -763,21 +776,24 @@ pub struct CredentialTestView {
     pub tested_at: String,
 }
 
-/// Outcome of `POST /api/sync/openrouter`.
+/// Response to `POST /api/sync/openrouter`: the run now continues in the
+/// background. The client polls the status endpoint until `running` is false,
+/// then confirms `last_run.id` matches `run_id`.
 #[derive(Debug, Serialize, ToSchema)]
-pub struct SyncOutcomeView {
+pub struct SyncStartView {
+    /// The id the background run will record.
     pub run_id: String,
-    /// `success`, `stale-if-error`, or `error`.
-    pub status: String,
-    /// Models applied (success) or served from the previous snapshot
-    /// (stale-if-error); 0 when no snapshot exists.
-    pub model_count: usize,
-    /// True when the previous snapshot is being served because the fetch
-    /// failed (stale-if-error).
-    pub stale: bool,
+    /// The trigger answers before the run finishes, so this is always
+    /// `running`.
+    pub status: SyncStartStatus,
     pub started_at: String,
-    pub finished_at: String,
-    pub error: Option<String>,
+}
+
+/// The only state a start response can report: the run has not finished yet.
+#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+pub enum SyncStartStatus {
+    #[serde(rename = "running")]
+    Running,
 }
 
 /// One recorded sync run, as returned by the status endpoint.
@@ -797,8 +813,12 @@ pub struct SyncRunView {
 /// `GET /api/sync/openrouter/status`.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SyncStatusView {
-    /// The most recent run, when one exists.
+    /// The most recent completed run, when one exists.
     pub last_run: Option<SyncRunView>,
+    /// True while the background sync started by the trigger is in flight.
+    pub running: bool,
+    /// When the in-flight run started; `None` when nothing is running.
+    pub running_since: Option<String>,
     /// True when the last successful snapshot is older than the 24h TTL or
     /// does not exist.
     pub snapshot_stale: bool,
@@ -942,6 +962,8 @@ mod tests {
             context_override: None,
             max_output_override: None,
             enabled: 1,
+            route: String::new(),
+            route_removed_at: None,
             headers_json: Some(sealed_headers_json()),
             created_at: "2026-11-16T00:00:00.000Z".to_string(),
             updated_at: "2026-11-16T00:00:00.000Z".to_string(),
