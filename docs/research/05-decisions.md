@@ -1788,6 +1788,46 @@ recording these files is aligned once with SQL — drop `pool_sort`,
 `offerings`, so saved `route` values are lost in that pass.
 
 
+### D72. Bound `decision_json` instead of storing every considered candidate
+
+**Decision (2026-12-04):** A `pool = all` request considers every enabled
+offering in the catalog, which can reach thousands of rows, so the stored
+decision keeps a bounded, useful subset instead of the full array:
+
+- **Kept rows.** The chosen candidate, every candidate that was attempted, the
+  leading 10 ranked candidates, and up to 5 rows per filter outcome. The
+  chosen and attempted rows are unconditional; the rest stop at 40 rows.
+- **Omitted counts.** Every candidate not kept is counted under `omitted` by
+  its outcome string, e.g. `{"not_tried": 812, "skipped_context": 96}`.
+  `candidates.len()` plus the sum of the counts equals the total considered.
+- **Byte cap.** The serialized decision is capped at 64 KiB. If the selected
+  rows exceed it, unprotected rows are dropped from the tail first and their
+  outcomes join `omitted`; if the protected rows alone still exceed the cap,
+  explanations and the reason are shortened. `truncated: true` marks either
+  fallback.
+- **Plain models.** A candidate list of 40 rows or fewer skips the row budget,
+  so a plain model and its provider routes keep the complete list; the byte
+  cap still applies.
+
+The admin panel renders the kept rows and one summary line for the counts; it
+does not page omitted rows because they are not stored. `omitted` and
+`truncated` are optional in the wire types so rows written before this change
+keep rendering. `GET /api/logs` and the SSE frames still omit
+`decision_json`; the lazy decision endpoint returns the bounded record.
+
+**Why:** the full array grew with the catalog while `request_logs` has no
+retention, so one column could dominate the database. The operator's real
+questions — which candidate served, what failed, and why the neighbours were
+not chosen — fit in 40 rows. Recording the omitted counts keeps the total
+honest. The byte cap stops one pathological pool from recreating the problem
+after the row budget.
+
+**Consequences, accepted deliberately:** the exact tail of a catalog pool can
+no longer be recovered from the log; a filter reason with more than 5 excluded
+candidates shows a representative sample plus a count, and the cap can shorten
+explanation text. A full capture for debugging would need a separate opt-in, and
+retention/pruning of `request_logs` remains its own work.
+
 ## Open questions
 
 1. **Where does the money actually come from?** Team-paid central account, or

@@ -5,12 +5,15 @@
  * Two shapes live here:
  *
  * 1. The **decision record** — `request_logs.decision_json` as returned by
- *    `GET /api/logs`: every candidate the router considered, its score
- *    breakdown, the chosen offering, and the routing configuration. The JSON
- *    is parsed by [`parseDecision`], which tolerates missing or junk fields
- *    so a malformed record can never break the request log. Per the documented
- *    contract, `score.total` is **not** clamped to `[0, 1]` and can be
- *    negative (penalties, member weights above 1).
+ *    `GET /api/logs/{request_id}/decision`: the candidates the router kept
+ *    (chosen, attempted, leading ranked, and filter samples), their score
+ *    breakdown, the chosen offering, and the routing configuration. Since
+ *    D72 a catalog pool folds its tail into `omitted` counts; records written
+ *    before that carry the full array. The JSON is parsed by [`parseDecision`],
+ *    which tolerates missing or junk fields so a malformed record can never
+ *    break the request log. Per the documented contract, `score.total` is
+ *    **not** clamped to `[0, 1]` and can be negative (penalties, member
+ *    weights above 1).
  * 2. The **quality-override row** and the **benchmark sync status** for the
  *    admin UI. D31 retired manual JSON import: quality arrives through the
  *    automatic sync (`POST /api/benchmarks/sync`) and per-model overrides
@@ -106,6 +109,13 @@ export interface DecisionRecord {
   routing: DecisionRouting;
   /** Session stickiness (D35); disabled defaults keep old records readable. */
   sticky: DecisionSticky;
+  /**
+   * Candidates left out of `candidates`, counted by outcome (D72). Optional:
+   * records written before the bound carry the full array instead.
+   */
+  omitted?: Record<string, number>;
+  /** True when the 64 KiB cap shortened the stored record (D72). */
+  truncated?: boolean;
 }
 
 /**
@@ -140,7 +150,7 @@ export function parseDecision(raw: string | null): DecisionRecord | null {
   if (record === null) {
     return null;
   }
-  return {
+  const decision: DecisionRecord = {
     candidates: asArray(record['candidates'])
       .map(parseCandidate)
       .filter((candidate): candidate is DecisionCandidate => candidate !== null),
@@ -149,6 +159,30 @@ export function parseDecision(raw: string | null): DecisionRecord | null {
     routing: parseRouting(record['routing']),
     sticky: parseSticky(record['sticky']),
   };
+  const omitted = parseOmitted(record['omitted']);
+  if (omitted !== null) {
+    decision.omitted = omitted;
+  }
+  if (record['truncated'] === true) {
+    decision.truncated = true;
+  }
+  return decision;
+}
+
+/** Per-outcome omitted counts (D72); null when the record carries none. */
+function parseOmitted(value: unknown): Record<string, number> | null {
+  const record = asRecord(value);
+  if (record === null) {
+    return null;
+  }
+  const counts: Record<string, number> = {};
+  for (const [outcome, count] of Object.entries(record)) {
+    const amount = asNumber(count);
+    if (amount !== null && amount >= 0) {
+      counts[outcome] = amount;
+    }
+  }
+  return Object.keys(counts).length > 0 ? counts : null;
 }
 
 function parseCandidate(value: unknown): DecisionCandidate | null {

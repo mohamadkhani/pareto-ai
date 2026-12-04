@@ -187,6 +187,9 @@
           </tbody>
         </table>
       </ui-table>
+      @if (omissionSummary(); as summary) {
+        <p class="omission-summary">{{ summary }}</p>
+      }
       <p class="legend">
         <sup class="marker" [attr.title]="markerHelp('imputed')">imp</sup>
         imputed at the neutral 0.5 (no data) ·

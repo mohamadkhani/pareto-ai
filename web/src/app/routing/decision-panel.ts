@@ -125,6 +125,54 @@ export class DecisionPanel {
     return this.decision().candidates.find((candidate) => candidate.id === pinned) ?? null;
   }
 
+  /**
+   * One line for the candidates the record did not store (D72): per-outcome
+   * counts plus the byte-cap note. Records written before the bound carry
+   * every candidate and return null.
+   */
+  protected omissionSummary(): string | null {
+    const counts = this.decision().omitted ?? {};
+    const parts = Object.entries(counts)
+      .filter(([, count]) => count > 0)
+      .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
+      .map(([outcome, count]) => `${count} ${this.omittedLabel(outcome)}`);
+    const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
+    const truncated = this.decision().truncated === true;
+    if (parts.length === 0) {
+      return truncated
+        ? 'The stored decision hit the 64 KiB cap; only the rows above are available.'
+        : null;
+    }
+    const summary =
+      `${total} more candidate${total === 1 ? '' : 's'} ` +
+      `${total === 1 ? 'was' : 'were'} not stored: ${parts.join('; ')}.`;
+    return truncated ? `${summary} The record also hit the 64 KiB cap.` : summary;
+  }
+
+  /** Plain-language name for one omitted outcome bucket. */
+  private omittedLabel(outcome: string): string {
+    switch (outcome) {
+      case 'not_tried':
+        return 'not reached';
+      case 'skipped_context':
+        return 'excluded by context';
+      case 'skipped_no_credential':
+        return 'had no usable credential';
+      case 'skipped_breaker_open':
+        return 'excluded by an open breaker';
+      case 'skipped_budget':
+        return 'excluded by budget';
+      case 'skipped_capability':
+        return 'excluded by capability';
+      case 'skipped_access':
+        return 'excluded by access grants';
+      default:
+        return outcome.startsWith('skipped_')
+          ? `excluded (${outcome.slice('skipped_'.length)})`
+          : `omitted (${outcome})`;
+    }
+  }
+
   private hasChosenId(): boolean {
     return this.decision().chosen_offering_id !== null;
   }
