@@ -317,4 +317,256 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// Regression for the duplicate-collapse added to the 0028 rebuild: a
+    /// database that somehow holds two offerings with the same
+    /// `(provider_id, upstream_model_id)` (a manual restore, an out-of-band
+    /// edit, a pre-release build — the released schema has always carried
+    /// `UNIQUE (provider_id, upstream_model_id)`) used to abort the copy with a
+    /// UNIQUE violation and wedge the gateway at this migration on every boot.
+    /// The rebuild keeps the oldest offering and repoints the dropped row's
+    /// children at it: keeper-wins where the child has its own unique key, a
+    /// plain repoint otherwise.
+    #[tokio::test]
+    async fn upgrading_past_0028_collapses_duplicate_offerings() {
+        let dir = std::env::temp_dir().join(format!("gateway-dedupe-{}", crate::ulid::new_id()));
+        std::fs::create_dir_all(&dir).expect("create data dir");
+        let path = dir.join("gateway.db");
+
+        // Build the database a pre-0028 install has: migrations 0001..0027
+        // applied (so every child table 0028 repoints already exists), then
+        // strip the old UNIQUE and seed a duplicate — the anomalous state.
+        let mut pre_upgrade = sqlx::migrate!("./migrations");
+        let subset: Vec<_> = pre_upgrade
+            .migrations
+            .iter()
+            .filter(|migration| migration.version <= 27)
+            .cloned()
+            .collect();
+        pre_upgrade.migrations = std::borrow::Cow::Owned(subset);
+
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(false);
+        let mut connection = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .expect("open raw connection");
+        pre_upgrade
+            .run(&mut connection)
+            .await
+            .expect("apply migrations 0001..0027");
+
+        let now = "2026-01-01T00:00:00.000Z";
+        sqlx::query(
+            "INSERT INTO providers (id, name, base_url, enabled, created_at, updated_at) \
+             VALUES ('p', 'openrouter', 'https://openrouter.ai/api/v1', 1, ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&mut connection)
+        .await
+        .expect("provider");
+        sqlx::query(
+            "INSERT INTO models (id, canonical_name, created_at, updated_at) \
+             VALUES ('m1', 'openai/gpt-4o', ?, ?), \
+                    ('m2', 'openai/gpt-4o-2024', ?, ?), \
+                    ('m3', 'openai/gpt-4o-2024-05', ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .execute(&mut connection)
+        .await
+        .expect("models");
+
+        // Rebuild `offerings` without the UNIQUE so the duplicate can exist,
+        // exactly the field anomaly 0028 must now tolerate. Foreign keys are
+        // off on this raw connection, so the child rows survive the drop.
+        sqlx::query("CREATE TABLE offerings_old AS SELECT * FROM offerings")
+            .execute(&mut connection)
+            .await
+            .expect("snapshot offerings");
+        sqlx::query("DROP TABLE offerings")
+            .execute(&mut connection)
+            .await
+            .expect("drop offerings");
+        sqlx::query(
+            "CREATE TABLE offerings (\
+                id TEXT PRIMARY KEY,\
+                provider_id TEXT NOT NULL REFERENCES providers (id) ON DELETE CASCADE,\
+                model_id TEXT NOT NULL REFERENCES models (id) ON DELETE CASCADE,\
+                upstream_model_id TEXT NOT NULL,\
+                context_override INTEGER,\
+                max_output_override INTEGER,\
+                enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),\
+                headers_json TEXT,\
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),\
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))\
+            )",
+        )
+        .execute(&mut connection)
+        .await
+        .expect("recreate offerings without unique");
+        sqlx::query("INSERT INTO offerings SELECT * FROM offerings_old")
+            .execute(&mut connection)
+            .await
+            .expect("restore offerings");
+        sqlx::query("DROP TABLE offerings_old")
+            .execute(&mut connection)
+            .await
+            .expect("drop snapshot");
+
+        // Keeper `o1` is the oldest; `o2` and `o3` are duplicates in the same
+        // (provider, upstream) group. The keeper has no price and no snapshot,
+        // while both duplicates do — the exact shape that made the first cut of
+        // this migration collide on `telemetry_snapshots`. The keeper does have
+        // a `manual` capability, so the duplicate's colliding claim is dropped.
+        sqlx::query(
+            "INSERT INTO offerings \
+               (id, provider_id, model_id, upstream_model_id, enabled, created_at, updated_at) \
+             VALUES ('o1', 'p', 'm1', 'openai/gpt-4o', 1, ?, ?), \
+                    ('o2', 'p', 'm2', 'openai/gpt-4o', 1, ?, ?), \
+                    ('o3', 'p', 'm3', 'openai/gpt-4o', 1, ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .bind("2026-02-01T00:00:00.000Z")
+        .bind("2026-02-01T00:00:00.000Z")
+        .bind("2026-03-01T00:00:00.000Z")
+        .bind("2026-03-01T00:00:00.000Z")
+        .execute(&mut connection)
+        .await
+        .expect("duplicate offerings");
+        sqlx::query(
+            "INSERT INTO prices (id, offering_id, input_per_m, source, created_at, updated_at) \
+             VALUES ('pr2', 'o2', 9.9, 'openrouter', ?, ?), \
+                    ('pr3', 'o3', 7.7, 'openrouter', ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .execute(&mut connection)
+        .await
+        .expect("duplicate prices");
+        sqlx::query(
+            "INSERT INTO usage_events (request_id, offering_id, occurred_at) \
+             VALUES ('req-2', 'o2', ?), ('req-3', 'o3', ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&mut connection)
+        .await
+        .expect("duplicate usage");
+        sqlx::query(
+            "INSERT INTO telemetry_attempts (request_id, offering_id, occurred_at) \
+             VALUES ('att-2', 'o2', ?), ('att-3', 'o3', ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&mut connection)
+        .await
+        .expect("duplicate attempts");
+        sqlx::query(
+            "INSERT INTO telemetry_snapshots (offering_id, window_json, updated_at) \
+             VALUES ('o2', '{\"samples\":[]}', ?), ('o3', '{\"samples\":[]}', ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&mut connection)
+        .await
+        .expect("duplicate snapshots");
+        sqlx::query(
+            "INSERT INTO offering_capabilities (offering_id, source, reasoning, updated_at) \
+             VALUES ('o1', 'manual', 1, ?), ('o2', 'manual', 0, ?), ('o3', 'observed', 1, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .execute(&mut connection)
+        .await
+        .expect("colliding capabilities");
+        drop(connection);
+
+        // The production entry point applies 0028 with foreign keys off; the
+        // duplicate collapses instead of aborting the migration.
+        let pool = open(&path)
+            .await
+            .expect("upgrade through the production entry point");
+
+        let offerings: Vec<String> = sqlx::query_scalar("SELECT id FROM offerings ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .expect("offerings");
+        assert_eq!(
+            offerings,
+            ["o1".to_string()],
+            "the oldest offering is the keeper"
+        );
+
+        // Exactly one price survives (the keeper had none, so one duplicate's
+        // price is repointed; the other lost the collision and was swept).
+        let prices: Vec<String> = sqlx::query_scalar("SELECT offering_id FROM prices ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .expect("prices");
+        assert_eq!(
+            prices,
+            ["o1".to_string()],
+            "one price survives, repointed at the keeper"
+        );
+
+        // Plain references from both duplicates are repointed at the keeper.
+        let usage: Vec<String> =
+            sqlx::query_scalar("SELECT offering_id FROM usage_events ORDER BY request_id")
+                .fetch_all(&pool)
+                .await
+                .expect("usage");
+        assert_eq!(usage, ["o1".to_string(), "o1".to_string()]);
+        let attempts: Vec<String> =
+            sqlx::query_scalar("SELECT offering_id FROM telemetry_attempts ORDER BY request_id")
+                .fetch_all(&pool)
+                .await
+                .expect("attempts");
+        assert_eq!(attempts, ["o1".to_string(), "o1".to_string()]);
+
+        // Exactly one snapshot survives (the keeper had none, so one duplicate's
+        // is repointed; the other lost the collision and was swept). This is the
+        // collision that wedged the first cut of the migration.
+        let snapshots: Vec<String> =
+            sqlx::query_scalar("SELECT offering_id FROM telemetry_snapshots")
+                .fetch_all(&pool)
+                .await
+                .expect("snapshots");
+        assert_eq!(
+            snapshots,
+            ["o1".to_string()],
+            "one snapshot survives, repointed at the keeper"
+        );
+
+        // Keeper-wins on the `manual` claim; the duplicate's non-colliding
+        // `observed` claim is repointed onto the keeper.
+        let caps: Vec<(String, String, Option<i64>)> = sqlx::query_as(
+            "SELECT offering_id, source, reasoning FROM offering_capabilities ORDER BY source",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("capabilities");
+        assert_eq!(
+            caps,
+            [
+                ("o1".to_string(), "manual".to_string(), Some(1)),
+                ("o1".to_string(), "observed".to_string(), Some(1)),
+            ],
+            "the keeper's claim wins, the other source moves"
+        );
+
+        drop(pool);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
