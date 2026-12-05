@@ -129,7 +129,10 @@ export class AccessMapPage {
     return result;
   });
 
-  protected readonly allowedCount = computed(() => this.links().length);
+  protected readonly allowedCountLabel = computed(() => {
+    const count = this.links().length;
+    return `${count} reachable ${count === 1 ? 'pair' : 'pairs'}`;
+  });
 
   constructor() {
     if (this.auth.isAdmin()) {

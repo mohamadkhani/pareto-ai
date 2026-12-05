@@ -92,7 +92,8 @@ export class AvailableModels {
     if (total === 0) {
       return 'No models available';
     }
-    return shown === total ? `${total} models` : `${shown} of ${total} models`;
+    const noun = total === 1 ? 'model' : 'models';
+    return shown === total ? `${total} ${noun}` : `${shown} of ${total} models`;
   });
 
   constructor() {

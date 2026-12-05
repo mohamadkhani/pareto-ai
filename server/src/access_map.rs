@@ -256,3 +256,63 @@ fn reason_text(
         (false, VerdictSource::RoleDefault) => "no grant — user default denies".to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::{Verdict, VerdictSource};
+
+    fn model() -> catalog::ModelRow {
+        catalog::ModelRow {
+            id: "m1".to_string(),
+            canonical_name: "acme/brain".to_string(),
+            family: Some("brain".to_string()),
+            modalities_input: None,
+            modalities_output: None,
+            context_length: None,
+            max_output_tokens: None,
+            capabilities_json: None,
+            enabled: 1,
+            created_at: "2026-01-01T00:00:00.000Z".to_string(),
+            updated_at: "2026-01-01T00:00:00.000Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn reason_text_names_the_deciding_resource() {
+        let model = model();
+        let text =
+            |allowed, source| reason_text(&Verdict { allowed, source }, &model, "acme", "primary");
+        assert_eq!(
+            text(true, VerdictSource::Model),
+            "allow grant on model acme/brain"
+        );
+        assert_eq!(
+            text(true, VerdictSource::Offering),
+            "allow grant on an offering of acme/brain"
+        );
+        assert_eq!(
+            text(true, VerdictSource::Credential),
+            "allow grant on credential acme · primary"
+        );
+        assert_eq!(
+            text(true, VerdictSource::RoleDefault),
+            "admin default (allowed without a grant)"
+        );
+        assert_eq!(
+            text(false, VerdictSource::Offering),
+            "deny grant on an offering of acme/brain"
+        );
+        assert_eq!(
+            text(false, VerdictSource::RoleDefault),
+            "no grant — user default denies"
+        );
+    }
+
+    #[test]
+    fn broader_reasons_rank_first() {
+        assert!(reason_rank(VerdictSource::Model) < reason_rank(VerdictSource::Offering));
+        assert!(reason_rank(VerdictSource::Offering) < reason_rank(VerdictSource::Credential));
+        assert!(reason_rank(VerdictSource::Credential) < reason_rank(VerdictSource::RoleDefault));
+    }
+}

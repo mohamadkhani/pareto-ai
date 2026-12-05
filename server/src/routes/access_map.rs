@@ -33,6 +33,7 @@ pub struct AccessMapQuery {
     params(("user_id" = Option<String>, Query, description = "limit the map to one account")),
     responses(
         (status = 200, description = "accounts, reachable models, and the credentials that open them", body = AccessMapResponse),
+        (status = 400, description = "invalid query", body = ErrorBody),
         (status = 401, description = "not authenticated", body = ErrorBody),
         (status = 403, description = "not an admin", body = ErrorBody),
         (status = 404, description = "no such account", body = ErrorBody)

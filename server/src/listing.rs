@@ -58,9 +58,13 @@ pub(crate) async fn list_for(
     user_id: &str,
     api_key_id: Option<&str>,
 ) -> Result<Vec<V1Model>, ListingError> {
-    let candidates = chat::available_candidates(state, role, user_id, api_key_id)
-        .await
-        .map_err(|_| ListingError::Chat)?;
+    // The combo visibility check below needs the same grant rows, so load
+    // them once and share them with the candidate resolver.
+    let grants = access::Grants::load(&state.pool, user_id, api_key_id).await?;
+    let candidates =
+        chat::available_candidates_with_grants(state, role, user_id, api_key_id, &grants)
+            .await
+            .map_err(|_| ListingError::Chat)?;
     let entries = catalog::list_v1_models(&state.pool).await?;
     let by_offering: HashMap<&str, &V1Model> = entries
         .iter()
@@ -89,11 +93,19 @@ pub(crate) async fn list_for(
         }
     }
 
-    let grants = access::Grants::load(&state.pool, user_id, api_key_id).await?;
     let app_state = state.clone();
     let combos = combos::list_v1_entries_with(&state.pool, move |combo| {
         let state = app_state.clone();
-        Box::pin(async move { chat::combo_effective_members(&state, combo).await.ok() })
+        // A resolution failure must not fall back to a different member set:
+        // return an empty effective list so the combo is hidden, the same
+        // outcome the request path would produce.
+        Box::pin(async move {
+            Some(
+                chat::combo_effective_members(&state, combo)
+                    .await
+                    .unwrap_or_default(),
+            )
+        })
             as std::pin::Pin<
                 Box<dyn std::future::Future<Output = Option<Vec<combos::ComboMemberRef>>> + Send>,
             >

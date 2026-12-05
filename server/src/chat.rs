@@ -624,6 +624,25 @@ pub(crate) async fn available_candidates(
     user_id: &str,
     api_key_id: Option<&str>,
 ) -> Result<Vec<AvailableCandidate>, ChatFailure> {
+    let grants = access::Grants::load(&state.pool, user_id, api_key_id)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "loading grants failed");
+            ChatFailure::internal()
+        })?;
+    available_candidates_with_grants(state, role, user_id, api_key_id, &grants).await
+}
+
+/// The same candidate set, with the grant rows the caller already loaded. The
+/// listing needs the same rows for its combo visibility check, so it loads
+/// them once and passes them here instead of running the query twice.
+pub(crate) async fn available_candidates_with_grants(
+    state: &AppState,
+    role: crate::auth::Role,
+    user_id: &str,
+    api_key_id: Option<&str>,
+    grants: &access::Grants,
+) -> Result<Vec<AvailableCandidate>, ChatFailure> {
     let now = catalog::now_ts();
     let rows = sqlx::query_as::<_, OfferingJoin>(&format!(
         "{} ORDER BY o.created_at, o.id",
@@ -640,14 +659,8 @@ pub(crate) async fn available_candidates(
         .into_iter()
         .map(|row| build_candidate(&state.breaker, row, &mut credentials, &now))
         .collect();
-    let grants = access::Grants::load(&state.pool, user_id, api_key_id)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "loading grants failed");
-            ChatFailure::internal()
-        })?;
     candidates.retain_mut(|candidate| {
-        narrow_to_allowed_credentials(&grants, role, user_id, api_key_id, candidate)
+        narrow_to_allowed_credentials(grants, role, user_id, api_key_id, candidate)
     });
     Ok(candidates
         .into_iter()

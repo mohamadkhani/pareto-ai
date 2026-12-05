@@ -86,6 +86,15 @@ describe('AvailableModels', () => {
     expect(root.textContent).toContain('in $1.25 · out $2.50');
   });
 
+  it('uses the singular for a single model', async () => {
+    fetchMock.respond(jsonResponse(200, { data: [v1Model()] }));
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    expect(root.textContent).toContain('1 model');
+    expect(root.textContent).not.toContain('1 models');
+  });
+
   it('keeps the reasoning chip grouped with the model name', async () => {
     fetchMock.respond(
       jsonResponse(200, {

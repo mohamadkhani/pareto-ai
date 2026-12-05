@@ -1275,6 +1275,10 @@ redistributing derived data. An operator who deliberately creates two rows
 under one canonical id gets no automatic merge, and a later discovery for that
 id is ambiguous rather than a guess.
 
+**Amended by D73:** the `/v1/models` sentence above is historical. The listing
+now advertises each offering's `upstream_model_id`, merged to one entry per
+callable id; the internal `models.id` and `canonical_name` are accepted aliases.
+
 ### D61. The model-level enable flag is the cross-provider routing switch
 
 **Decision (2026-11-25):** `models.enabled` is the kill switch for a catalog
@@ -1888,7 +1892,8 @@ pair, as before.
 Merging route entries means a caller reads one set of limits for a callable id;
 the router still filters context and modalities per route. The console page is
 read-only: it grants nothing, and the ids it shows are exactly the strings
-`/v1/chat/completions` accepts.
+`/v1/chat/completions` accepts **for the account**; a key with its own grant
+rows may narrow that list further (D59).
 
 ### D74. The access map is server-computed from the request path's candidates
 
@@ -1912,10 +1917,13 @@ also meant every future access change had to be made twice.
 **Consequences, accepted deliberately:** the map is account-level (D9/D59): API
 key grants are not consulted, because the question is what the account can
 reach and a key may still narrow it. An offering with no credential produces no
-edge, since the graph is explicitly "through which credential". The endpoint is
-admin-only and computes one account at a time, so its cost is proportional to
-users × catalog; that is acceptable for the admin surface and keeps one
-implementation instead of a faster second one.
+edge, since the graph is explicitly "through which credential". A model the
+listing still advertises because its offering has no credential therefore
+appears here with no edge: the listing answers "may this account use it by
+grant", the graph answers "through which credential", and a provider with no
+credential cannot serve. The endpoint is admin-only and computes one account at
+a time, so its cost is proportional to users × catalog; that is acceptable for
+the admin surface and keeps one implementation instead of a faster second one.
 
 ## Open questions
 

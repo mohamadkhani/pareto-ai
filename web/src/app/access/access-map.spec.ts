@@ -80,7 +80,7 @@ describe('AccessMapPage', () => {
     expect(fetchMock.requests[0].credentials).toBe('include');
     expect(root.textContent).toContain('user@acme.example');
     expect(root.textContent).toContain('acme/brain');
-    expect(root.textContent).toContain('1 reachable pairs');
+    expect(root.textContent).toContain('1 reachable pair');
     expect(root.querySelector('app-access-graph')).not.toBeNull();
   });
 
@@ -97,7 +97,7 @@ describe('AccessMapPage', () => {
 
     expect(root.textContent).toContain('user@acme.example');
     expect(root.textContent).not.toContain('admin@example.com');
-    expect(root.textContent).toContain('1 reachable pairs');
+    expect(root.textContent).toContain('1 reachable pair');
   });
 
   it('shows a failed server read with a retry', async () => {
