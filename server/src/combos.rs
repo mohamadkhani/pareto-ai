@@ -2109,17 +2109,32 @@ pub async fn advance_cursor(pool: &SqlitePool, combo_id: &str) -> Result<i64, Co
     Ok(cursor)
 }
 
+/// One member of an advertised combo, carrying the row ids access control
+/// evaluates plus the credentials the routing candidate would use.
+///
+/// The credential list matters because a grant may allow a credential rather
+/// than a model or offering (D9): the combo is visible when **any** member's
+/// model/offering **and one of its credentials** pass, exactly as the request
+/// path decides. An empty list means the offering had no credential; the pair
+/// is then judged without one.
+#[derive(Debug, Clone)]
+pub struct ComboMemberRef {
+    pub model_id: String,
+    pub offering_id: String,
+    pub credential_ids: Vec<String>,
+}
+
 /// One advertised combo for `GET /v1/models` (review m4 — combos must be
 /// discoverable, not a hidden namespace): the `combo:<name>` entry, its pool
-/// kind, and its members' `(model_id, offering_id)` pairs for access filtering.
+/// kind, and its members for access filtering.
 #[derive(Debug)]
 pub struct ComboV1Entry {
     pub model: catalog::V1Model,
-    /// `(model_id, offering_id)` of the members the combo would really choose
-    /// from: the stored members for a [`Pool::Members`] combo (every one that
-    /// still exists), the effective catalog candidates for a [`Pool::All`] one.
-    /// The route filters these against the caller's grants.
-    pub members: Vec<(String, String)>,
+    /// The members the combo would really choose from: the stored members for
+    /// a [`Pool::Members`] combo (every one that still exists), the effective
+    /// catalog candidates for a [`Pool::All`] one. The route filters these
+    /// against the caller's grants.
+    pub members: Vec<ComboMemberRef>,
 }
 
 /// One member offering as joined for the `GET /v1/models` combo entry: the
@@ -2158,7 +2173,7 @@ where
     F: for<'a> Fn(
         &'a Combo,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Option<Vec<(String, String)>>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Option<Vec<ComboMemberRef>>> + Send + 'a>,
     >,
 {
     let mut entries = Vec::new();
@@ -2167,8 +2182,27 @@ where
             continue;
         }
         let resolved = effective(&combo).await;
+        // The credential lists belong to the resolved routing candidates; the
+        // fallback paths have no routing inputs and judge the pair alone.
+        let effective_credentials: HashMap<&str, &[String]> = resolved
+            .as_ref()
+            .map(|members| {
+                members
+                    .iter()
+                    .map(|member| {
+                        (
+                            member.offering_id.as_str(),
+                            member.credential_ids.as_slice(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let described: Vec<(String, String)> = match &resolved {
-            Some(members) => members.clone(),
+            Some(members) => members
+                .iter()
+                .map(|member| (member.model_id.clone(), member.offering_id.clone()))
+                .collect(),
             None if combo.pool == Pool::All => every_routable_offering(pool).await?,
             None => combo
                 .members
@@ -2191,7 +2225,14 @@ where
             let Some(row) = member_row(pool, offering_id).await? else {
                 continue;
             };
-            described_members.push((row.model_id.clone(), row.offering_id.clone()));
+            described_members.push(ComboMemberRef {
+                model_id: row.model_id.clone(),
+                offering_id: row.offering_id.clone(),
+                credential_ids: effective_credentials
+                    .get(row.offering_id.as_str())
+                    .map(|ids| ids.to_vec())
+                    .unwrap_or_default(),
+            });
             let eligible =
                 row.offering_enabled == 1 && row.provider_enabled == 1 && row.model_enabled == 1;
             if !eligible {

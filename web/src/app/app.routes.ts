@@ -53,6 +53,14 @@ export const routes: Routes = [
       // `/benchmarks`, and `/sync` are retired (their actions moved to the
       // Models toolbar and detail dialog).
       { path: 'models', component: Models },
+      // Self-service view of the same grant-filtered list as `/v1/models`;
+      // every account can read it and copy the ids it may call. Lazy-loaded
+      // like the access map so the initial bundle stays under budget.
+      {
+        path: 'available-models',
+        loadComponent: () =>
+          import('./available-models/available-models').then((m) => m.AvailableModels),
+      },
       { path: 'combos', component: Combos },
       { path: 'audit', component: Audit },
       { path: 'users', component: Users },

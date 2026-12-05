@@ -99,6 +99,12 @@ pub async fn status(
     headers: HeaderMap,
 ) -> Result<Json<SyncStatusView>, ApiError> {
     let rid = error::request_id(&headers);
+    // Read the in-flight flag first. The lease is dropped only after the run
+    // row commits, so a `running: false` observation guarantees the following
+    // `last_run` read sees that run. The other order races: the task can
+    // finish between the two reads and the response then says "not running"
+    // with the previous (or no) run.
+    let running = state.openrouter_sync.running();
     let last = openrouter::last_run(&state.pool)
         .await
         .map_err(|e| ApiError::internal("reading sync status", e).with_request_id(rid.clone()))?;
@@ -110,7 +116,6 @@ pub async fn status(
         .map_err(|e| ApiError::internal("reading sync status", e).with_request_id(rid))?;
     let now = chrono::Utc::now();
     let snapshot_stale = !openrouter::snapshot_is_fresh(snapshot_at.as_deref(), &now);
-    let running = state.openrouter_sync.running();
 
     Ok(Json(SyncStatusView {
         last_run: last.as_ref().map(run_view),

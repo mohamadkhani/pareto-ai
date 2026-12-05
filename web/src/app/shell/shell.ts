@@ -51,6 +51,8 @@ const NAV_SECTIONS: readonly NavSection[] = [
     links: [
       { label: 'Providers', path: '/providers', adminOnly: true },
       { label: 'Models', path: '/models', adminOnly: true },
+      // The self-service copy of the grant-filtered `/v1/models` list.
+      { label: 'Available models', path: '/available-models', adminOnly: false },
     ],
   },
   {

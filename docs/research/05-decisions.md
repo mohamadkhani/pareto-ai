@@ -1275,6 +1275,10 @@ redistributing derived data. An operator who deliberately creates two rows
 under one canonical id gets no automatic merge, and a later discovery for that
 id is ambiguous rather than a guess.
 
+**Amended by D73:** the `/v1/models` sentence above is historical. The listing
+now advertises each offering's `upstream_model_id`, merged to one entry per
+callable id; the internal `models.id` and `canonical_name` are accepted aliases.
+
 ### D61. The model-level enable flag is the cross-provider routing switch
 
 **Decision (2026-11-25):** `models.enabled` is the kill switch for a catalog
@@ -1835,6 +1839,91 @@ when even 80-character explanations cannot fit; `reason` names ten failures and
 summarizes the rest; and the cap can shorten explanation text. A full capture
 for debugging would need a separate opt-in, and retention/pruning of
 `request_logs` remains its own work.
+
+### D73. One visibility rule for `GET /v1/models` and the console list
+
+**Decision (2026-12-05):** `GET /v1/models` and the console's "Available
+models" page are built by one function,
+[`crate::listing::list_for`](../../server/src/listing.rs). It reuses the request
+path's own candidates: the serving predicate (enabled provider, offering, and
+model; route not removed), the aggregate-superseding rule
+([`drop_superseded_aggregates`](../../server/src/chat.rs)), and the
+credential-aware grant filter. Combos join the same list when at least one of
+their effective members passes that same credential-aware verdict.
+
+- **Credentials are part of the verdict.** The earlier listing evaluated
+  grants with no credential id and deferred credentials to the request path.
+  An `allow` on a credential therefore served requests but never appeared in
+  the listing. The listing now asks the same question the router asks: a
+  candidate is usable when the model/offering and **one of its credentials**
+  pass. An offering with no credential at all is judged on its model and
+  offering alone, exactly as the request path does; the missing credential is
+  a provider-setup failure, not an access decision.
+- **One entry per callable id.** Several offerings can share
+  `upstream_model_id` (OpenRouter routes, D71). They are merged into one entry
+  so the list never repeats an `id`: limits take the widest value a route
+  offers, modalities are united, and a price or reasoning claim is reported
+  only when every route agrees.
+- **Three identifiers call one model.** The request path accepts an
+  offering's `upstream_model_id`, the catalog row's internal `models.id` (what
+  grants, token caps, and the admin pages store), and `canonical_name` without
+  case sensitivity (D60). The listing advertises `upstream_model_id`; the
+  console copies that exact value.
+- **Every role may read the listing.** `GET /v1/models` accepts a session
+  cookie of any role in addition to an API key. The chat data plane keeps its
+  rule: a non-admin session still needs an API key. The console route
+  `/available-models` is visible to every account and shows the same list with
+  a copy button.
+
+**Why:** the same catalog facts had three readers — the router, the listing,
+and the admin access map — and the listing had drifted. A model could answer a
+request and be missing from `/v1/models`, a combo could work while being
+invisible, and copying the internal id from the admin pages produced
+`404 model_not_found` even though a combo routed to the same weights. The
+single function removes that class of drift, not just the three reported
+symptoms.
+
+**Consequences, accepted deliberately:** the listing is no longer "every
+enabled offering"; it is "what this caller can use", so an offering whose every
+credential is denied is absent, as are offerings the router drops. An offering
+with no credential remains listed (its failure is a provider-setup issue). A
+model-level or offering-level `allow` still opens every credential of the
+pair, as before.
+Merging route entries means a caller reads one set of limits for a callable id;
+the router still filters context and modalities per route. The console page is
+read-only: it grants nothing, and the ids it shows are exactly the strings
+`/v1/chat/completions` accepts **for the account**; a key with its own grant
+rows may narrow that list further (D59).
+
+### D74. The access map is server-computed from the request path's candidates
+
+**Decision (2026-12-05):** `GET /api/access-map` is the only source of the
+admin access graph. It resolves each account through
+[`chat::available_candidates`](../../server/src/chat.rs) — the same serving
+predicate, aggregate-superseding rule, and credential-aware grant filter as the
+request path — and takes the deciding rule from
+[`Grants::account_verdict`](../../server/src/access.rs). The access-map page and
+the per-user drawer graph render that response; the TypeScript copy,
+`access-model.ts`, is removed. `?user_id=` narrows the response to one account
+for the drawer.
+
+**Why:** the browser reconstruction had already drifted from the server: it
+filtered disabled offerings/models/providers but not `route_removed_at`, and it
+did not apply `drop_superseded_aggregates`. The graph could therefore show an
+edge through a route the router never uses, or through a grant on the aggregate
+the router drops. Both are `403`/`404` on the real request. A second copy of D9
+also meant every future access change had to be made twice.
+
+**Consequences, accepted deliberately:** the map is account-level (D9/D59): API
+key grants are not consulted, because the question is what the account can
+reach and a key may still narrow it. An offering with no credential produces no
+edge, since the graph is explicitly "through which credential". A model the
+listing still advertises because its offering has no credential therefore
+appears here with no edge: the listing answers "may this account use it by
+grant", the graph answers "through which credential", and a provider with no
+credential cannot serve. The endpoint is admin-only and computes one account at
+a time, so its cost is proportional to users × catalog; that is acceptable for
+the admin surface and keeps one implementation instead of a faster second one.
 
 ## Open questions
 

@@ -68,7 +68,10 @@ usage_daily(day TEXT NOT NULL, user_id TEXT NOT NULL, offering_id TEXT NOT NULL,
 - `POST /api/users/{id}/keys` → `{key: "pk_..."}` once; `GET`/`DELETE`
   (`revoke`) for lists; expiry and revocation enforced on use.
 - `/v1/*` accepts `Authorization: Bearer <key>` (data-plane auth lands here;
-  the admin session may keep working for `/v1/models` as today).
+  the admin session may keep working for `/v1/models` as today). D73 widens
+  that one read-only route: any session role may read `GET /v1/models` so the
+  console can show an account its callable ids; `/v1/chat/completions` still
+  needs an API key for a non-admin session.
 - Per-key rate limits: RPM and TPM token buckets (in-memory, per key),
   configurable per key with sane defaults (e.g. 60 RPM), returning `429` with
   `Retry-After`.
@@ -82,6 +85,10 @@ usage_daily(day TEXT NOT NULL, user_id TEXT NOT NULL, offering_id TEXT NOT NULL,
   `allow`; with no matching rows the role default applies: allow for `admin`,
   deny-unless-granted for `user`.
 - Admin screens/API for grants; every change audited.
+- `GET /api/access-map` (admin) returns every account, the models it can reach,
+  and the credentials that open them, computed by `access_map::build` from the
+  same `chat::available_candidates` and grant evaluator the request path uses
+  (D73/D74). `?user_id=` narrows the response to one account for the drawer.
 
 ### Money (D7, D8)
 
