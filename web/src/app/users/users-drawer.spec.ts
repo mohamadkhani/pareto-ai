@@ -258,6 +258,42 @@ describe('UserDrawer', () => {
     expect(root.querySelector('dialog')?.classList.contains('dialog--drawer')).toBe(true);
   });
 
+  it('renders the server access map for this account', async () => {
+    queueLimits([], [], [m1]);
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    fetchMock.respond(
+      jsonResponse(200, {
+        users: [{ id: 'u1', email: 'user@example.com', display_name: 'User', role: 'user' }],
+        models: [{ id: 'm1', canonical_name: 'openai/gpt-5', family: 'gpt' }],
+        edges: [
+          {
+            user_id: 'u1',
+            model_id: 'm1',
+            credentials: [
+              {
+                id: 'c1',
+                label: 'primary',
+                provider_id: 'p1',
+                provider_name: 'acme',
+                reason: 'allow grant on model openai/gpt-5',
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    tabByText(root, 'Access map').click();
+    await settle(fixture);
+
+    expect(fetchMock.requests.some((call) => call.url === '/api/access-map?user_id=u1')).toBe(true);
+    expect(root.textContent).toContain('openai/gpt-5');
+    expect(root.textContent).toContain('acme · primary');
+    expect(root.textContent).toContain('1 models');
+    expect(root.textContent).toContain('1 credentials');
+  });
+
   it('saves the allow-list as allow grants only (adds checked, removes unchecked)', async () => {
     queueLimits([], [], [m1, m2]);
     const fixture = await create();

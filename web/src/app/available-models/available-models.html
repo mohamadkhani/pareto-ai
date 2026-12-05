@@ -1,0 +1,112 @@
+<div class="available-models">
+  <header class="page-head">
+    <h1>Available models</h1>
+    <p class="hint">
+      Every id below is filtered by your account's access and works as the
+      <code>model</code> field of <code>/v1/chat/completions</code>. Combos are called by their
+      <code>combo:&lt;name&gt;</code> id. Use an API key from the API keys page for the call.
+    </p>
+  </header>
+
+  @if (actionError()) {
+    <ui-banner tone="danger" actionLabel="Dismiss" (actioned)="actionError.set(null)">
+      {{ actionError() }}
+    </ui-banner>
+  }
+
+  @if (loadError()) {
+    <ui-banner tone="danger" actionLabel="Try again" (actioned)="reload()">
+      {{ loadError() }}
+    </ui-banner>
+  } @else {
+    <div class="toolbar">
+      <ui-field label="Search models">
+        <ui-input
+          id="available-models-search"
+          type="search"
+          placeholder="name, id, or modality"
+          [value]="search()"
+          (valueChange)="onSearch($event)"
+        />
+      </ui-field>
+      @if (search() !== '') {
+        <ui-button size="sm" variant="ghost" (clicked)="clearSearch()">Clear</ui-button>
+      }
+      <span class="spacer"></span>
+      <ui-button [disabled]="loading()" (clicked)="reload()">Refresh</ui-button>
+    </div>
+
+    <p class="result-count" aria-live="polite">{{ resultSummary() }}</p>
+
+    @if (loading() && models().length === 0) {
+      <p class="empty-note">Loading…</p>
+    } @else if (models().length === 0) {
+      <ui-empty
+        title="No models available"
+        description="Your account has no model access yet. Ask an administrator for a grant on a model, an offering, or a credential."
+      />
+    } @else if (rows().length === 0) {
+      <ui-empty
+        title="No matching models"
+        description="Try a different name, id, or modality, or clear the search."
+      >
+        <span ui-empty-action>
+          <ui-button size="sm" (clicked)="clearSearch()">Clear search</ui-button>
+        </span>
+      </ui-empty>
+    } @else {
+      <ui-table [sticky]="true">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Model</th>
+              <th scope="col">Model ID</th>
+              <th scope="col">Kind</th>
+              <th scope="col" class="num">Context</th>
+              <th scope="col" class="num">Max output</th>
+              <th scope="col">Modalities</th>
+              <th scope="col" class="num">Price $/M</th>
+              <th scope="col"><span class="visually-hidden">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (model of rows(); track model.id) {
+              <tr>
+                <td>
+                  <span class="model-title">
+                    <span class="model-name">{{ model.name }}</span>
+                    @if (model.reasoning?.supported) {
+                      <ui-badge tone="info">reasoning</ui-badge>
+                    }
+                  </span>
+                </td>
+                <td>
+                  <code class="model-id">{{ model.id }}</code>
+                </td>
+                <td>
+                  <ui-badge [tone]="isCombo(model) ? 'accent' : 'neutral'">{{
+                    isCombo(model) ? 'combo' : 'model'
+                  }}</ui-badge>
+                </td>
+                <td class="num">{{ formatCount(model.context_length) }}</td>
+                <td class="num">{{ formatCount(model.max_output_tokens) }}</td>
+                <td class="modalities">{{ modalityText(model) }}</td>
+                <td class="num price">{{ priceText(model) }}</td>
+                <td class="actions">
+                  <ui-button
+                    size="sm"
+                    variant="ghost"
+                    [ariaLabel]="'Copy model id ' + model.id"
+                    (clicked)="copy(model)"
+                  >
+                    {{ copied() === model.id ? 'Copied' : 'Copy' }}
+                  </ui-button>
+                </td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      </ui-table>
+    }
+  }
+</div>

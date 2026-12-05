@@ -88,5 +88,6 @@ categories (only generic quality for now).
    **`combo:<name>`** — chosen 2026-11-16 (`03c0c3d`); `combos.rs` `NAMESPACE`.
    Combos are advertised as `combo:<name>` entries in `GET /v1/models`
    (discovery, not a hidden namespace), with `context_length` set to the
-   minimum eligible member window (D63).
+   minimum eligible member window (D63). A combo is visible when at least one
+   effective member passes the caller's credential-aware grant verdict (D73).
 6. Benchmark import is idempotent and user overrides are never overwritten.

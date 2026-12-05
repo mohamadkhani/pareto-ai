@@ -492,8 +492,9 @@ pub struct OfferingCapabilitiesInput {
     pub reasoning: Option<V1Reasoning>,
 }
 
-/// One enabled offering as advertised by `GET /v1/models`.
-#[derive(Debug, Serialize, ToSchema)]
+/// One callable model as advertised by `GET /v1/models` (routes sharing an id
+/// are merged into one entry, D73).
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct V1Model {
     /// The upstream model id a client sends as `model`.
     pub id: String,
@@ -529,13 +530,13 @@ pub struct V1Reasoning {
     pub default_effort: Option<String>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct V1Modalities {
     pub input: Vec<String>,
     pub output: Vec<String>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct V1Price {
     pub input_per_m: Option<f64>,
     pub output_per_m: Option<f64>,

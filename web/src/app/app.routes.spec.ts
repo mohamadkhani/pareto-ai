@@ -40,6 +40,7 @@ describe('landingRedirect', () => {
 
     expect(paths).toContain('dashboard');
     expect(paths).toContain('models');
+    expect(paths).toContain('available-models');
     expect(paths).toContain('providers');
     expect(paths).toContain('combos');
     expect(paths).not.toContain('offerings');

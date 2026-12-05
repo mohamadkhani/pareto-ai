@@ -8,8 +8,9 @@
 //!   `context_length_exceeded` before any upstream call when the estimated
 //!   input plus `max_tokens` does not fit the offering's context.
 //! * **Resolve**: enabled offerings of enabled providers and enabled models
-//!   matching the requested model (`upstream_model_id` or `canonical_name`) in
-//!   a fixed deterministic order (creation order, id tiebreak), or — for the
+//!   matching the requested model (`upstream_model_id`, internal `models.id`,
+//!   or `canonical_name` case-insensitively) in a fixed deterministic order
+//!   (creation order, id tiebreak), or — for the
 //!   M5 `combo:<name>` namespace — the combo's member offerings in the combo's
 //!   strategy order (`ordered` = stored list, `round_robin` = stable rotation
 //!   persisted in `combo_models.rr_cursor` — advanced once per request that
@@ -546,8 +547,15 @@ async fn load_credentials(
 
 /// Resolves the requested plain model to candidates in the fixed M3 order:
 /// creation order with id tiebreak (cooldown demotion and the weighted
-/// strategy are applied by the caller). Failure mode: `500 internal` on
-/// database errors (the "no candidates" case is decided by the caller).
+/// strategy are applied by the caller).
+///
+/// One string names a model in three ways, because the three identifiers the
+/// console and the catalog expose must all work: the offering's
+/// `upstream_model_id` (the id `GET /v1/models` advertises), the catalog row's
+/// internal `models.id` (what grants, token caps, and the admin pages store),
+/// and the row's `canonical_name` (case-insensitive, D60). Failure mode: `500
+/// internal` on database errors (the "no candidates" case is decided by the
+/// caller).
 async fn resolve_candidates(
     pool: &sqlx::SqlitePool,
     breaker: &crate::breaker::BreakerRegistry,
@@ -555,11 +563,12 @@ async fn resolve_candidates(
     now: &str,
 ) -> Result<Vec<Candidate>, ChatFailure> {
     let query = format!(
-        "{} AND (o.upstream_model_id = ? OR m.canonical_name = ?) \
+        "{} AND (o.upstream_model_id = ? OR m.id = ? OR m.canonical_name = ? COLLATE NOCASE) \
          ORDER BY o.created_at, o.id",
         serving_offerings_query()
     );
     let rows = sqlx::query_as::<_, OfferingJoin>(&query)
+        .bind(requested)
         .bind(requested)
         .bind(requested)
         .fetch_all(pool)
@@ -575,6 +584,97 @@ async fn resolve_candidates(
         candidates.push(build_candidate(breaker, row, &mut credentials, now));
     }
     Ok(candidates)
+}
+
+/// One credential the caller may use for an available candidate, with the
+/// account-level grant verdict that allowed it. The access map explains each
+/// edge from this verdict instead of re-evaluating grants in the browser.
+#[derive(Debug, Clone)]
+pub(crate) struct AvailableCredential {
+    pub id: String,
+    pub label: String,
+    pub verdict: access::Verdict,
+}
+
+/// One plain-model candidate the caller may actually be routed to, as the
+/// console, `GET /v1/models`, and the access map see it. This is a read-only
+/// view of [`Candidate`] for the listing and access-map modules; it
+/// deliberately carries no header/secret material.
+#[derive(Debug, Clone)]
+pub(crate) struct AvailableCandidate {
+    pub offering_id: String,
+    pub model_id: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    /// Only the credentials the caller may use, in router preference order.
+    pub credentials: Vec<AvailableCredential>,
+}
+
+/// Every plain-model candidate the caller may be routed to right now: the
+/// same serving predicate, the same aggregate-superseding rule, and the same
+/// credential-aware grant filter the request path applies. This is the single
+/// visibility rule behind `GET /v1/models` and the console's model list, so a
+/// model that answers a request can never be missing from the listing (and a
+/// listed model is never one the request path would reject).
+///
+/// Failure mode: `500 internal` on database errors.
+pub(crate) async fn available_candidates(
+    state: &AppState,
+    role: crate::auth::Role,
+    user_id: &str,
+    api_key_id: Option<&str>,
+) -> Result<Vec<AvailableCandidate>, ChatFailure> {
+    let now = catalog::now_ts();
+    let rows = sqlx::query_as::<_, OfferingJoin>(&format!(
+        "{} ORDER BY o.created_at, o.id",
+        serving_offerings_query()
+    ))
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "resolving the available catalog failed");
+        ChatFailure::internal()
+    })?;
+    let mut credentials = load_credentials(&state.pool, &rows).await?;
+    let mut candidates: Vec<Candidate> = drop_superseded_aggregates(rows)
+        .into_iter()
+        .map(|row| build_candidate(&state.breaker, row, &mut credentials, &now))
+        .collect();
+    let grants = access::Grants::load(&state.pool, user_id, api_key_id)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "loading grants failed");
+            ChatFailure::internal()
+        })?;
+    candidates.retain_mut(|candidate| {
+        narrow_to_allowed_credentials(&grants, role, user_id, api_key_id, candidate)
+    });
+    Ok(candidates
+        .into_iter()
+        .map(|candidate| AvailableCandidate {
+            credentials: candidate
+                .credentials
+                .iter()
+                .map(|credential| AvailableCredential {
+                    id: credential.id.clone(),
+                    label: credential.label.clone(),
+                    // The candidate survived both verdicts; this is the
+                    // account-level reason the map explains the edge with.
+                    verdict: grants.account_verdict(
+                        role,
+                        user_id,
+                        &candidate.model_id,
+                        &candidate.offering_id,
+                        Some(&credential.id),
+                    ),
+                })
+                .collect(),
+            offering_id: candidate.offering_id,
+            model_id: candidate.model_id,
+            provider_id: candidate.provider_id,
+            provider_name: candidate.provider_name,
+        })
+        .collect())
 }
 
 /// Resolves a combo's member offerings in member order. Members pointing at
@@ -4644,12 +4744,13 @@ async fn settle(state: &AppState, settlement: &Settlement) -> reports::RequestLo
 /// told about a capability only an ineligible member has — and never has a
 /// capability hidden because some excluded member lacks it.
 ///
-/// Returns `(model_id, offering_id)` pairs of the surviving candidates.
-/// Failure mode: `500 internal` on database errors.
+/// Returns the surviving candidates with the row ids access control needs and
+/// the credentials the router could use for each. Failure mode: `500 internal`
+/// on database errors.
 pub(crate) async fn combo_effective_members(
     state: &AppState,
     combo: &combos::Combo,
-) -> Result<Vec<(String, String)>, ChatFailure> {
+) -> Result<Vec<combos::ComboMemberRef>, ChatFailure> {
     let now = crate::catalog::now_ts();
     let candidates = match combo.pool {
         combos::Pool::All => resolve_pool_candidates(state, &now).await?,
@@ -4664,26 +4765,29 @@ pub(crate) async fn combo_effective_members(
         combos::Pool::Members => combos::PoolConstraints::default(),
     };
     let outcome = combos::resolve_pool(items, &constraints, &combo.weights, None);
-    let mut members: Vec<(String, String)> = outcome
+    // `PoolItem` carries the canonical model name, not the ids; map each
+    // survivor back through the candidates so callers get the model id and
+    // the credential list the grant filter evaluates.
+    let by_offering: HashMap<&str, &Candidate> = candidates
+        .iter()
+        .map(|candidate| (candidate.offering_id.as_str(), candidate))
+        .collect();
+    Ok(outcome
         .ordered
         .into_iter()
-        .map(|scored| {
-            let offering_id = scored.item.offering_id;
-            (offering_id.clone(), offering_id)
+        .filter_map(|scored| {
+            let candidate = by_offering.get(scored.item.offering_id.as_str())?;
+            Some(combos::ComboMemberRef {
+                model_id: candidate.model_id.clone(),
+                offering_id: candidate.offering_id.clone(),
+                credential_ids: candidate
+                    .credentials
+                    .iter()
+                    .map(|credential| credential.id.clone())
+                    .collect(),
+            })
         })
-        .collect();
-    // `PoolItem` carries the canonical model name, not the id; map it back
-    // through the candidates so callers get the row ids access control needs.
-    let by_offering: HashMap<&str, &str> = candidates
-        .iter()
-        .map(|candidate| (candidate.offering_id.as_str(), candidate.model_id.as_str()))
-        .collect();
-    for (model_id, offering_id) in &mut members {
-        if let Some(found) = by_offering.get(offering_id.as_str()) {
-            *model_id = (*found).to_string();
-        }
-    }
-    Ok(members)
+        .collect())
 }
 
 /// The token-mix profile a saved combo prices against: its own selector when
@@ -8348,6 +8452,137 @@ mod tests {
         let blocked = send(s.app.router(), bearer(&created.key, chat_body("m", false))).await;
         assert_eq!(blocked.status, StatusCode::FORBIDDEN, "{}", blocked.body);
         assert_eq!(blocked.body["error"]["code"], "access_denied");
+        // The listing follows the same verdict: a model the request path
+        // refuses through every credential is not advertised either.
+        let hidden = send(s.app.router(), listing(&created.key)).await;
+        assert_eq!(
+            hidden.body["data"].as_array().expect("data").len(),
+            0,
+            "a denied credential hides the model: {}",
+            hidden.body
+        );
+    }
+
+    /// The three identifiers a caller can meet in the console all name the
+    /// same model, and a **credential** grant (without a model or offering
+    /// grant) must show up in the listing exactly as it works on the request
+    /// path. Regression: the listing evaluated grants without credentials, so
+    /// this model answered requests but was missing from `GET /v1/models`.
+    #[tokio::test]
+    async fn a_credential_grant_lists_models_and_all_identifiers_call_them() {
+        let stub = Stub::spawn(vec![
+            completion(usage_json(11, 7)),
+            completion(usage_json(11, 7)),
+            completion(usage_json(11, 7)),
+        ])
+        .await;
+        let s = seeded().await;
+        let (provider_id, credential_id) =
+            provider_with_credential(&s.app, &s.uid, "p1", &stub.base_url, None).await;
+        let model_id = model(&s.app, &s.uid, "m", None, Some(128)).await;
+        let offering_id = offering(
+            &s.app,
+            &s.uid,
+            &provider_id,
+            &model_id,
+            "test-model",
+            "2026-01-01T00:00:01.000Z",
+            None,
+        )
+        .await;
+        combo(&s, "smart", "ordered", None, &[(&offering_id, None)]).await;
+        let owner = s
+            .app
+            .create_user("owner@example.test", Role::User, true)
+            .await;
+        let actor = Actor {
+            user_id: &s.uid,
+            ip: "127.0.0.1",
+        };
+        let created = crate::api_keys::create_key(
+            &s.app.state.pool,
+            &actor,
+            &owner,
+            &crate::api_keys::ApiKeyInput {
+                name: "sdk".to_string(),
+                expires_at: None,
+                scopes: None,
+                rate_limit_rpm: None,
+                rate_limit_tpm: None,
+            },
+        )
+        .await
+        .expect("key");
+        // Only the credential is granted: the model/offering verdict stays at
+        // the user default, and the credential is what allows the pair.
+        crate::access::create_grant(
+            &s.app.state.pool,
+            &actor,
+            &crate::access::GrantInput {
+                subject_type: "user".to_string(),
+                subject_id: owner.clone(),
+                resource_type: "credential".to_string(),
+                resource_id: credential_id.clone(),
+                mode: "allow".to_string(),
+            },
+        )
+        .await
+        .expect("credential grant");
+
+        let listing = send(
+            s.app.router(),
+            axum::http::Request::builder()
+                .method(Method::GET)
+                .uri("/v1/models")
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {}", created.key),
+                )
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(listing.status, StatusCode::OK, "{}", listing.body);
+        let ids: Vec<&str> = listing.body["data"]
+            .as_array()
+            .expect("data")
+            .iter()
+            .filter_map(|entry| entry["id"].as_str())
+            .collect();
+        assert!(
+            ids.contains(&"test-model"),
+            "a credential-only grant is a usable model: {}",
+            listing.body
+        );
+        assert!(
+            ids.contains(&"combo:smart"),
+            "a combo reached through a credential grant is visible: {}",
+            listing.body
+        );
+        assert_eq!(ids.len(), 2, "one entry per callable id: {}", listing.body);
+
+        for requested in ["test-model", model_id.as_str(), "M"] {
+            let response = send(
+                s.app.router(),
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {}", created.key),
+                    )
+                    .body(Body::from(chat_body(requested, false).to_string()))
+                    .expect("request"),
+            )
+            .await;
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "model id {requested:?} must resolve: {}",
+                response.body
+            );
+        }
     }
 
     /// A deny on one credential must not take the provider's other credentials

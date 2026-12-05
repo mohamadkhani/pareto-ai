@@ -38,6 +38,11 @@ export class UiButton {
   readonly ariaExpanded = input<boolean | null>(null);
   /** The id of the region this button expands/collapses. */
   readonly ariaControls = input<string>('');
+  /**
+   * An accessible name for an icon-only or repeated action. Forwarded to the
+   * inner `<button>`; a binding on the host would never reach it.
+   */
+  readonly ariaLabel = input<string>('');
 
   readonly clicked = output<MouseEvent>();
 
