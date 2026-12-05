@@ -1,6 +1,7 @@
 //! pareto-ai gateway — entry point.
 
 mod access;
+mod access_map;
 mod api_keys;
 mod auth;
 mod benchmark_sync;
@@ -17,6 +18,7 @@ mod db;
 mod error;
 mod expression;
 mod ip;
+mod listing;
 #[cfg(test)]
 mod load_test;
 mod master_key;

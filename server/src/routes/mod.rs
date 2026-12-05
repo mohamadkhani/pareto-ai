@@ -21,6 +21,7 @@
 //! [`rotation_guard`]: an account flagged `must_change_password` must change
 //! its password first (review finding 7).
 
+pub(crate) mod access_map;
 pub(crate) mod audit;
 pub(crate) mod auth;
 pub(crate) mod breaker;
@@ -114,6 +115,9 @@ fn api_surface(state: AppState) -> Router<AppState> {
             get(grants::list_grants).post(grants::create_grant),
         )
         .route("/grants/{id}", axum::routing::delete(grants::delete_grant))
+        // The admin access map (D73): one server-side computation shared by
+        // the access-map page and the per-user drawer graph.
+        .route("/access-map", get(access_map::get))
         // Reports and the request-log viewer (M4).
         .route("/usage/me", get(usage::usage_me))
         .route("/usage", get(usage::usage_admin))

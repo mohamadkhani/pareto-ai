@@ -13,11 +13,12 @@ import type { Credential, Model, Offering, Provider } from '../catalog/catalog.t
 import { describeError } from '../catalog/errors';
 import { formatTime, formatUsd } from '../catalog/format';
 import { AccessGraph, type AccessGraphLink, type AccessGraphNode } from '../access/access-graph';
-import {
-  computeModelAccess,
-  type CredentialAccess,
-  type ModelAccess,
-} from '../access/access-model';
+import { AccessMapService } from '../access/access-map.service';
+import type {
+  AccessMapCredential,
+  AccessMapEdge,
+  AccessMapModel,
+} from '../access/access-map.types';
 import { GrantsService } from '../grants/grants.service';
 import type { GrantMode, GrantResourceType, GrantView } from '../grants/grants.types';
 import { KeysService } from '../keys/keys.service';
@@ -113,6 +114,7 @@ export class UserDrawer implements OnInit {
   private readonly keysService = inject(KeysService);
   private readonly usersService = inject(UsersService);
   private readonly catalog = inject(CatalogService);
+  private readonly accessMap = inject(AccessMapService);
 
   readonly user = input.required<UserView>();
   readonly closed = output<void>();
@@ -182,23 +184,26 @@ export class UserDrawer implements OnInit {
 
   // --- Access map ---------------------------------------------------------
 
-  protected readonly accessRows = signal<ModelAccess[]>([]);
+  protected readonly accessRows = signal<AccessMapEdge[]>([]);
+  protected readonly accessModels = signal<AccessMapModel[]>([]);
   protected readonly accessLoading = signal(false);
   protected readonly accessError = signal<string | null>(null);
   protected readonly selectedLink = signal<AccessGraphLink | null>(null);
 
-  /** Only the models this account can actually reach (deny is dropped). */
-  protected readonly accessibleRows = computed(() =>
-    this.accessRows().filter((row) => row.credentials.length > 0),
+  /** The server already dropped denied and unroutable triples. */
+  protected readonly accessibleRows = computed(() => this.accessRows());
+
+  private readonly accessModelsById = computed(
+    () => new Map(this.accessModels().map((model) => [model.id, model])),
   );
 
   /** The distinct credentials through which any reachable model is served. */
   protected readonly accessCredentials = computed(() => {
-    const seen = new Map<string, CredentialAccess>();
-    for (const row of this.accessibleRows()) {
-      for (const access of row.credentials) {
-        if (!seen.has(access.credential.id)) {
-          seen.set(access.credential.id, access);
+    const seen = new Map<string, AccessMapCredential>();
+    for (const edge of this.accessibleRows()) {
+      for (const credential of edge.credentials) {
+        if (!seen.has(credential.id)) {
+          seen.set(credential.id, credential);
         }
       }
     }
@@ -207,12 +212,12 @@ export class UserDrawer implements OnInit {
 
   /** Left column: credentials that reach at least one model. */
   protected readonly accessLeftNodes = computed<AccessGraphNode[]>(() =>
-    this.accessCredentials().map((access) => ({
-      id: access.credential.id,
-      label: `${access.providerName} · ${access.credential.label}`,
+    this.accessCredentials().map((credential) => ({
+      id: credential.id,
+      label: `${credential.provider_name} · ${credential.label}`,
       sublabel: countLabel(
-        this.accessibleRows().filter((row) =>
-          row.credentials.some((item) => item.credential.id === access.credential.id),
+        this.accessibleRows().filter((edge) =>
+          edge.credentials.some((item) => item.id === credential.id),
         ).length,
         'model',
       ),
@@ -220,26 +225,31 @@ export class UserDrawer implements OnInit {
   );
 
   /** Right column: the reachable models. */
-  protected readonly accessRightNodes = computed<AccessGraphNode[]>(() =>
-    this.accessibleRows().map((row) => ({
-      id: row.model.id,
-      label: row.model.canonical_name,
-      sublabel: countLabel(row.credentials.length, 'credential'),
-    })),
-  );
+  protected readonly accessRightNodes = computed<AccessGraphNode[]>(() => {
+    const models = this.accessModelsById();
+    return this.accessibleRows().map((edge) => ({
+      id: edge.model_id,
+      label: models.get(edge.model_id)?.canonical_name ?? edge.model_id,
+      sublabel: countLabel(edge.credentials.length, 'credential'),
+    }));
+  });
 
   /** One connector per (credential, model) the account can reach. */
-  protected readonly accessLinks = computed<AccessGraphLink[]>(() =>
-    this.accessibleRows().flatMap((row) =>
-      row.credentials.map((access) => ({
-        id: `${access.credential.id}:${row.model.id}`,
-        source: access.credential.id,
-        target: row.model.id,
+  protected readonly accessLinks = computed<AccessGraphLink[]>(() => {
+    const models = this.accessModelsById();
+    return this.accessibleRows().flatMap((edge) => {
+      const model = models.get(edge.model_id);
+      return edge.credentials.map((credential) => ({
+        id: `${credential.id}:${edge.model_id}`,
+        source: credential.id,
+        target: edge.model_id,
         verdict: 'allow' as const,
-        reason: `${access.providerName} · ${access.credential.label} → ${row.model.canonical_name}: ${access.reason.label}`,
-      })),
-    ),
-  );
+        reason: `${credential.provider_name} · ${credential.label} → ${
+          model?.canonical_name ?? edge.model_id
+        }: ${credential.reason}`,
+      }));
+    });
+  });
 
   protected readonly accessibleModelCount = computed(() => this.accessibleRows().length);
   protected readonly accessibleCredentialCount = computed(() => this.accessCredentials().length);
@@ -597,30 +607,11 @@ export class UserDrawer implements OnInit {
     this.accessError.set(null);
     this.selectedLink.set(null);
     try {
-      const userId = this.user().id;
-      const [grants, models, offerings, providers] = await Promise.all([
-        this.grantsService.list({ subject_type: 'user', subject_id: userId }),
-        this.catalog.listModels().catch(() => [] as Model[]),
-        this.catalog.listOfferings().catch(() => [] as Offering[]),
-        this.catalog.listProviders().catch(() => [] as Provider[]),
-      ]);
-      const credentials = (
-        await Promise.all(
-          providers.map((provider) =>
-            this.catalog.listCredentials(provider.id).catch(() => [] as Credential[]),
-          ),
-        )
-      ).flat();
-      this.accessRows.set(
-        computeModelAccess({
-          role: this.user().role,
-          grants: grants.filter((grant) => grant.subject_type === 'user'),
-          models,
-          offerings,
-          credentials,
-          providers,
-        }),
-      );
+      // The server owns the verdict; this drawer only renders one account's
+      // slice of the same access map the full page uses.
+      const map = await this.accessMap.load(this.user().id);
+      this.accessRows.set(map.edges);
+      this.accessModels.set(map.models);
     } catch (err) {
       this.accessError.set(describeError(err, 'Loading the access map failed.'));
     } finally {

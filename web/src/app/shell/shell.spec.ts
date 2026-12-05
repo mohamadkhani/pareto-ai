@@ -224,8 +224,8 @@ describe('Shell', () => {
       (link) => link.textContent?.trim(),
     );
 
-    expect(labels).toEqual(['Access', 'Observability']);
-    expect(links).toEqual(['API keys', 'Limits', 'Usage']);
+    expect(labels).toEqual(['Catalog', 'Access', 'Observability']);
+    expect(links).toEqual(['Available models', 'API keys', 'Limits', 'Usage']);
   });
 
   it('marks the active route with aria-current', async () => {

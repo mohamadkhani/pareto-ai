@@ -258,6 +258,24 @@ struct GrantRow {
     mode: String,
 }
 
+/// Which resource a grant verdict matched. `RoleDefault` means no row matched
+/// and the role decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerdictSource {
+    Model,
+    Offering,
+    Credential,
+    RoleDefault,
+}
+
+/// One subject's verdict over a candidate's resources, with the deciding
+/// source so an admin view can explain it without re-deriving the rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Verdict {
+    pub allowed: bool,
+    pub source: VerdictSource,
+}
+
 /// The grants of the user and (when present) the key, loaded once per
 /// request and evaluated in memory.
 #[derive(Debug, Clone, Default)]
@@ -310,13 +328,66 @@ impl Grants {
         if let Some(credential_id) = credential_id {
             resources.push(("credential", credential_id));
         }
-        let user_ok = self.subject_verdict("user", user_id, role, &resources);
+        let user_ok = self
+            .subject_decision("user", user_id, role, &resources)
+            .allowed;
         let key_ok = match api_key_id {
             Some(key_id) if !self.subject_has_rows("api_key", key_id) => true,
-            Some(key_id) => self.subject_verdict("api_key", key_id, role, &resources),
+            Some(key_id) => {
+                self.subject_decision("api_key", key_id, role, &resources)
+                    .allowed
+            }
             None => true,
         };
         user_ok && key_ok
+    }
+
+    /// The **account-level** verdict for one model/offering/credential triple,
+    /// with the grant that decided it. API-key grants are deliberately not
+    /// consulted: the access map answers "what can this account reach", the
+    /// same question [`Self::allows`] answers with `api_key_id = None`.
+    pub(crate) fn account_verdict(
+        &self,
+        role: Role,
+        user_id: &str,
+        model_id: &str,
+        offering_id: &str,
+        credential_id: Option<&str>,
+    ) -> Verdict {
+        let mut resources: Vec<(&str, &str)> = vec![("model", model_id), ("offering", offering_id)];
+        if let Some(credential_id) = credential_id {
+            resources.push(("credential", credential_id));
+        }
+        self.subject_decision("user", user_id, role, &resources)
+    }
+
+    /// Whether the caller may use a candidate through **at least one** of the
+    /// credentials the router could pick. A candidate with no credential is
+    /// judged on its model and offering alone, exactly as the request path
+    /// does. This is the listing's one access question; it never widens what
+    /// [`Self::allows`] decides because it only iterates the same calls.
+    pub fn allows_with_credentials(
+        &self,
+        role: Role,
+        user_id: &str,
+        api_key_id: Option<&str>,
+        model_id: &str,
+        offering_id: &str,
+        credential_ids: &[String],
+    ) -> bool {
+        if credential_ids.is_empty() {
+            return self.allows(role, user_id, api_key_id, model_id, offering_id, None);
+        }
+        credential_ids.iter().any(|credential_id| {
+            self.allows(
+                role,
+                user_id,
+                api_key_id,
+                model_id,
+                offering_id,
+                Some(credential_id.as_str()),
+            )
+        })
     }
 
     /// Whether this grant set holds at least one row for one subject.
@@ -327,15 +398,17 @@ impl Grants {
     }
 
     /// One subject's verdict on the candidate's resources: `deny` beats
-    /// `allow`, otherwise the role default (admin allow, user deny).
-    fn subject_verdict(
+    /// `allow`, otherwise the role default (admin allow, user deny). The
+    /// deciding resource is kept so the access map can explain an edge with
+    /// the same evaluation, never a second copy of the rule.
+    fn subject_decision(
         &self,
         subject_type: &str,
         subject_id: &str,
         role: Role,
         resources: &[(&str, &str)],
-    ) -> bool {
-        let mut explicitly_allowed = false;
+    ) -> Verdict {
+        let mut allow: Option<VerdictSource> = None;
         for row in &self.rows {
             if row.subject_type != subject_type || row.subject_id != subject_id {
                 continue;
@@ -346,12 +419,35 @@ impl Grants {
             if !matches {
                 continue;
             }
+            let source = match row.resource_type.as_str() {
+                "model" => VerdictSource::Model,
+                "offering" => VerdictSource::Offering,
+                _ => VerdictSource::Credential,
+            };
             if row.mode == "deny" {
-                return false;
+                return Verdict {
+                    allowed: false,
+                    source,
+                };
             }
-            explicitly_allowed = true;
+            // Prefer model/offering over credential as the reason: it is the
+            // broader justification when both rows match.
+            if allow.is_none()
+                || (allow == Some(VerdictSource::Credential) && source != VerdictSource::Credential)
+            {
+                allow = Some(source);
+            }
         }
-        explicitly_allowed || role.is_admin()
+        match allow {
+            Some(source) => Verdict {
+                allowed: true,
+                source,
+            },
+            None => Verdict {
+                allowed: role.is_admin(),
+                source: VerdictSource::RoleDefault,
+            },
+        }
     }
 }
 
@@ -517,6 +613,61 @@ mod tests {
         assert!(
             g.allows(Role::Admin, "u", None, "m", "o", None),
             "admin default allow"
+        );
+    }
+
+    #[test]
+    fn account_verdict_names_the_broadest_allow_and_the_denying_row() {
+        // A model allow is the broader reason even when a credential allow
+        // also matches.
+        let g = grants(&[
+            ("user", "u", "credential", "c", "allow"),
+            ("user", "u", "model", "m", "allow"),
+        ]);
+        assert_eq!(
+            g.account_verdict(Role::User, "u", "m", "o", Some("c")),
+            Verdict {
+                allowed: true,
+                source: VerdictSource::Model,
+            }
+        );
+
+        // An offering allow is the next broadest.
+        let g = grants(&[
+            ("user", "u", "credential", "c", "allow"),
+            ("user", "u", "offering", "o", "allow"),
+        ]);
+        assert_eq!(
+            g.account_verdict(Role::User, "u", "m", "o", Some("c"))
+                .source,
+            VerdictSource::Offering
+        );
+
+        // A deny reports the resource that denied it.
+        let g = grants(&[("user", "u", "offering", "o", "deny")]);
+        assert_eq!(
+            g.account_verdict(Role::User, "u", "m", "o", Some("c")),
+            Verdict {
+                allowed: false,
+                source: VerdictSource::Offering,
+            }
+        );
+
+        // With no matching row the role default decides.
+        let empty = Grants::default();
+        assert_eq!(
+            empty.account_verdict(Role::Admin, "u", "m", "o", Some("c")),
+            Verdict {
+                allowed: true,
+                source: VerdictSource::RoleDefault,
+            }
+        );
+        assert_eq!(
+            empty.account_verdict(Role::User, "u", "m", "o", Some("c")),
+            Verdict {
+                allowed: false,
+                source: VerdictSource::RoleDefault,
+            }
         );
     }
 

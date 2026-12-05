@@ -668,66 +668,92 @@ impl FromRequestParts<AppState> for DataPlaneAuth {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let rid = request_id(&parts.headers);
-
-        if let Some(presented) = bearer_token(&parts.headers) {
-            let key =
-                crate::api_keys::authenticate(&state.pool, &presented, &state.key_usage_stamps)
-                    .await
-                    .map_err(|e| e.into_api_error(rid.clone()))?;
-            // RPM is charged per request at authentication; TPM waits for
-            // the token estimate inside the chat pipeline.
-            if let Err(wait) = state.key_limiter.charge_rpm(
-                &key.key_id,
-                key.rate_limit_rpm,
-                std::time::Instant::now(),
-            ) {
-                return Err(ApiError::custom(
-                    axum::http::StatusCode::TOO_MANY_REQUESTS,
-                    "rate_limited",
-                    "the API key's request rate limit is exhausted",
-                )
-                .with_retry_after(wait.as_secs())
-                .with_request_id(rid));
-            }
-            return Ok(Self(DataPlaneCaller {
-                user_id: key.user_id.clone(),
-                role: key.role,
-                api_key: Some(key),
-            }));
-        }
-
-        // Unprotected mode (no users, setup skipped): the data plane behaves
-        // like the admin plane and trusts the local operator.
-        if state.setup.mode() == crate::setup::Mode::Unprotected {
-            return Ok(Self(DataPlaneCaller {
-                user_id: LOCAL_OPERATOR_ID.to_string(),
-                role: Role::Admin,
-                api_key: None,
-            }));
-        }
-
-        let token = session_cookie_value(&parts.headers)
-            .ok_or_else(|| ApiError::unauthorized().with_request_id(rid.clone()))?;
-        let session = load_session(&state.pool, &token, &state.session_activity)
-            .await
-            .map_err(|e| ApiError::internal("resolving session", e).with_request_id(rid.clone()))?
-            .ok_or_else(|| ApiError::unauthorized().with_request_id(rid.clone()))?;
-        // Forced rotation comes first: "change it before anything else".
-        // Otherwise the dashboard keeps its M3 behaviour: only admin sessions
-        // use `/v1` directly; everyone else authenticates with an API key.
-        if session.must_change_password {
-            return Err(password_change_required(rid));
-        }
-        if !session.role.is_admin() {
-            return Err(ApiError::forbidden().with_request_id(rid));
-        }
-        Ok(Self(DataPlaneCaller {
-            user_id: session.user_id,
-            role: session.role,
-            api_key: None,
-        }))
+        data_plane_caller(parts, state, false).await.map(Self)
     }
+}
+
+/// The same authentication as [`DataPlaneAuth`], but a **non-admin session**
+/// is accepted too. `GET /v1/models` is a read-only discovery call that the
+/// console shows to every account; the listing itself is still filtered by the
+/// caller's grants. The chat data plane keeps [`DataPlaneAuth`].
+pub struct ModelsAuth(pub DataPlaneCaller);
+
+impl FromRequestParts<AppState> for ModelsAuth {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        data_plane_caller(parts, state, true).await.map(Self)
+    }
+}
+
+/// Resolves a data-plane caller. `allow_user_session` widens only the session
+/// branch; API keys and the unprotected local operator are identical.
+async fn data_plane_caller(
+    parts: &mut Parts,
+    state: &AppState,
+    allow_user_session: bool,
+) -> Result<DataPlaneCaller, ApiError> {
+    let rid = request_id(&parts.headers);
+
+    if let Some(presented) = bearer_token(&parts.headers) {
+        let key = crate::api_keys::authenticate(&state.pool, &presented, &state.key_usage_stamps)
+            .await
+            .map_err(|e| e.into_api_error(rid.clone()))?;
+        // RPM is charged per request at authentication; TPM waits for
+        // the token estimate inside the chat pipeline.
+        if let Err(wait) =
+            state
+                .key_limiter
+                .charge_rpm(&key.key_id, key.rate_limit_rpm, std::time::Instant::now())
+        {
+            return Err(ApiError::custom(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "the API key's request rate limit is exhausted",
+            )
+            .with_retry_after(wait.as_secs())
+            .with_request_id(rid));
+        }
+        return Ok(DataPlaneCaller {
+            user_id: key.user_id.clone(),
+            role: key.role,
+            api_key: Some(key),
+        });
+    }
+
+    // Unprotected mode (no users, setup skipped): the data plane behaves
+    // like the admin plane and trusts the local operator.
+    if state.setup.mode() == crate::setup::Mode::Unprotected {
+        return Ok(DataPlaneCaller {
+            user_id: LOCAL_OPERATOR_ID.to_string(),
+            role: Role::Admin,
+            api_key: None,
+        });
+    }
+
+    let token = session_cookie_value(&parts.headers)
+        .ok_or_else(|| ApiError::unauthorized().with_request_id(rid.clone()))?;
+    let session = load_session(&state.pool, &token, &state.session_activity)
+        .await
+        .map_err(|e| ApiError::internal("resolving session", e).with_request_id(rid.clone()))?
+        .ok_or_else(|| ApiError::unauthorized().with_request_id(rid.clone()))?;
+    // Forced rotation comes first: "change it before anything else".
+    // Otherwise the chat data plane keeps its M3 behaviour: only admin
+    // sessions use it directly; everyone else authenticates with an API key.
+    if session.must_change_password {
+        return Err(password_change_required(rid));
+    }
+    if !session.role.is_admin() && !allow_user_session {
+        return Err(ApiError::forbidden().with_request_id(rid));
+    }
+    Ok(DataPlaneCaller {
+        user_id: session.user_id,
+        role: session.role,
+        api_key: None,
+    })
 }
 
 /// The user id of the synthetic local operator, and of the real placeholder

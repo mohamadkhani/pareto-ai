@@ -1,5 +1,6 @@
 /**
- * Thin typed wrapper over `fetch` for the admin API (`/api/*`).
+ * Thin typed wrapper over `fetch` for the admin API (`/api/*`) and read-only
+ * data-plane endpoints such as `/v1/models`.
  *
  * Every call sends the session cookie (`credentials: 'include'`), state-changing
  * calls carry the CSRF token in `X-CSRF-Token`, and failures are surfaced as

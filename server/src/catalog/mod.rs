@@ -1713,7 +1713,6 @@ pub async fn apply_sync_price(
 /// A joined row of one enabled offering with its model and price.
 #[derive(Debug, sqlx::FromRow)]
 struct V1Row {
-    model_id: String,
     offering_id: String,
     upstream_model_id: String,
     context_override: Option<i64>,
@@ -1733,24 +1732,24 @@ struct V1Row {
     currency: Option<String>,
 }
 
-/// One advertised model along with the row ids access control evaluates
-/// ([`crate::access`]): the route filters entries and answers the inner
-/// [`V1Model`].
+/// One raw offering row with its [`V1Model`]. The caller-facing list
+/// ([`crate::listing::list_for`]) filters these by access and merges routes
+/// that share an id.
 #[derive(Debug)]
 pub struct V1ModelEntry {
     pub model: V1Model,
-    pub model_id: String,
     pub offering_id: String,
 }
 
-/// The enabled offerings as advertised by `GET /v1/models`: one entry per
-/// enabled offering of an enabled provider and an enabled model that the sync
-/// has not marked removed (`route_removed_at IS NULL`), with
-/// effective (override-aware) limits and the offering's price row. Unknown
-/// prices stay null.
+/// Every enabled offering of an enabled provider and an enabled model that the
+/// sync has not marked removed (`route_removed_at IS NULL`), with effective
+/// (override-aware) limits and the offering's price row. Unknown prices stay
+/// null. This is the catalog half of the listing; access, aggregate
+/// superseding, and the one-entry-per-id merge happen in
+/// [`crate::listing::list_for`] (D73).
 pub async fn list_v1_models(pool: &sqlx::SqlitePool) -> Result<Vec<V1ModelEntry>, CatalogError> {
     let rows = sqlx::query_as::<_, V1Row>(
-        "SELECT o.model_id, o.id AS offering_id, o.upstream_model_id, o.context_override, \
+        "SELECT o.id AS offering_id, o.upstream_model_id, o.context_override, \
                 o.max_output_override, m.canonical_name, m.modalities_input, m.modalities_output, \
                 m.context_length, m.max_output_tokens, m.capabilities_json, \
                 p.input_per_m, p.output_per_m, p.cache_read_per_m, p.cache_write_per_m, \
@@ -1776,7 +1775,6 @@ pub async fn list_v1_models(pool: &sqlx::SqlitePool) -> Result<Vec<V1ModelEntry>
             // stated anything leaves this `None`, which is "unknown".
             model.reasoning = reasoning.remove(&row.offering_id);
             V1ModelEntry {
-                model_id: row.model_id.clone(),
                 offering_id: row.offering_id.clone(),
                 model,
             }

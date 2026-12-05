@@ -3,8 +3,8 @@
 //!
 //! Every mutation is admin-only (`RequireAdmin`), CSRF-protected by the
 //! `/api` guard, and audited inside the mutation's transaction (`model.*`,
-//! `offering.*`, `price.override`). `/v1/models` needs an admin session until
-//! M4 introduces API keys.
+//! `offering.*`, `price.override`). `/v1/models` accepts an API key or a
+//! session cookie of any role (D73); the listing is filtered by grants.
 
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -17,7 +17,7 @@ use crate::auth::{ClientIp, RequireAdmin};
 use crate::catalog::{
     self, Actor, ModelInput, ModelPatch, ModelView, ModelsOverview, OfferingCapabilitiesInput,
     OfferingCapabilitiesView, OfferingInput, OfferingPatch, OfferingView, OverviewQuery,
-    PriceInput, PriceView, V1Model, V1ModelList,
+    PriceInput, PriceView, V1ModelList,
 };
 use crate::error::{self, ApiError, ErrorBody};
 use crate::routes::bad_body;
@@ -457,90 +457,40 @@ pub async fn override_price(
 // GET /v1/models
 // ---------------------------------------------------------------------------
 
-/// Lists the enabled offerings in OpenAI-compatible shape: one entry per
-/// enabled offering of an enabled provider and an enabled model, with effective
-/// limits (offering overrides win) and prices in USD per 1M tokens. Unknown
-/// price components are null — never 0. Enabled combos are appended as
-/// `combo:<name>` entries (review m4 — discoverable) with `context_length` set
-/// to the minimum effective context over their eligible members (D63) and null
-/// max-output and price (those vary per member). A combo is shown when at least
-/// one of its candidate offerings is allowed for the caller — explicit members
-/// for a members pool, any catalog offering for a whole-catalog pool (D35).
-/// Auth: an API key (any account) or an admin session.
+/// Lists the models the caller can actually use, in OpenAI-compatible shape.
+///
+/// One visibility rule decides the list (D73): the same serving predicate,
+/// aggregate-superseding rule, and credential-aware grant filter the request
+/// path applies. Effective limits are override-aware; unknown price components
+/// are null — never 0. Several routes of one callable id are merged into one
+/// entry. Enabled combos join as `combo:<name>` entries (review m4 —
+/// discoverable) with `context_length` set to the minimum effective context
+/// over their eligible members (D63), null max-output and price, and the same
+/// credential-aware visibility as plain models.
+///
+/// Auth: an API key (any account) or a session cookie (any role). A non-admin
+/// session may read this listing so the console can show an account the ids it
+/// can send; the chat data plane still requires an API key (admin sessions
+/// excepted).
 #[utoipa::path(
     get,
     path = "/v1/models",
     tag = "catalog",
     responses(
-        (status = 200, description = "enabled offerings", body = V1ModelList),
-        (status = 401, description = "not authenticated", body = ErrorBody),
-        (status = 403, description = "cookie session is not an admin (API-key callers pass)", body = ErrorBody)
+        (status = 200, description = "models the caller may use", body = V1ModelList),
+        (status = 401, description = "not authenticated", body = ErrorBody)
     )
 )]
 pub async fn v1_models(
     State(state): State<AppState>,
-    crate::auth::DataPlaneAuth(caller): crate::auth::DataPlaneAuth,
+    crate::auth::ModelsAuth(caller): crate::auth::ModelsAuth,
     headers: HeaderMap,
 ) -> Result<Json<V1ModelList>, ApiError> {
     let rid = error::request_id(&headers);
-    let entries = catalog::list_v1_models(&state.pool)
-        .await
-        .map_err(|e| e.into_api_error(rid.clone()))?;
-    // Access control (decision D9): the listing shows only the models the
-    // caller may use through at least one enabled offering. Credentials are
-    // not evaluated here — the chat pipeline checks them per request. A combo
-    // is shown when at least one candidate offering is allowed: its explicit
-    // members for a members pool, or any catalog offering for a whole-catalog
-    // pool (D35 — that pool has no member list to check).
     let api_key_id = caller.api_key.as_ref().map(|key| key.key_id.as_str());
-    let grants = crate::access::Grants::load(&state.pool, &caller.user_id, api_key_id)
+    let data = crate::listing::list_for(&state, caller.role, &caller.user_id, api_key_id)
         .await
-        .map_err(|e| ApiError::internal("loading grants", e).with_request_id(rid.clone()))?;
-    let mut data: Vec<V1Model> = Vec::new();
-    for entry in entries {
-        if grants.allows(
-            caller.role,
-            &caller.user_id,
-            api_key_id,
-            &entry.model_id,
-            &entry.offering_id,
-            None,
-        ) {
-            data.push(entry.model);
-        }
-    }
-    let app_state = state.clone();
-    let combos = crate::combos::list_v1_entries_with(&state.pool, move |combo| {
-        let state = app_state.clone();
-        Box::pin(async move {
-            crate::chat::combo_effective_members(&state, combo)
-                .await
-                .ok()
-        })
-            as std::pin::Pin<
-                Box<dyn std::future::Future<Output = Option<Vec<(String, String)>>> + Send>,
-            >
-    })
-    .await
-    .map_err(|e| e.into_api_error(rid.clone()))?;
-    for combo in combos {
-        // `members` already holds exactly the offerings the router would choose
-        // from, so any usable one makes the combo usable. With none,
-        // advertising it would show a model that always fails.
-        let shown = combo.members.iter().any(|(model_id, offering_id)| {
-            grants.allows(
-                caller.role,
-                &caller.user_id,
-                api_key_id,
-                model_id,
-                offering_id,
-                None,
-            )
-        });
-        if shown {
-            data.push(combo.model);
-        }
-    }
+        .map_err(|e| e.into_api_error(rid))?;
     Ok(Json(V1ModelList { data }))
 }
 
@@ -1550,6 +1500,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn routes_of_one_model_share_a_single_v1_models_entry() {
+        let app = TestApp::new().await;
+        app.create_user("admin@example.com", Role::Admin, true)
+            .await;
+        let router = app.router();
+        let (cookie, csrf) = test_support::login(&router, "admin@example.com").await;
+        let (provider_id, model_id) = provider_and_model(&router, &cookie, &csrf).await;
+        let aggregate =
+            create_offering(&router, &cookie, &csrf, &provider_id, &model_id, "brain-1").await;
+
+        // Two pinned routes of the same upstream id (D71), each with its own
+        // context override. The aggregate they supersede is still in the
+        // catalog but must not be advertised.
+        sqlx::query(
+            "UPDATE offerings SET route = 'route-a', context_override = 64000 WHERE id = ?",
+        )
+        .bind(&aggregate)
+        .execute(&app.state.pool)
+        .await
+        .expect("route a");
+        let route_b = crate::ulid::new_id();
+        sqlx::query(
+            "INSERT INTO offerings \
+               (id, provider_id, model_id, upstream_model_id, route, routing_json, \
+                context_override, enabled, created_at, updated_at) \
+             VALUES (?, ?, ?, 'brain-1', 'route-b', '{}', 128000, 1, ?, ?)",
+        )
+        .bind(&route_b)
+        .bind(&provider_id)
+        .bind(&model_id)
+        .bind("2026-01-01T00:00:02.000Z")
+        .bind("2026-01-01T00:00:02.000Z")
+        .execute(&app.state.pool)
+        .await
+        .expect("route b");
+
+        let listing = send(
+            router.clone(),
+            api_request(Method::GET, "/v1/models", None, Some(&cookie), None),
+        )
+        .await;
+        assert_eq!(listing.status, StatusCode::OK, "{}", listing.body);
+        let data = listing.body["data"].as_array().expect("data");
+        assert_eq!(data.len(), 1, "one entry per callable id: {}", listing.body);
+        assert_eq!(data[0]["id"], "brain-1");
+        assert_eq!(
+            data[0]["context_length"], 128000,
+            "the widest route the caller may be sent to"
+        );
+    }
+
+    #[tokio::test]
     async fn a_model_disabled_for_all_providers_stays_out_of_v1_models_after_a_new_offering() {
         let app = TestApp::new().await;
         app.create_user("admin@example.com", Role::Admin, true)
@@ -1603,6 +1605,26 @@ mod tests {
         .await;
         assert_eq!(second.status, StatusCode::CREATED, "{}", second.body);
         let second_provider = second.body["id"].as_str().expect("provider id").to_string();
+        // A provider without a credential cannot serve, and the listing now
+        // reflects that; give this one a credential so the assertion is about
+        // the model switch, not about a missing secret.
+        let second_credential = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                &format!("/api/providers/{second_provider}/credentials"),
+                Some(json!({ "label": "primary", "secret": "sk-live-second" })),
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(
+            second_credential.status,
+            StatusCode::CREATED,
+            "{}",
+            second_credential.body
+        );
         create_offering(
             &router,
             &cookie,
@@ -1654,7 +1676,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v1_models_gives_null_prices_for_unpriced_offerings_and_needs_an_admin() {
+    async fn v1_models_gives_null_prices_for_unpriced_offerings_and_serves_user_sessions() {
         let app = TestApp::new().await;
         app.create_user("admin@example.com", Role::Admin, true)
             .await;
@@ -1671,13 +1693,21 @@ mod tests {
         .await;
         assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
 
+        // A non-admin session may read the discovery listing (the console
+        // shows it), but the account has no grants, so it sees nothing. The
+        // chat data plane still needs an API key for that account.
         let (user_cookie, _) = test_support::login(&router, "user@example.com").await;
         let non_admin = send(
             router.clone(),
             api_request(Method::GET, "/v1/models", None, Some(&user_cookie), None),
         )
         .await;
-        assert_eq!(non_admin.status, StatusCode::FORBIDDEN);
+        assert_eq!(non_admin.status, StatusCode::OK, "{}", non_admin.body);
+        assert_eq!(
+            non_admin.body["data"].as_array().expect("data").len(),
+            0,
+            "a user session sees the same grant-filtered list"
+        );
 
         let listing = send(
             router.clone(),

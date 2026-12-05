@@ -49,10 +49,11 @@ models(id TEXT PK, canonical_name TEXT NOT NULL UNIQUE, family TEXT,
 
 offerings(id TEXT PK, provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
           model_id TEXT NOT NULL REFERENCES models(id) ON DELETE CASCADE,
-          upstream_model_id TEXT NOT NULL, context_override INTEGER, max_output_override INTEGER,
+          upstream_model_id TEXT NOT NULL, route TEXT NOT NULL DEFAULT '', routing_json TEXT,
+          route_removed_at TEXT, context_override INTEGER, max_output_override INTEGER,
           enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)), headers_json TEXT,
           created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-          UNIQUE(provider_id, upstream_model_id))
+          UNIQUE(provider_id, upstream_model_id, route))
 
 prices(id TEXT PK, offering_id TEXT NOT NULL REFERENCES offerings(id) ON DELETE CASCADE,
           input_per_m REAL, output_per_m REAL, cache_read_per_m REAL, cache_write_per_m REAL,
@@ -93,7 +94,7 @@ prices(id TEXT PK, offering_id TEXT NOT NULL REFERENCES offerings(id) ON DELETE 
 | `PUT /api/offerings/{id}/price` | manual price override (`source='manual'`, `updated_by`) |
 | `GET/PUT /api/offerings/{id}/capabilities` | what the offering can do (D67): the merged claim, and the operator's `manual` source. `PUT {"reasoning": null}` clears the manual claim |
 | `POST /api/sync/openrouter`, `GET /api/sync/openrouter/status` | start a background sync (`202` + run id; `409` while one is in flight) / read `running`, `running_since`, and the last run, which the console polls until it settles |
-| `GET /v1/models` | `{data: [{id, name, context_length, max_output_tokens, modalities, price, reasoning}]}` for enabled offerings (admin session until M4). `reasoning` is `null` when unknown, else `{supported, efforts?, default_effort?}` derived from **the offering's own capability claims** (`offering_capabilities`, D67): the provider's declaration, an operator's `PUT /api/offerings/{id}/capabilities`, and what real traffic observed; a `combo:<name>` entry reports only the modalities and reasoning every eligible member shares |
+| `GET /v1/models` | `{data: [{id, name, context_length, max_output_tokens, modalities, price, reasoning}]}` for the callable ids the caller can use (D73): an API key or a session cookie of any role. The request path accepts the same id as `model` — `upstream_model_id`, the internal `models.id`, or `canonical_name` case-insensitively — and the listing advertises `upstream_model_id`, merged to one entry per id. `reasoning` is `null` when unknown, else `{supported, efforts?, default_effort?}` derived from **the offering's own capability claims** (`offering_capabilities`, D67): the provider's declaration, an operator's `PUT /api/offerings/{id}/capabilities`, and what real traffic observed; a `combo:<name>` entry reports only the modalities and reasoning every eligible member shares |
 
 Errors use the standard shape. `#[utoipa::path]` on every handler.
 
