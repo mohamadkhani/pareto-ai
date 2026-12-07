@@ -20,7 +20,12 @@ import type {
   AccessMapModel,
 } from '../access/access-map.types';
 import { GrantsService } from '../grants/grants.service';
-import type { GrantMode, GrantResourceType, GrantView } from '../grants/grants.types';
+import {
+  PAIR_SEPARATOR,
+  type GrantMode,
+  type GrantResourceType,
+  type GrantView,
+} from '../grants/grants.types';
 import { KeysService } from '../keys/keys.service';
 import type { ApiKeyView, CreatedKey } from '../keys/keys.types';
 import { MoneyService } from '../money/money.service';
@@ -296,6 +301,9 @@ export class UserDrawer implements OnInit {
           value: credential.id,
           label: `${this.providerName(credential.provider_id)} · ${credential.label}`,
         }));
+      case 'pair':
+        // Pair grants are edited on the Access page, not this quick form.
+        return [];
     }
   });
 
@@ -788,6 +796,14 @@ export class UserDrawer implements OnInit {
           this.credentials().find((credential) => credential.id === grant.resource_id)?.label ??
           grant.resource_id
         );
+      case 'pair': {
+        const [modelId, credentialId] = grant.resource_id.split(PAIR_SEPARATOR);
+        const model =
+          this.grantModels().find((item) => item.id === modelId)?.canonical_name ?? modelId;
+        const credential =
+          this.credentials().find((item) => item.id === credentialId)?.label ?? credentialId;
+        return `${model} · ${credential}`;
+      }
     }
   }
 

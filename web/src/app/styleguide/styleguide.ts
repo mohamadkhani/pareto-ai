@@ -150,6 +150,13 @@ export class Styleguide {
     { value: 'free', label: 'Free only' },
     { value: 'paid', label: 'Paid only' },
   ];
+  /** The access tri-state used by the grants matrix. */
+  protected readonly accessTriad = signal('unset');
+  protected readonly accessTriadOptions: readonly SegmentedOption[] = [
+    { value: 'allow', label: 'Allow' },
+    { value: 'deny', label: 'Deny' },
+    { value: 'unset', label: 'Unset' },
+  ];
   protected readonly tab = signal('one');
   protected readonly lightDialog = signal(false);
   protected readonly darkDialog = signal(false);

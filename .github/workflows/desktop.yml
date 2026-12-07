@@ -143,11 +143,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --release \
-            --manifest-path server/Cargo.toml \
+          cargo build --locked --release -p pareto-gateway \
             --target "${{ matrix.target }}"
           mkdir -p desktop/binaries
-          cp "server/target/${{ matrix.target }}/release/gateway${{ matrix.ext }}" \
+          cp "target/${{ matrix.target }}/release/gateway${{ matrix.ext }}" \
              "desktop/binaries/pareto-gateway-${{ matrix.target }}${{ matrix.ext }}"
 
       # Tauri looks for `pareto-gateway-universal-apple-darwin` and lipos it into
@@ -158,14 +157,13 @@ jobs:
         run: |
           set -euo pipefail
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --locked --release \
-              --manifest-path server/Cargo.toml \
+            cargo build --locked --release -p pareto-gateway \
               --target "$target"
           done
           mkdir -p desktop/binaries
           lipo -create \
-            server/target/aarch64-apple-darwin/release/gateway \
-            server/target/x86_64-apple-darwin/release/gateway \
+            target/aarch64-apple-darwin/release/gateway \
+            target/x86_64-apple-darwin/release/gateway \
             -output desktop/binaries/pareto-gateway-universal-apple-darwin
           lipo -info desktop/binaries/pareto-gateway-universal-apple-darwin
 

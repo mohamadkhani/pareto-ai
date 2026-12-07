@@ -1,14 +1,8 @@
 import { signal } from '@angular/core';
 import { type ComponentFixture, TestBed } from '@angular/core/testing';
-import {
-  FetchMock,
-  errorResponse,
-  jsonResponse,
-  noContentResponse,
-} from '../../testing/fetch-mock';
+import { FetchMock, jsonResponse, noContentResponse } from '../../testing/fetch-mock';
 import { AuthService, type User } from '../auth/auth.service';
-import type { Model } from '../catalog/catalog.types';
-import type { ApiKeyView } from '../keys/keys.types';
+import type { Credential, Model, Offering, Provider } from '../catalog/catalog.types';
 import type { UserView } from '../users/users.types';
 import type { GrantView } from './grants.types';
 import { Grants } from './grants';
@@ -59,6 +53,70 @@ function modelFixture(overrides: Partial<Model> = {}): Model {
   };
 }
 
+function providerFixture(overrides: Partial<Provider> = {}): Provider {
+  return {
+    id: 'p1',
+    name: 'OpenAI',
+    kind: 'openai_compatible',
+    base_url: 'https://api.openai.com/v1',
+    enabled: true,
+    preset: null,
+    last_discovery_at: null,
+    last_discovery_created: null,
+    last_discovery_unchanged: null,
+    connectors: [],
+    created_at: '2026-01-01T00:00:00.000Z',
+    updated_at: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function credentialFixture(overrides: Partial<Credential> = {}): Credential {
+  return {
+    id: 'c1',
+    provider_id: 'p1',
+    label: 'Primary',
+    has_secret: true,
+    secret_masked: '••••',
+    header_names: [],
+    max_concurrency: null,
+    balance_usd: null,
+    balance_source: 'manual',
+    balance_updated_at: null,
+    balance_updated_by: null,
+    balance_low_threshold: null,
+    balance_available: null,
+    balance_currency: null,
+    balance_error: null,
+    balance_fetched_at: null,
+    balance_gate: 'warn',
+    status: 'unknown',
+    last_tested_at: null,
+    cooldown_until: null,
+    created_at: '2026-01-01T00:00:00.000Z',
+    updated_at: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function offeringFixture(overrides: Partial<Offering> = {}): Offering {
+  return {
+    id: 'o1',
+    provider_id: 'p1',
+    model_id: 'm1',
+    upstream_model_id: 'gpt-5',
+    context_override: null,
+    max_output_override: null,
+    enabled: true,
+    route: '',
+    route_removed_at: null,
+    header_names: [],
+    created_at: '2026-01-01T00:00:00.000Z',
+    updated_at: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
 function grantFixture(overrides: Partial<GrantView> = {}): GrantView {
   return {
     id: 'g1',
@@ -73,55 +131,20 @@ function grantFixture(overrides: Partial<GrantView> = {}): GrantView {
   };
 }
 
-function keyFixture(overrides: Partial<ApiKeyView> = {}): ApiKeyView {
-  return {
-    id: 'k1',
-    user_id: 'u2',
-    name: 'Laptop',
-    prefix: 'pk_live_ab12',
-    scopes: null,
-    expires_at: null,
-    revoked_at: null,
-    last_used_at: null,
-    rate_limit_rpm: null,
-    rate_limit_tpm: null,
-    created_at: '2026-01-01T00:00:00.000Z',
-    updated_at: '2026-01-01T00:00:00.000Z',
-    ...overrides,
-  };
-}
-
-/** Queues the five GETs `reload()` issues: grants, users, models, offerings, providers. */
-function queueLoad(
-  fetchMock: FetchMock,
-  grants: GrantView[] = [],
-  users: UserView[] = [userFixture()],
-  models: Model[] = [modelFixture()],
-): void {
+/** Queues the five catalog reads; the sixth response is the subject's grants. */
+function queueCatalog(fetchMock: FetchMock, grants: GrantView[] = []): void {
+  fetchMock.respond(jsonResponse(200, [userFixture()]));
+  fetchMock.respond(jsonResponse(200, [modelFixture()]));
+  fetchMock.respond(jsonResponse(200, [offeringFixture()]));
+  fetchMock.respond(jsonResponse(200, [providerFixture()]));
+  fetchMock.respond(jsonResponse(200, [credentialFixture()]));
   fetchMock.respond(jsonResponse(200, grants));
-  fetchMock.respond(jsonResponse(200, users));
-  fetchMock.respond(jsonResponse(200, models));
-  fetchMock.respond(jsonResponse(200, []));
-  fetchMock.respond(jsonResponse(200, []));
 }
 
-function selectInto(root: HTMLElement, selector: string, value: string): void {
-  const select = root.querySelector(selector);
-  if (!(select instanceof HTMLSelectElement)) {
-    throw new Error(`no select matching ${selector}`);
-  }
-  select.value = value;
-  select.dispatchEvent(new Event('change'));
-}
-
-/**
- * Picks a combobox option by its visible label: focuses the trigger, types the
- * label to filter, then clicks the matching `[role="option"]`.
- */
-function comboboxInto(root: HTMLElement, selector: string, label: string): void {
-  const input = root.querySelector<HTMLInputElement>(`${selector}`);
+function pickSubject(root: HTMLElement, label: string): void {
+  const input = root.querySelector<HTMLInputElement>('#access-subject');
   if (!(input instanceof HTMLInputElement)) {
-    throw new Error(`no combobox input matching ${selector}`);
+    throw new Error('no subject combobox');
   }
   input.dispatchEvent(new FocusEvent('focus'));
   input.value = label;
@@ -129,28 +152,20 @@ function comboboxInto(root: HTMLElement, selector: string, label: string): void 
   const option = Array.from(root.querySelectorAll<HTMLElement>('[role="option"]')).find(
     (candidate) => candidate.textContent?.trim() === label,
   );
-  if (!option) {
-    throw new Error(`no combobox option labelled ${label}`);
+  if (option === undefined) {
+    throw new Error(`no subject option ${label}`);
   }
   option.dispatchEvent(new MouseEvent('click', { bubbles: true }));
 }
 
-function submit(root: HTMLElement): void {
-  const form = root.querySelector('form');
-  if (!(form instanceof HTMLFormElement)) {
-    throw new Error('no form on the page');
-  }
-  form.dispatchEvent(new Event('submit'));
-}
-
-function buttonByText(scope: ParentNode, text: string): HTMLButtonElement {
+function clickSegment(scope: ParentNode, label: string): void {
   const button = Array.from(scope.querySelectorAll('button')).find(
-    (candidate) => candidate.textContent?.trim() === text,
+    (candidate) => candidate.textContent?.trim() === label,
   );
   if (button === undefined) {
-    throw new Error(`no button labelled ${text}`);
+    throw new Error(`no segment ${label}`);
   }
-  return button;
+  button.click();
 }
 
 describe('Grants', () => {
@@ -185,139 +200,128 @@ describe('Grants', () => {
     expect(fetchMock.requests).toHaveLength(0);
   });
 
-  it('explains how a key inherits its owner (D59)', async () => {
-    const fixture = await create('user');
-    const text = (fixture.nativeElement as HTMLElement).textContent ?? '';
-
-    // The page hint is the only place the console explains the inheritance
-    // rule; it must stay in step with the access decision (D59).
-    expect(text).toContain("inherits its owner's access");
-    expect(text).toContain("The first grant on a user's key replaces that inheritance");
-    expect(text).toContain('only deny rows narrow it');
-  });
-
-  it('validates the subject and resource pickers before calling the API', async () => {
-    queueLoad(fetchMock);
+  it('loads the catalog, then the subject grants after a pick', async () => {
+    queueCatalog(fetchMock, [grantFixture()]);
     const fixture = await create();
     const root = fixture.nativeElement as HTMLElement;
-
-    buttonByText(root, 'New grant').click();
-    fixture.detectChanges();
-    submit(root);
-    await fixture.whenStable();
-    fixture.detectChanges();
 
     expect(fetchMock.requests).toHaveLength(5);
-    expect(root.textContent).toContain('Choose an account.');
-    expect(root.textContent).toContain('Choose a resource.');
-  });
+    expect(root.textContent).toContain('Choose a subject');
 
-  it('creates a grant with the picked subject, resource, and mode', async () => {
-    queueLoad(fetchMock);
-    fetchMock.respond(jsonResponse(201, grantFixture({ mode: 'deny' })));
-    queueLoad(fetchMock, [grantFixture({ mode: 'deny' })]);
-    const fixture = await create();
-    const root = fixture.nativeElement as HTMLElement;
-
-    buttonByText(root, 'New grant').click();
-    fixture.detectChanges();
-
-    // The resource picker offers friendly model names in its filtered list.
-    const resourceInput = root.querySelector<HTMLInputElement>('#grant-resource');
-    resourceInput?.dispatchEvent(new FocusEvent('focus'));
-    fixture.detectChanges();
-    const resourceList = resourceInput?.closest('ui-combobox')?.querySelector('ul[role="listbox"]');
-    expect(resourceList?.textContent ?? '').toContain('openai/gpt-5');
-
-    comboboxInto(root, '#grant-subject', 'user@example.com');
-    comboboxInto(root, '#grant-resource', 'openai/gpt-5');
-    selectInto(root, '#grant-mode', 'deny');
-    submit(root);
+    pickSubject(root, 'user@example.com');
     await fixture.whenStable();
     fixture.detectChanges();
 
-    const call = fetchMock.requests[5];
-    expect(call.method).toBe('POST');
-    expect(call.url).toBe('/api/grants');
-    expect(call.headers.get('X-CSRF-Token')).toBe('csrf-1');
-    expect(call.body).toEqual({
+    expect(fetchMock.requests).toHaveLength(6);
+    expect(fetchMock.requests[5].url).toBe('/api/grants?subject_type=user&subject_id=u2');
+    expect(root.textContent).toContain('openai/gpt-5');
+  });
+
+  it('creates a model allow row when a row is set to Allow', async () => {
+    queueCatalog(fetchMock);
+    fetchMock.respond(jsonResponse(201, grantFixture({ mode: 'allow' })));
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    pickSubject(root, 'user@example.com');
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const row = root.querySelector<HTMLElement>('tbody tr');
+    if (row === null) {
+      throw new Error('no model row');
+    }
+    clickSegment(row, 'Allow');
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const post = fetchMock.requests.find((request) => request.method === 'POST');
+    expect(post?.url).toBe('/api/grants');
+    expect(post?.headers.get('X-CSRF-Token')).toBe('csrf-1');
+    expect(post?.body).toEqual({
       subject_type: 'user',
       subject_id: 'u2',
       resource_type: 'model',
       resource_id: 'm1',
-      mode: 'deny',
+      mode: 'allow',
     });
-    expect(root.textContent).toContain('user@example.com');
-    expect(root.textContent).toContain('openai/gpt-5');
-    expect(root.textContent).toContain('deny');
   });
 
-  it('surfaces a 409 duplicate clearly and keeps the form open', async () => {
-    queueLoad(fetchMock);
-    fetchMock.respond(
-      errorResponse(409, 'conflict', 'a grant for this subject and resource already exists'),
-    );
-    const fixture = await create();
-    const root = fixture.nativeElement as HTMLElement;
-
-    buttonByText(root, 'New grant').click();
-    fixture.detectChanges();
-    comboboxInto(root, '#grant-subject', 'user@example.com');
-    comboboxInto(root, '#grant-resource', 'openai/gpt-5');
-    submit(root);
-    await fixture.whenStable();
-    fixture.detectChanges();
-
-    expect(root.querySelector('.ui-banner.tone-danger')?.textContent ?? '').toContain(
-      'Duplicate grant',
-    );
-    expect(root.querySelector('form')).not.toBeNull();
-  });
-
-  it('deletes a grant only after confirmation', async () => {
-    queueLoad(fetchMock, [grantFixture()]);
+  it('deletes a row when the cell is set back to Unset', async () => {
+    queueCatalog(fetchMock, [grantFixture({ mode: 'allow' })]);
     fetchMock.respond(noContentResponse());
-    queueLoad(fetchMock);
     const fixture = await create();
     const root = fixture.nativeElement as HTMLElement;
 
-    buttonByText(root, 'Delete').click();
-    fixture.detectChanges();
-    expect(fetchMock.requests).toHaveLength(5);
-
-    buttonByText(root, 'Confirm delete').click();
+    pickSubject(root, 'user@example.com');
     await fixture.whenStable();
     fixture.detectChanges();
 
-    expect(fetchMock.requests[5].method).toBe('DELETE');
-    expect(fetchMock.requests[5].url).toBe('/api/grants/g1');
-    expect(root.textContent).toContain('No grants yet');
+    const row = root.querySelector<HTMLElement>('tbody tr');
+    if (row === null) {
+      throw new Error('no model row');
+    }
+    clickSegment(row, 'Unset');
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const remove = fetchMock.requests.find((request) => request.method === 'DELETE');
+    expect(remove?.url).toBe('/api/grants/g1');
   });
 
-  it('resolves an API-key subject to its name, prefix, and owner', async () => {
-    queueLoad(
-      fetchMock,
-      [grantFixture({ subject_type: 'api_key', subject_id: 'k1' })],
-      [userFixture()],
+  it('creates a pair row for one model under one credential', async () => {
+    queueCatalog(fetchMock);
+    fetchMock.respond(
+      jsonResponse(201, grantFixture({ resource_type: 'pair', resource_id: 'm1\u001fc1' })),
     );
-    fetchMock.respond(jsonResponse(200, [keyFixture()]));
     const fixture = await create();
     const root = fixture.nativeElement as HTMLElement;
 
-    expect(root.textContent).toContain('Laptop (pk_live_ab12) · user@example.com');
-    expect(root.textContent).not.toContain('api_key k1');
+    pickSubject(root, 'user@example.com');
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const credentialsTab = Array.from(
+      root.querySelectorAll<HTMLElement>('button[role="tab"]'),
+    ).find((candidate) => candidate.textContent?.trim() === 'Credentials');
+    credentialsTab?.click();
+    fixture.detectChanges();
+
+    const expand = root.querySelector<HTMLButtonElement>('.expand');
+    expand?.click();
+    fixture.detectChanges();
+
+    const pairRow = root.querySelector<HTMLElement>('.pair-row');
+    expect(pairRow?.textContent).toContain('openai/gpt-5');
+    if (pairRow === null) {
+      throw new Error('no pair row');
+    }
+    clickSegment(pairRow, 'Allow');
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const post = fetchMock.requests.find((request) => request.method === 'POST');
+    expect(post?.body).toEqual({
+      subject_type: 'user',
+      subject_id: 'u2',
+      resource_type: 'pair',
+      resource_id: 'm1\u001fc1',
+      mode: 'allow',
+    });
   });
 
-  it('degrades to a readable placeholder when the key was deleted', async () => {
-    queueLoad(
-      fetchMock,
-      [grantFixture({ subject_type: 'api_key', subject_id: 'k-deleted-1234' })],
-      [userFixture()],
-    );
-    fetchMock.respond(jsonResponse(200, []));
+  it('marks a specific row that a master deny shadows', async () => {
+    queueCatalog(fetchMock, [
+      grantFixture({ id: 'g0', resource_type: 'model', resource_id: '*', mode: 'deny' }),
+      grantFixture({ id: 'g1', resource_type: 'model', resource_id: 'm1', mode: 'allow' }),
+    ]);
     const fixture = await create();
     const root = fixture.nativeElement as HTMLElement;
 
-    expect(root.textContent).toContain('deleted key k-delete…');
+    pickSubject(root, 'user@example.com');
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(root.textContent).toContain('“All models” is Deny');
   });
 });

@@ -53,10 +53,9 @@ pareto-ai/
   PLAN.md
   README.md
   docs/research/          research log (dated, sourced)
-  server/                 Rust binary
-    src/
-    migrations/
-    Cargo.toml
+  crates/
+    pareto-core/          Rust library: catalog, routing, chat, adapters, pricing
+    pareto-gateway/       Rust binary: routes, auth, startup, migrations
   web/                    Angular app (static build embedded in the binary)
 ```
 
@@ -77,7 +76,7 @@ pareto-ai/
 
 Tasks:
 
-1. `server/` cargo crate with axum, tokio, tower-http, tracing, sqlx (SQLite).
+1. `crates/pareto-gateway` cargo crate (workspace member) with axum, tokio, tower-http, tracing, sqlx (SQLite).
 2. Config from env: `GATEWAY_LISTEN`, `GATEWAY_DATA_DIR`, `GATEWAY_MASTER_KEY`,
    `GATEWAY_TIMEZONE`, `RUST_LOG`.
 3. Migrations directory wired through `sqlx::migrate!`; migration 001 creates

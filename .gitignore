@@ -1,4 +1,5 @@
 # Rust
+/target/
 /server/target/
 
 # Runtime data (never commit databases or credentials)

@@ -1,0 +1,39 @@
+[package]
+name = "pareto-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Exposes the engine test seams (`upstream::stub`, the measurement helpers,
+# and the logged opener) to a host's own test suite. Never enabled in a
+# release build.
+test-support = []
+
+[dependencies]
+anyhow = "1.0.104"
+async-trait = "0.1"
+axum = "0.8.9"
+base64 = "0.22.1"
+bytes = "1.12.1"
+chrono = { version = "0.4.45", features = ["serde"] }
+chrono-tz = "0.10.4"
+futures-util = "0.3.34"
+# Statement-level SQL logging (`db::open_pool_logged`); also a sqlx
+# transitive dep.
+log = "0.4"
+rand = "0.9"
+reqwest = { version = "0.13.5", features = ["json", "stream"] }
+ring = "0.17.14"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10"
+sqlx = { version = "0.8.6", features = ["runtime-tokio-rustls", "sqlite", "migrate", "chrono"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-stream = "0.1.18"
+tracing = { version = "0.1.44", features = ["attributes"] }
+utoipa = { version = "5.5.0", features = ["axum_extras"] }
+zeroize = "1.9"
+

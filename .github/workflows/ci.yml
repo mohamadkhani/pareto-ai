@@ -170,7 +170,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: server
+          workspaces: .
 
       # The embedded-UI feature compiles web/dist into the binary; restores it
       # instead of paying for a second Angular build.
@@ -182,18 +182,15 @@ jobs:
 
       - name: Check formatting
         if: needs.changes.outputs.code == 'true'
-        working-directory: server
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: Clippy
         if: needs.changes.outputs.code == 'true'
-        working-directory: server
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Tests
         if: needs.changes.outputs.code == 'true'
-        working-directory: server
-        run: cargo test --locked
+        run: cargo test --locked --workspace
 
   # Builds the shippable server binaries for each platform. Nothing is
   # cross-compiled: the Windows binary comes from windows-latest, the same
@@ -223,7 +220,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: server
+          workspaces: .
 
       # Same flow as the rust job: `build.rs` needs
       # web/dist/web/browser/index.html at compile time for the embedded UI.
@@ -262,14 +259,14 @@ jobs:
         shell: bash
         run: test -f web/dist/web/browser/index.html
 
-      - name: Read the version from server/Cargo.toml
+      - name: Read the version from crates/pareto-gateway/Cargo.toml
         id: version
         shell: bash
         run: |
           set -euo pipefail
-          raw="$(sed -n '1,10s/^version = "\(.*\)"/\1/p' server/Cargo.toml | head -n1)"
+          raw="$(sed -n '1,10s/^version = "\(.*\)"/\1/p' crates/pareto-gateway/Cargo.toml | head -n1)"
           if [ -z "$raw" ]; then
-            echo "could not read the package version from server/Cargo.toml" >&2
+            echo "could not read the package version from crates/pareto-gateway/Cargo.toml" >&2
             exit 1
           fi
           echo "version=${raw#v}" >> "$GITHUB_OUTPUT"
@@ -277,25 +274,23 @@ jobs:
       # Both feature sets write `target/<triple>/release/gateway[.exe]`, so each
       # binary is copied to dist/bin before the next build can overwrite it.
       - name: Build the gateway with the embedded UI
-        working-directory: server
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --release --target "${{ matrix.target }}"
-          mkdir -p ../dist/bin
+          cargo build --locked --release -p pareto-gateway --target "${{ matrix.target }}"
+          mkdir -p dist/bin
           cp "target/${{ matrix.target }}/release/gateway${{ matrix.ext }}" \
-             "../dist/bin/pareto-gateway${{ matrix.ext }}"
+             "dist/bin/pareto-gateway${{ matrix.ext }}"
 
       - name: Build the api-only gateway
-        working-directory: server
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --release --no-default-features \
+          cargo build --locked --release -p pareto-gateway --no-default-features \
             --target "${{ matrix.target }}"
-          mkdir -p ../dist/bin
+          mkdir -p dist/bin
           cp "target/${{ matrix.target }}/release/gateway${{ matrix.ext }}" \
-             "../dist/bin/pareto-gateway-api${{ matrix.ext }}"
+             "dist/bin/pareto-gateway-api${{ matrix.ext }}"
 
       # Layout inside the archive: the two binaries plus LICENSE, README.md and
       # the systemd daemon files (also consumed by the AUR pareto-ai-bin

@@ -41,6 +41,16 @@
   box-shadow: var(--shadow-md)
 .combobox-list[hidden]
   display: none
+/*
+ * While open, the popup is pinned to the viewport by `combobox.ts` so a
+ * dialog body's `overflow: auto` cannot clip it. The inline top/left/width
+ * win over these values; the class keeps the popup out of the flow and drops
+ * the UA popover-style margin.
+ */
+.combobox-list.is-floating
+  position: fixed
+  inset: auto
+  margin: 0
 .combobox-option
   padding: var(--space-2) var(--space-3)
   border-radius: var(--radius-sm)

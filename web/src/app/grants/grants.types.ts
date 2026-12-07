@@ -11,11 +11,25 @@
 /** Who a grant applies to. */
 export type GrantSubjectType = 'user' | 'api_key';
 
-/** What a grant covers. */
-export type GrantResourceType = 'model' | 'offering' | 'credential';
+/** What a grant covers. `pair` is one (model, credential) cell. */
+export type GrantResourceType = 'model' | 'offering' | 'credential' | 'pair';
 
 /** `deny` beats `allow` in the effective access matrix. */
 export type GrantMode = 'allow' | 'deny';
+
+/** One editable cell: a mode, or `unset` for "no row" (inherit/default). */
+export type GrantTriad = GrantMode | 'unset';
+
+/**
+ * Separator inside a `pair` row's `resource_id`. U+001F never appears in a ULID,
+ * so `<model_id>` + separator + `<credential_id>` is unambiguous.
+ */
+export const PAIR_SEPARATOR = '\u001f';
+
+/** The `resource_id` the API stores for one model + credential cell. */
+export function pairResourceId(modelId: string, credentialId: string): string {
+  return `${modelId}${PAIR_SEPARATOR}${credentialId}`;
+}
 
 /** One grant as the API returns it. */
 export interface GrantView {

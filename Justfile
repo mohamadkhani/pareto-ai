@@ -1,7 +1,8 @@
 # pareto-ai — task runner. Run `just` to list recipes.
 #
-# Dependencies are pinned in server/Cargo.lock and present in the local cargo
-# cache, so every cargo command runs with --offline (reproducible, no network).
+# Dependencies are pinned in the workspace Cargo.lock and present in the local
+# cargo cache, so every cargo command runs with --offline (reproducible, no
+# network).
 # crates.io is reachable again, so a new dependency needs one online
 # `cargo add`; drop --offline only for that.
 # JavaScript tooling is pnpm (user preference, docs/research/11-user-preferences.md).
@@ -15,19 +16,19 @@ default:
 
 # format the backend code
 fmt:
-    cd server && cargo fmt
+    cargo fmt --all
 
 # check formatting without writing
 fmt-check:
-    cd server && cargo fmt --check
+    cargo fmt --all --check
 
 # lint with clippy; warnings are errors
 lint:
-    cd server && cargo clippy --offline --all-targets -- -D warnings
+    cargo clippy --offline --all-targets -- -D warnings
 
 # run the backend tests
 test:
-    cd server && cargo test --offline
+    cargo test --offline
 
 # run both halves for development: gateway on 127.0.0.1:8081 (./data, first-run
 # setup wizard, master key generated on first start) plus the Angular dev server
@@ -77,7 +78,7 @@ dev *args:
     trap stop EXIT
     trap 'exit 130' INT TERM
 
-    ( cd server && exec cargo run --offline {{args}} ) &
+    ( exec cargo run --offline -p pareto-gateway {{args}} ) &
     api=$!
     pids+=("$api")
 
@@ -104,21 +105,21 @@ dev *args:
     fi
     exit "$status"
 
-# reset a dev password in server/data (pass an email if there are several)
+# reset a dev password in ./data (pass an email if there are several)
 # Prompts twice for the new password: `just reset-password admin@example.com`
 # The command embeds no UI, so it also builds on a checkout without web/dist.
 reset-password email="":
-    cd server && cargo run --offline --no-default-features -- reset-password {{ if email != "" { "--email " + quote(email) } else { "" } }}
+    cargo run --offline -p pareto-gateway --no-default-features -- reset-password {{ if email != "" { "--email " + quote(email) } else { "" } }}
 
 # api-only binary, no embedded UI
 build-api:
-    cd server && cargo build --release --offline --no-default-features
+    cargo build --release --offline -p pareto-gateway --no-default-features
 
 # production binary with the Angular UI embedded (single artifact)
 build: ui-build
-    cd server && cargo build --release --offline
-    upx ./server/target/release/gateway
-    @ls -la server/target/release/gateway
+    cargo build --release --offline -p pareto-gateway
+    upx ./target/release/gateway
+    @ls -la ./target/release/gateway
 
 # ── Angular frontend (pnpm) ─────────────────────────────────────────────────
 
@@ -157,13 +158,12 @@ desktop-setup:
 desktop-sidecar: ui-build
     #!/usr/bin/env bash
     set -euo pipefail
-    cd server
-    cargo build --release --offline
+    cargo build --release --offline -p pareto-gateway
     triple="$(rustc -vV | sed -n 's/^host: //p')"
     ext=""
     case "$triple" in *windows*) ext=".exe" ;; esac
-    mkdir -p ../desktop/binaries
-    cp "target/release/gateway${ext}" "../desktop/binaries/pareto-gateway-${triple}${ext}"
+    mkdir -p desktop/binaries
+    cp "target/release/gateway${ext}" "desktop/binaries/pareto-gateway-${triple}${ext}"
     echo "sidecar: desktop/binaries/pareto-gateway-${triple}${ext}"
 
 # run the desktop shell against a locally built gateway
@@ -190,13 +190,13 @@ check: fmt-check lint test build-api ui-check
 ui-check: ui-build ui-test ui-fmt
 
 # M3 acceptance: memory stays flat under 200 concurrent streaming requests.
-# Runs the ignored in-process load test (server/src/load_test.rs) against the
-# stub upstream: two waves of 200 streams, sampling /proc/self RSS and fds
-# before/during/after and asserting bounded growth and no fd leaks. Linux
-# only. Runtime ~10 s on this machine (two ~4 s waves; the debug test binary
-# is reused from `just test`, a cold compile adds a couple of minutes).
+# Runs the ignored in-process load test (crates/pareto-core/src/load_test.rs)
+# against the stub upstream: two waves of 200 streams, sampling /proc/self RSS
+# and fds before/during/after and asserting bounded growth and no fd leaks.
+# Linux only. Runtime ~10 s on this machine (two ~4 s waves; the debug test
+# binary is reused from `just test`, a cold compile adds a couple of minutes).
 load-test:
-    cd server && cargo test --offline load_test -- --ignored --test-threads=1 --nocapture
+    cargo test --offline -p pareto-core load_test -- --ignored --test-threads=1 --nocapture
 
 # what a release would run: the full gate, then the production binary
 verify: check build
@@ -212,10 +212,10 @@ live-smoke:
 # `just bench` runs the whole probe; `just bench wal_growth_under_sustained_writes`
 # runs the WAL-growth probe alone.
 bench filter="perf_bench" *args:
-    cd server && cargo test --offline --release {{filter}} -- --ignored --nocapture --test-threads=1 {{args}}
+    cargo test --offline --release -p pareto-core {{filter}} -- --ignored --nocapture --test-threads=1 {{args}}
 
 # ── Housekeeping ────────────────────────────────────────────────────────────
 
 # remove build outputs and local runtime data
 clean:
-    rm -rf server/target web/dist web/.angular data
+    rm -rf target web/dist web/.angular data

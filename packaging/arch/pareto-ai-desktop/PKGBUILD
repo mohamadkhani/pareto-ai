@@ -42,7 +42,7 @@ build() {
 
   # The gateway server, then the Tauri shell around it. They are separate
   # crates with their own lockfiles, so each builds into its own target dir.
-  cargo build --locked --release --manifest-path server/Cargo.toml
+  cargo build --locked --release --manifest-path Cargo.toml -p pareto-gateway
   cargo build --locked --release --manifest-path desktop/Cargo.toml
 }
 
@@ -54,7 +54,7 @@ package() {
 
   # The shell finds the sidecar in ../lib/pareto-desktop/ next to /usr/bin
   # (see sidecar_path() in desktop/src/main.rs).
-  install -Dm755 server/target/release/gateway \
+  install -Dm755 target/release/gateway \
     "$pkgdir/usr/lib/pareto-desktop/pareto-gateway"
   # ...and the same binary is on PATH, so the gateway can also run headless.
   ln -s ../lib/pareto-desktop/pareto-gateway "$pkgdir/usr/bin/pareto-gateway"

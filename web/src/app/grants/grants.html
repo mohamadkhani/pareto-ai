@@ -1,189 +1,199 @@
 <div class="grants">
   <header class="page-head">
-    <h1>Access grants</h1>
+    <h1>Access</h1>
     <p class="hint">
-      Who may use which models, offerings, and credentials. A <code>deny</code> beats an
-      <code>allow</code>; a <code>user</code> role without any grant is denied, an admin is allowed
-      by default. An API key with no grants of its own inherits its owner's access and never exceeds
-      the account. The first grant on a user's key replaces that inheritance with an explicit scope:
-      the key keeps only what its own grants allow, so a key with only <code>deny</code> rows is
-      denied everything. An admin's key is already allowed, so only <code>deny</code> rows narrow
-      it.
+      One subject at a time, two axes. A <code>deny</code> anywhere wins. Otherwise a model is
+      usable when the model axis allows it and the credential axis allows it, or when the model +
+      credential cell has its own <code>allow</code>. <code>Unset</code> removes the row and falls
+      back to the broader rule. An API key with no grants of its own inherits its owner; the first
+      grant on a key turns it into an explicit scope that can only narrow the account.
     </p>
   </header>
 
   @if (forbidden()) {
-    <ui-empty title="Forbidden" description="Access grants are restricted to administrators." />
+    <ui-empty title="Forbidden" description="Access is restricted to administrators." />
   } @else {
-    @if (actionError() && !showForm()) {
+    <div class="subject-bar">
+      <ui-field label="Subject kind" [controlId]="'access-subject-type'">
+        <ui-select
+          [id]="'access-subject-type'"
+          [value]="subjectType()"
+          (valueChange)="onSubjectTypeChange($event)"
+        >
+          <option value="user">user</option>
+          <option value="api_key">api key</option>
+        </ui-select>
+      </ui-field>
+
+      @if (subjectType() === 'api_key') {
+        <ui-field label="Key owner" [controlId]="'access-key-owner'">
+          <ui-combobox
+            [id]="'access-key-owner'"
+            [value]="keyOwnerId()"
+            placeholder="Choose an account…"
+            [options]="ownerOptions()"
+            (valueChange)="onKeyOwnerChange($event)"
+          />
+        </ui-field>
+      }
+
+      <ui-field label="Subject" [controlId]="'access-subject'">
+        <ui-combobox
+          [id]="'access-subject'"
+          [value]="subjectId()"
+          [placeholder]="subjectType() === 'user' ? 'Choose an account…' : 'Choose an API key…'"
+          [options]="subjectOptions()"
+          (valueChange)="onSubjectChange($event)"
+        />
+      </ui-field>
+
+      <div class="subject-actions">
+        <ui-button [disabled]="loading()" (clicked)="reload()">Refresh</ui-button>
+      </div>
+    </div>
+
+    @if (actionError()) {
       <ui-banner tone="danger" actionLabel="Dismiss" (actioned)="actionError.set(null)">
         {{ actionError() }}
       </ui-banner>
     }
-
-    <div class="toolbar">
-      <ui-button variant="primary" (clicked)="openForm()">New grant</ui-button>
-      <span class="spacer"></span>
-      <ui-button [disabled]="loading()" (clicked)="reload()">Refresh</ui-button>
-    </div>
-
-    @if (showForm()) {
-      <ui-dialog [open]="true" title="New grant" (closed)="closeForm()">
-        @if (actionError()) {
-          <ui-banner tone="danger">{{ actionError() }}</ui-banner>
-        }
-        <form [formGroup]="form" (ngSubmit)="save()" novalidate>
-          <div class="form-grid">
-            <ui-field label="Subject kind" [controlId]="'grant-subject-type'">
-              <ui-select
-                [id]="'grant-subject-type'"
-                formControlName="subject_type"
-                (valueChange)="onSubjectTypeChange()"
-              >
-                <option value="user">user</option>
-                <option value="api_key">api key</option>
-              </ui-select>
-            </ui-field>
-            @if (form.controls.subject_type.value === 'api_key') {
-              <ui-field label="Key owner" [controlId]="'grant-key-owner'">
-                <ui-combobox
-                  [id]="'grant-key-owner'"
-                  formControlName="key_owner_id"
-                  placeholder="Choose an account…"
-                  [options]="ownerOptions()"
-                  (valueChange)="onKeyOwnerChange()"
-                />
-              </ui-field>
-            }
-            <ui-field
-              [label]="form.controls.subject_type.value === 'user' ? 'Account' : 'API key'"
-              [controlId]="'grant-subject'"
-              [error]="showError('subject_id') ? fieldError('subject_id') : ''"
-            >
-              <ui-combobox
-                [id]="'grant-subject'"
-                formControlName="subject_id"
-                [placeholder]="
-                  form.controls.subject_type.value === 'user'
-                    ? 'Choose an account…'
-                    : 'Choose an API key…'
-                "
-                [options]="subjectOptions()"
-              />
-            </ui-field>
-            <ui-field label="Resource kind" [controlId]="'grant-resource-type'">
-              <ui-select
-                [id]="'grant-resource-type'"
-                formControlName="resource_type"
-                (valueChange)="onResourceTypeChange()"
-              >
-                <option value="model">model</option>
-                <option value="offering">offering</option>
-                <option value="credential">credential</option>
-              </ui-select>
-            </ui-field>
-            <ui-field
-              label="Resource"
-              [controlId]="'grant-resource'"
-              [error]="showError('resource_id') ? fieldError('resource_id') : ''"
-            >
-              <ui-combobox
-                [id]="'grant-resource'"
-                formControlName="resource_id"
-                placeholder="Choose a resource…"
-                [options]="resourceOptions()"
-              />
-            </ui-field>
-            <ui-field label="Mode" [controlId]="'grant-mode'">
-              <ui-select [id]="'grant-mode'" formControlName="mode">
-                <option value="allow">allow</option>
-                <option value="deny">deny</option>
-              </ui-select>
-            </ui-field>
-          </div>
-        </form>
-        <div ui-dialog-actions>
-          <ui-button (clicked)="closeForm()">Cancel</ui-button>
-          <ui-button variant="primary" [loading]="saving()" (clicked)="save()">
-            Create grant
-          </ui-button>
-        </div>
-      </ui-dialog>
-    }
-
-    @if (deleteTarget(); as target) {
-      <ui-dialog [open]="true" title="Delete grant" (closed)="closeDelete()">
-        <p>
-          Delete the {{ target.mode }} grant on <code>{{ resourceLabel(target) }}</code>? Access is
-          re-evaluated on the next request.
-        </p>
-        <div ui-dialog-actions>
-          <ui-button (clicked)="closeDelete()">Cancel</ui-button>
-          <ui-button
-            variant="danger"
-            [loading]="deletingId() === target.id"
-            (clicked)="confirmDelete()"
-          >
-            Confirm delete
-          </ui-button>
-        </div>
-      </ui-dialog>
-    }
-
     @if (loadError()) {
       <ui-banner tone="danger" actionLabel="Try again" (actioned)="reload()">
         {{ loadError() }}
       </ui-banner>
-    } @else if (loading() && grants().length === 0) {
-      <p class="empty-note">Loading…</p>
-    } @else if (grants().length === 0) {
+    }
+
+    @if (subjectId() === '') {
       <ui-empty
-        title="No grants yet"
-        description="Without a grant, a non-admin account is denied every model, offering, and credential."
-      >
-        <span ui-empty-action>
-          <ui-button size="sm" variant="primary" (clicked)="openForm()">New grant</ui-button>
-        </span>
-      </ui-empty>
+        title="Choose a subject"
+        description="Pick an account or an API key to edit its model and credential access."
+      />
     } @else {
-      <ui-table [sticky]="true">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Subject</th>
-              <th scope="col">Resource</th>
-              <th scope="col">Mode</th>
-              <th scope="col">Created</th>
-              <th scope="col"><span class="visually-hidden">Actions</span></th>
-            </tr>
-          </thead>
-          <tbody>
-            @for (grant of grants(); track grant.id) {
-              <tr>
-                <td>
-                  {{ subjectLabel(grant) }}
-                  <ui-badge tone="neutral">{{ grant.subject_type }}</ui-badge>
-                </td>
-                <td>
-                  {{ resourceLabel(grant) }}
-                  <ui-badge tone="neutral">{{ grant.resource_type }}</ui-badge>
-                </td>
-                <td>
-                  <ui-badge [tone]="grant.mode === 'allow' ? 'success' : 'danger'">{{
-                    grant.mode
-                  }}</ui-badge>
-                </td>
-                <td>{{ formatTime(grant.created_at) }}</td>
-                <td class="actions">
-                  <ui-button size="sm" variant="danger" (clicked)="openDelete(grant)">
-                    Delete
-                  </ui-button>
-                </td>
-              </tr>
+      <div class="subject-summary">
+        <strong>{{ selectedSubjectLabel() }}</strong>
+        <span class="subject-kind">{{ subjectType() }}</span>
+      </div>
+
+      <ui-tabs [tabs]="tabs" [selected]="activeTab()" (selectedChange)="activeTab.set($event)">
+        @if (activeTab() === 'models') {
+          <section class="axis" aria-label="Models">
+            <div class="master-row">
+              <div class="master-label">
+                <strong>All models</strong>
+                <span class="note">The model default; new models are included.</span>
+              </div>
+              <ui-segmented
+                [options]="triadOptions"
+                [value]="modelMaster()"
+                [disabled]="isBusy('model:*')"
+                (valueChange)="setModelMaster($event)"
+              />
+            </div>
+
+            @if (grantsLoading()) {
+              <p class="empty-note">Loading access…</p>
+            } @else {
+              <ui-table [sticky]="true">
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Model</th>
+                      <th scope="col">Access</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    @for (model of models(); track model.id) {
+                      <tr>
+                        <td>{{ model.canonical_name }}</td>
+                        <td class="triad-cell">
+                          <ui-segmented
+                            [options]="triadOptions"
+                            [value]="triadForModel(model.id)"
+                            [disabled]="isBusy('model:' + model.id)"
+                            (valueChange)="setModel(model.id, $event)"
+                          />
+                          @if (modelNote(model.id)) {
+                            <span class="note">{{ modelNote(model.id) }}</span>
+                          }
+                        </td>
+                      </tr>
+                    }
+                  </tbody>
+                </table>
+              </ui-table>
             }
-          </tbody>
-        </table>
-      </ui-table>
+          </section>
+        } @else {
+          <section class="axis" aria-label="Credentials">
+            <div class="master-row">
+              <div class="master-label">
+                <strong>All credentials</strong>
+                <span class="note">The credential default; new credentials are included.</span>
+              </div>
+              <ui-segmented
+                [options]="triadOptions"
+                [value]="credentialMaster()"
+                [disabled]="isBusy('credential:*')"
+                (valueChange)="setCredentialMaster($event)"
+              />
+            </div>
+
+            @if (grantsLoading()) {
+              <p class="empty-note">Loading access…</p>
+            } @else {
+              @for (credential of credentials(); track credential.id) {
+                <div class="credential-row">
+                  <div class="credential-head">
+                    <button
+                      type="button"
+                      class="expand"
+                      [attr.aria-expanded]="isExpanded(credential.id)"
+                      (click)="toggleExpanded(credential.id)"
+                    >
+                      <span class="chevron" [class.is-open]="isExpanded(credential.id)"></span>
+                      <span
+                        >{{ providerName(credential.provider_id) }} · {{ credential.label }}</span
+                      >
+                    </button>
+                    <ui-segmented
+                      [options]="triadOptions"
+                      [value]="triadForCredential(credential.id)"
+                      [disabled]="isBusy('credential:' + credential.id)"
+                      (valueChange)="setCredential(credential.id, $event)"
+                    />
+                    @if (credentialNote(credential.id)) {
+                      <span class="note">{{ credentialNote(credential.id) }}</span>
+                    }
+                  </div>
+
+                  @if (isExpanded(credential.id)) {
+                    <div class="credential-models">
+                      @for (model of modelsForCredential(credential.id); track model.id) {
+                        <div class="pair-row">
+                          <span>{{ model.canonical_name }}</span>
+                          <ui-segmented
+                            [options]="triadOptions"
+                            [value]="triadForPair(model.id, credential.id)"
+                            [disabled]="isPairBusy(model.id, credential.id)"
+                            (valueChange)="setPair(model.id, credential.id, $event)"
+                          />
+                          @if (pairNote(model.id, credential.id)) {
+                            <span class="note">{{ pairNote(model.id, credential.id) }}</span>
+                          }
+                        </div>
+                      } @empty {
+                        <p class="empty-note">No models routed through this provider.</p>
+                      }
+                    </div>
+                  }
+                </div>
+              } @empty {
+                <p class="empty-note">No credentials yet.</p>
+              }
+            }
+          </section>
+        }
+      </ui-tabs>
     }
   }
 </div>

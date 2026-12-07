@@ -16,7 +16,7 @@ not pass it is not done. Branching, PRs and releases are described in
   `pnpm run build`, `pnpm test`. If a scaffold resets `packageManager` to npm,
   change it back in `web/package.json`.
 - The Angular build lands in `web/dist/web/browser/` and is embedded into the
-  binary (`server/src/static_files.rs`). The build fails without it; use
+  binary (`crates/pareto-core/src/static_files.rs`). The build fails without it; use
   `--no-default-features` for an api-only binary.
 - **The task runner is `just`** (see `Justfile`): `just check` is the gate
   (Rust fmt/clippy/tests, api-only build, UI build/tests/formatting),
@@ -28,7 +28,7 @@ not pass it is not done. Branching, PRs and releases are described in
 
 ## Code
 
-### Rust (`server/`)
+### Rust (`crates/`)
 
 - `cargo fmt` before finishing; `cargo clippy --all-targets -- -D warnings`
   must be clean; every module that holds state or logic has tests.
@@ -43,7 +43,7 @@ not pass it is not done. Branching, PRs and releases are described in
   plaintext. Credentials are encrypted (AEAD) or hashed (Argon2id for passwords,
   SHA-256 for session/API-key tokens).
 
-### SQL (`server/migrations/`)
+### SQL (`crates/pareto-gateway/migrations/`)
 
 - Numbered `000N_name.sql`, forward-only, no edits to an applied migration —
   add a new one instead.

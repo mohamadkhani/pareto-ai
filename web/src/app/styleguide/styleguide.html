@@ -331,6 +331,12 @@
             [disabled]="true"
           />
         </ui-field>
+        <ui-field
+          label="Access triad"
+          hint="Allow, Deny, or Unset; Unset removes the row and falls back to the broader rule."
+        >
+          <ui-segmented [options]="accessTriadOptions" [(value)]="accessTriad" />
+        </ui-field>
       </div>
     </section>
 

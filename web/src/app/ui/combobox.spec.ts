@@ -74,6 +74,26 @@ describe('UiCombobox', () => {
     expect(list(root).querySelectorAll('[role="option"]')).toHaveLength(3);
   });
 
+  it('floats the listbox out of a clipped scroll container', async () => {
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+    const input = trigger(root);
+    const options = list(root);
+
+    input.dispatchEvent(new FocusEvent('focus'));
+    fixture.detectChanges();
+
+    expect(options.classList).toContain('is-floating');
+    expect(options.style.position).toBe('fixed');
+    expect(options.style.left).not.toBe('');
+
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    fixture.detectChanges();
+
+    expect(options.classList).not.toContain('is-floating');
+    expect(options.style.position).toBe('');
+  });
+
   it('filters options by label and by searchText', async () => {
     const fixture = await create();
     const root = fixture.nativeElement as HTMLElement;

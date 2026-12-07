@@ -5,10 +5,21 @@ front of several providers, with price/speed/quality-driven model selection,
 fallback, per-user budgets, and admin oversight. The goals are speed, low
 resource use, and stability — not feature breadth.
 
-- Backend: Rust (axum + SQLite/WAL), single binary.
-- Frontend: Angular, built to static assets and served by the backend.
+- Backend: Rust (axum + SQLite/WAL), one Cargo workspace.
+- Frontend: Angular, built to static assets and served by the gateway.
 - Plan: [`PLAN.md`](PLAN.md).
 - Research log: [`docs/research/`](docs/research/README.md).
+
+## Workspace
+
+```text
+crates/pareto-core/      # engine: catalog, routing, upstream, chat, usage, pricing, events
+crates/pareto-gateway/   # HTTP host: routes, auth, access, admin, TLS, startup
+```
+
+`pareto-core` owns the SQLite schema. The gateway applies `0001`–`0032`,
+`1001`+ and `5001`+; liria applies `1001`+ and its own `2001`+ range. The full
+gate applies with `just check`.
 
 ## Requirements
 
@@ -32,7 +43,7 @@ That starts two processes:
 
 Use `http://localhost:4200` while working on the console. Ctrl-C stops both
 processes. `just dev --release` and other arguments go to `cargo run`. For a
-backend-only run use `cd server && cargo run`.
+backend-only run use `cargo run -p pareto-gateway`.
 
 On the first visit the console opens the **setup wizard**: create the first
 administrator, or choose "Skip for now — local only" to run without a password
@@ -42,7 +53,7 @@ Serving the production binary is the same:
 
 ```bash
 just build
-./server/target/release/gateway
+./target/release/gateway
 curl http://127.0.0.1:8081/health
 ```
 
@@ -81,10 +92,10 @@ Password resets are an admin action (D2), so there is no email flow. If the last
 admin has forgotten the password, reset it on the host that holds the database:
 
 ```bash
-./server/target/release/gateway reset-password --email admin@example.com
+./target/release/gateway reset-password --email admin@example.com
 # when the database has exactly one real account, the email can be omitted
 # (the local-operator placeholder does not count):
-./server/target/release/gateway reset-password --data-dir /srv/pareto/data
+./target/release/gateway reset-password --data-dir /srv/pareto/data
 ```
 
 The command prompts for the new password twice (`stdin` provides one line when
@@ -158,7 +169,7 @@ own certificate (decision D54). Point the domain's DNS at the host, open ports
 GATEWAY_LISTEN=0.0.0.0:8081 \
 GATEWAY_PUBLIC_DOMAIN=gateway.example.com \
 GATEWAY_ACME_EMAIL=you@example.com \
-./server/target/release/gateway
+./target/release/gateway
 ```
 
 What happens, in order:
@@ -214,7 +225,7 @@ pnpm start
 ## Production build
 
 ```bash
-just build             # one binary: server/target/release/gateway
+just build             # one binary: target/release/gateway
 just build-api         # api-only binary (no embedded UI)
 ```
 
@@ -242,7 +253,7 @@ file extension falls back to `index.html` so Angular routes survive a reload.
 
 CI (`.github/workflows/ci.yml`, the `gateway` job) builds and uploads both
 server binaries for Linux and Windows. The version in the names comes from
-`server/Cargo.toml`:
+`crates/pareto-gateway/Cargo.toml`:
 
 | Artifact | Contents |
 | --- | --- |
@@ -300,7 +311,7 @@ build is the syntax check. See [`web/README.md`](web/README.md).
 ## Dependencies and the cargo cache
 
 `crates.io` is reachable again (2026-11-17), so `cargo add` works normally.
-Every recipe still passes `--offline` because `server/Cargo.lock` plus the local
+Every recipe still passes `--offline` because `Cargo.lock` plus the local
 cache is enough to build, which keeps the gate reproducible and network-free.
 Add a dependency with one online `cargo add`, commit the updated lockfile, and
 the offline gate keeps working.

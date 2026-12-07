@@ -3,6 +3,7 @@ import {
   Component,
   ElementRef,
   computed,
+  effect,
   forwardRef,
   inject,
   input,
@@ -71,6 +72,7 @@ export class UiCombobox implements ControlValueAccessor {
   private onTouched: () => void = () => undefined;
 
   private readonly inputRef = viewChild<ElementRef<HTMLInputElement>>('inputEl');
+  private readonly listRef = viewChild<ElementRef<HTMLUListElement>>('listEl');
 
   protected readonly listId = `ui-combobox-list-${++nextComboboxId}`;
   protected readonly open = signal(false);
@@ -114,6 +116,81 @@ export class UiCombobox implements ControlValueAccessor {
   protected readonly displayValue = computed(() =>
     this.open() ? this.query() : this.selectedLabel(),
   );
+
+  constructor() {
+    // A dialog body is a scroll container (`overflow: auto`), so an absolutely
+    // positioned listbox is clipped and scrolls away near the bottom edge.
+    // While open, pin the popup to the viewport with `fixed` coordinates taken
+    // from the trigger; scroll and resize re-anchor it.
+    effect((onCleanup) => {
+      const list = this.listRef()?.nativeElement;
+      const input = this.inputRef()?.nativeElement;
+      if (list === undefined || input === undefined) {
+        return;
+      }
+      if (!this.open()) {
+        this.resetPopup(list);
+        return;
+      }
+      this.positionPopup(list, input);
+      const reposition = (): void => this.positionPopup(list, input);
+      window.addEventListener('scroll', reposition, true);
+      window.addEventListener('resize', reposition);
+      onCleanup(() => {
+        window.removeEventListener('scroll', reposition, true);
+        window.removeEventListener('resize', reposition);
+      });
+    });
+  }
+
+  /**
+   * Pins the listbox to the trigger's viewport rect, flipping above when the
+   * space below cannot hold it. Fixed positioning escapes the scroll
+   * container's `overflow` clipping instead of being cut off inside it.
+   */
+  private positionPopup(list: HTMLUListElement, input: HTMLInputElement): void {
+    const rect = input.getBoundingClientRect();
+    const rootFontSize = parseFloat(getComputedStyle(document.documentElement).fontSize);
+    const rem = Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16;
+    const maxHeight = 15 * rem;
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const spaceAbove = rect.top;
+    const openUp = spaceBelow < maxHeight && spaceAbove > spaceBelow;
+
+    list.classList.add('is-floating');
+    list.style.position = 'fixed';
+    list.style.margin = '0';
+    list.style.inset = 'auto';
+    list.style.left = `${rect.left}px`;
+    list.style.width = `${rect.width}px`;
+    if (openUp) {
+      list.style.top = 'auto';
+      list.style.bottom = `${window.innerHeight - rect.top + 4}px`;
+      list.style.maxHeight = `${Math.max(4 * rem, Math.min(maxHeight, spaceAbove - 8))}px`;
+    } else {
+      list.style.top = `${rect.bottom + 4}px`;
+      list.style.bottom = 'auto';
+      list.style.maxHeight = `${Math.max(4 * rem, Math.min(maxHeight, spaceBelow - 8))}px`;
+    }
+  }
+
+  /** Drops the inline positioning so the closed list flows as before. */
+  private resetPopup(list: HTMLUListElement): void {
+    list.classList.remove('is-floating');
+    for (const property of [
+      'position',
+      'margin',
+      'inset',
+      'top',
+      'right',
+      'bottom',
+      'left',
+      'width',
+      'max-height',
+    ]) {
+      list.style.removeProperty(property);
+    }
+  }
 
   writeValue(value: unknown): void {
     const next = value === null || value === undefined ? '' : String(value);

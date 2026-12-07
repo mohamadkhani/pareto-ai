@@ -1,0 +1,16 @@
+[workspace]
+members = ["crates/pareto-core", "crates/pareto-gateway"]
+# The Tauri desktop shell has its own Cargo.lock and downloads its crates on
+# first use; it is deliberately not a workspace member.
+exclude = ["desktop"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.3"
+edition = "2024"
+license = "MIT"
+
+# Production builds: smaller binary, no debug symbols in the artifact.
+[profile.release]
+lto = "thin"
+strip = true
