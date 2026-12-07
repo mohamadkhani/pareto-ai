@@ -52,11 +52,6 @@
       </div>
     </div>
 
-    @if (actionError()) {
-      <ui-banner tone="danger" actionLabel="Dismiss" (actioned)="actionError.set(null)">
-        {{ actionError() }}
-      </ui-banner>
-    }
     @if (loadError()) {
       <ui-banner tone="danger" actionLabel="Try again" (actioned)="reload()">
         {{ loadError() }}
@@ -74,126 +69,7 @@
         <span class="subject-kind">{{ subjectType() }}</span>
       </div>
 
-      <ui-tabs [tabs]="tabs" [selected]="activeTab()" (selectedChange)="activeTab.set($event)">
-        @if (activeTab() === 'models') {
-          <section class="axis" aria-label="Models">
-            <div class="master-row">
-              <div class="master-label">
-                <strong>All models</strong>
-                <span class="note">The model default; new models are included.</span>
-              </div>
-              <ui-segmented
-                [options]="triadOptions"
-                [value]="modelMaster()"
-                [disabled]="isBusy('model:*')"
-                (valueChange)="setModelMaster($event)"
-              />
-            </div>
-
-            @if (grantsLoading()) {
-              <p class="empty-note">Loading access…</p>
-            } @else {
-              <ui-table [sticky]="true">
-                <table>
-                  <thead>
-                    <tr>
-                      <th scope="col">Model</th>
-                      <th scope="col">Access</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    @for (model of models(); track model.id) {
-                      <tr>
-                        <td>{{ model.canonical_name }}</td>
-                        <td class="triad-cell">
-                          <ui-segmented
-                            [options]="triadOptions"
-                            [value]="triadForModel(model.id)"
-                            [disabled]="isBusy('model:' + model.id)"
-                            (valueChange)="setModel(model.id, $event)"
-                          />
-                          @if (modelNote(model.id)) {
-                            <span class="note">{{ modelNote(model.id) }}</span>
-                          }
-                        </td>
-                      </tr>
-                    }
-                  </tbody>
-                </table>
-              </ui-table>
-            }
-          </section>
-        } @else {
-          <section class="axis" aria-label="Credentials">
-            <div class="master-row">
-              <div class="master-label">
-                <strong>All credentials</strong>
-                <span class="note">The credential default; new credentials are included.</span>
-              </div>
-              <ui-segmented
-                [options]="triadOptions"
-                [value]="credentialMaster()"
-                [disabled]="isBusy('credential:*')"
-                (valueChange)="setCredentialMaster($event)"
-              />
-            </div>
-
-            @if (grantsLoading()) {
-              <p class="empty-note">Loading access…</p>
-            } @else {
-              @for (credential of credentials(); track credential.id) {
-                <div class="credential-row">
-                  <div class="credential-head">
-                    <button
-                      type="button"
-                      class="expand"
-                      [attr.aria-expanded]="isExpanded(credential.id)"
-                      (click)="toggleExpanded(credential.id)"
-                    >
-                      <span class="chevron" [class.is-open]="isExpanded(credential.id)"></span>
-                      <span
-                        >{{ providerName(credential.provider_id) }} · {{ credential.label }}</span
-                      >
-                    </button>
-                    <ui-segmented
-                      [options]="triadOptions"
-                      [value]="triadForCredential(credential.id)"
-                      [disabled]="isBusy('credential:' + credential.id)"
-                      (valueChange)="setCredential(credential.id, $event)"
-                    />
-                    @if (credentialNote(credential.id)) {
-                      <span class="note">{{ credentialNote(credential.id) }}</span>
-                    }
-                  </div>
-
-                  @if (isExpanded(credential.id)) {
-                    <div class="credential-models">
-                      @for (model of modelsForCredential(credential.id); track model.id) {
-                        <div class="pair-row">
-                          <span>{{ model.canonical_name }}</span>
-                          <ui-segmented
-                            [options]="triadOptions"
-                            [value]="triadForPair(model.id, credential.id)"
-                            [disabled]="isPairBusy(model.id, credential.id)"
-                            (valueChange)="setPair(model.id, credential.id, $event)"
-                          />
-                          @if (pairNote(model.id, credential.id)) {
-                            <span class="note">{{ pairNote(model.id, credential.id) }}</span>
-                          }
-                        </div>
-                      } @empty {
-                        <p class="empty-note">No models routed through this provider.</p>
-                      }
-                    </div>
-                  }
-                </div>
-              } @empty {
-                <p class="empty-note">No credentials yet.</p>
-              }
-            }
-          </section>
-        }
-      </ui-tabs>
+      <app-access-matrix [subjectType]="subjectType()" [subjectId]="subjectId()" />
     }
   }
 </div>
