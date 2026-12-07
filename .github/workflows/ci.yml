@@ -259,14 +259,16 @@ jobs:
         shell: bash
         run: test -f web/dist/web/browser/index.html
 
-      - name: Read the version from crates/pareto-gateway/Cargo.toml
+      # The gateway inherits its version from [workspace.package], so read the
+      # resolved package version instead of grepping the manifest.
+      - name: Read the gateway version
         id: version
         shell: bash
         run: |
           set -euo pipefail
-          raw="$(sed -n '1,10s/^version = "\(.*\)"/\1/p' crates/pareto-gateway/Cargo.toml | head -n1)"
+          raw="$(cargo pkgid -p pareto-gateway | sed 's/.*#//')"
           if [ -z "$raw" ]; then
-            echo "could not read the package version from crates/pareto-gateway/Cargo.toml" >&2
+            echo "could not read the pareto-gateway version" >&2
             exit 1
           fi
           echo "version=${raw#v}" >> "$GITHUB_OUTPUT"
