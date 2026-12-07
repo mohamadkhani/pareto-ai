@@ -1,5 +1,6 @@
 import { type ComponentFixture, TestBed } from '@angular/core/testing';
 import { FetchMock, jsonResponse, noContentResponse } from '../../testing/fetch-mock';
+import { waitFor, waitForText } from '../../testing/wait-for';
 import type { Credential, Model, Offering, Provider } from '../catalog/catalog.types';
 import { AccessMatrix } from './access-matrix';
 import type { GrantView } from './grants.types';
@@ -139,7 +140,11 @@ describe('AccessMatrix', () => {
     const fixture = TestBed.createComponent(AccessMatrix);
     fixture.componentRef.setInput('subjectType', 'user');
     fixture.componentRef.setInput('subjectId', 'u2');
-    await fixture.whenStable();
+    await waitFor(
+      fixture,
+      () => (fixture.nativeElement as HTMLElement).querySelector('tbody tr') !== null,
+      'the model rows',
+    );
     fixture.detectChanges();
     return fixture;
   }
@@ -201,11 +206,12 @@ describe('AccessMatrix', () => {
     root.querySelector<HTMLButtonElement>('.expand')?.click();
     fixture.detectChanges();
 
-    const pairRow = root.querySelector<HTMLElement>('.pair-row');
-    expect(pairRow?.textContent).toContain('openai/gpt-5');
-    if (pairRow === null) {
-      throw new Error('no pair row');
-    }
+    const pairRow = await waitFor(
+      fixture,
+      () => root.querySelector<HTMLElement>('.pair-row'),
+      'the pair row',
+    );
+    expect(pairRow.textContent).toContain('openai/gpt-5');
     clickSegment(pairRow, 'Allow');
     await fixture.whenStable();
     fixture.detectChanges();
@@ -227,6 +233,6 @@ describe('AccessMatrix', () => {
     ]);
     const root = fixture.nativeElement as HTMLElement;
 
-    expect(root.textContent).toContain('“All models” is Deny');
+    await waitForText(fixture, root, '“All models” is Deny');
   });
 });
