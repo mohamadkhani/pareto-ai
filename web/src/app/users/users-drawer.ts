@@ -79,6 +79,18 @@ function capKey(modelId: string, period: MoneyPeriod): string {
   return `${modelId}|${period}`;
 }
 
+/** A numeric draft kept as the DOM string; empty or invalid means "not set". */
+function draftNumber(raw: string | number | null): number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : null;
+  }
+  if (raw === null || raw.trim() === '') {
+    return null;
+  }
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 /** `1 model` / `3 credentials`: a count with a singular/plural noun. */
 function countLabel(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? '' : 's'}`;
@@ -152,19 +164,19 @@ export class UserDrawer implements OnInit {
   protected readonly models = signal<Model[]>([]);
   protected readonly limitsLoading = signal(false);
   protected readonly limitsError = signal<string | null>(null);
-  protected readonly budgetDraft = signal<Partial<Record<MoneyPeriod, number | null>>>({});
-  protected readonly capDraft = signal<Readonly<Record<string, number | null>>>({});
+  protected readonly budgetDraft = signal<Partial<Record<MoneyPeriod, string>>>({});
+  protected readonly capDraft = signal<Readonly<Record<string, string>>>({});
   protected readonly savingBudget = signal<MoneyPeriod | null>(null);
   protected readonly savingCap = signal<string | null>(null);
   protected readonly removingCap = signal<string | null>(null);
   protected readonly newCap = signal<{
     modelId: string;
     period: MoneyPeriod;
-    limit: number | null;
+    limit: string;
   }>({
     modelId: '',
     period: 'day',
-    limit: null,
+    limit: '',
   });
   protected readonly addingCap = signal(false);
 
@@ -393,13 +405,14 @@ export class UserDrawer implements OnInit {
       this.budgets.set(budgets);
       this.caps.set(caps);
       this.models.set(models);
-      const draft: Partial<Record<MoneyPeriod, number | null>> = {};
-      const capsDraft: Record<string, number | null> = {};
+      const draft: Partial<Record<MoneyPeriod, string>> = {};
+      const capsDraft: Record<string, string> = {};
       for (const period of MONEY_PERIODS) {
-        draft[period] = budgets.find((budget) => budget.period === period)?.limit_usd ?? null;
+        const limit = budgets.find((budget) => budget.period === period)?.limit_usd;
+        draft[period] = limit === undefined ? '' : String(limit);
       }
       for (const cap of caps) {
-        capsDraft[capKey(cap.model_id, cap.period)] = cap.limit_tokens;
+        capsDraft[capKey(cap.model_id, cap.period)] = String(cap.limit_tokens);
       }
       this.budgetDraft.set(draft);
       this.capDraft.set(capsDraft);
@@ -414,21 +427,21 @@ export class UserDrawer implements OnInit {
     return this.budgets().find((budget) => budget.period === period);
   }
 
-  protected budgetValue(period: MoneyPeriod): number | null {
-    return this.budgetDraft()[period] ?? null;
+  protected budgetValue(period: MoneyPeriod): string {
+    return this.budgetDraft()[period] ?? '';
   }
 
   protected onBudgetInput(period: MoneyPeriod, value: string | number | null): void {
     this.budgetDraft.update((draft) => ({
       ...draft,
-      [period]: typeof value === 'number' ? value : null,
+      [period]: value === null ? '' : String(value),
     }));
   }
 
-  /** Saves one budget; `null` keeps the stored limit (D20). */
+  /** Saves one budget; an empty draft keeps the stored limit (D20). */
   protected async saveBudget(period: MoneyPeriod): Promise<void> {
-    const value = this.budgetValue(period);
-    if (value === null || !Number.isFinite(value) || value < 0) {
+    const value = draftNumber(this.budgetValue(period));
+    if (value === null || value < 0) {
       return;
     }
     if (this.budgetOf(period)?.limit_usd === value) {
@@ -461,21 +474,21 @@ export class UserDrawer implements OnInit {
     }
   }
 
-  protected capValue(cap: TokenCapView): number | null {
-    return this.capDraft()[capKey(cap.model_id, cap.period)] ?? null;
+  protected capValue(cap: TokenCapView): string {
+    return this.capDraft()[capKey(cap.model_id, cap.period)] ?? '';
   }
 
   protected onCapInput(cap: TokenCapView, value: string | number | null): void {
     const key = capKey(cap.model_id, cap.period);
     this.capDraft.update((draft) => ({
       ...draft,
-      [key]: typeof value === 'number' ? value : null,
+      [key]: value === null ? '' : String(value),
     }));
   }
 
   protected async saveCap(cap: TokenCapView): Promise<void> {
-    const value = this.capValue(cap);
-    if (value === null || !Number.isFinite(value) || value < 0) {
+    const value = draftNumber(this.capValue(cap));
+    if (value === null || value < 0) {
       return;
     }
     if (cap.limit_tokens === value) {
@@ -523,28 +536,24 @@ export class UserDrawer implements OnInit {
   protected setNewCapLimit(value: string | number | null): void {
     this.newCap.update((draft) => ({
       ...draft,
-      limit: typeof value === 'number' ? value : null,
+      limit: value === null ? '' : String(value),
     }));
   }
 
   protected async addCap(): Promise<void> {
     const draft = this.newCap();
-    if (
-      draft.modelId === '' ||
-      draft.limit === null ||
-      !Number.isFinite(draft.limit) ||
-      draft.limit < 0
-    ) {
+    const limit = draftNumber(draft.limit);
+    if (draft.modelId === '' || limit === null || limit < 0) {
       return;
     }
     this.addingCap.set(true);
     this.actionError.set(null);
     try {
       await this.money.setTokenCap(this.user().id, draft.modelId, draft.period, {
-        limit_tokens: draft.limit,
+        limit_tokens: limit,
       });
       this.notice.set('Token cap added.');
-      this.newCap.set({ modelId: '', period: 'day', limit: null });
+      this.newCap.set({ modelId: '', period: 'day', limit: '' });
       await this.loadLimits();
     } catch (err) {
       this.actionError.set(describeError(err, 'Adding the token cap failed.'));
