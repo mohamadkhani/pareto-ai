@@ -1925,6 +1925,30 @@ credential cannot serve. The endpoint is admin-only and computes one account at
 a time, so its cost is proportional to users × catalog; that is acceptable for
 the admin surface and keeps one implementation instead of a faster second one.
 
+### D75. On-demand ACME HTTP-01 listener keeps port 80 free
+
+**Decision (2026-12-07):** `GATEWAY_HTTP01_ON_DEMAND=1` amends the port-80 rule
+of D54: the gateway binds the HTTP-01 listener on port 80 only while an
+issuance or renewal attempt runs and releases it when the attempt ends, whether
+the provider succeeded or failed. A start with a usable stored certificate
+never binds port 80; a renewal attempt reopens it 30 days before expiry.
+Without the variable the listener stays bound for the process lifetime,
+serving challenges and the `308` HTTP→HTTPS redirect.
+
+**Why:** an operator can need port 80 for another service on the same host, and
+a listener that is needed for seconds per challenge should not reserve the port
+for weeks. The default stays because the redirect and a renewal inside the
+window both depend on the listener.
+
+**Consequences:** with the variable set there is no HTTP→HTTPS redirect while
+the listener is closed. A port-80 bind failure at renewal is retried hourly
+like any other issuance failure. A still-valid stored certificate is served
+while a renewal attempt runs or after it fails, with or without the variable, so
+HTTPS survives until the certificate expires. The process must hold
+`CAP_NET_BIND_SERVICE` for its whole lifetime because it binds port 80 again at
+each renewal; socket activation, and wrappers that drop the capability after
+startup, do not work with this mode.
+
 ## Open questions
 
 1. **Where does the money actually come from?** Team-paid central account, or

@@ -37,11 +37,20 @@ impl StoredCert {
     /// True when the certificate covers `domain` and stays valid at least
     /// `margin` from `now`.
     pub fn is_usable(&self, now: DateTime<Utc>, domain: &str, margin: chrono::Duration) -> bool {
-        self.not_after > now + margin
-            && self
-                .domains
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(domain))
+        self.not_after > now + margin && self.covers(domain)
+    }
+
+    /// True when the certificate covers `domain` and has not expired at `now`.
+    /// Such a certificate is due for renewal but still worth serving while the
+    /// attempt runs.
+    pub fn still_valid(&self, now: DateTime<Utc>, domain: &str) -> bool {
+        self.not_after > now && self.covers(domain)
+    }
+
+    fn covers(&self, domain: &str) -> bool {
+        self.domains
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(domain))
     }
 }
 
