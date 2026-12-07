@@ -249,7 +249,7 @@ describe('UserDrawer', () => {
 
     expect(
       Array.from(root.querySelectorAll('[role="tab"]')).map((tab) => tab.textContent?.trim()),
-    ).toEqual(['Limits', 'Grants', 'Access map', 'Keys', 'Overview']);
+    ).toEqual(['Limits', 'Access', 'Access map', 'Keys', 'Overview']);
     await waitForText(fixture, root, 'week');
     await waitForText(fixture, root, '$4.00 of $10.00');
     await waitForText(fixture, root, 'openai/gpt-5');
@@ -336,82 +336,29 @@ describe('UserDrawer', () => {
     expect(root.textContent).toContain('1 credentials');
   });
 
-  it('saves the allow-list as allow grants only (adds checked, removes unchecked)', async () => {
-    queueLimits([], [], [m1, m2]);
+  it('renders the shared access matrix in the Grants tab', async () => {
+    queueLimits([], [], [m1]);
     const fixture = await create();
     const root = fixture.nativeElement as HTMLElement;
 
-    fetchMock.respond(jsonResponse(200, [allowGrant]));
-    fetchMock.respond(jsonResponse(200, [m1, m2]));
-    tabByText(root, 'Grants').click();
+    // The matrix loads its own catalog and the user's grants.
+    fetchMock.respondTo('/api/models', () => jsonResponse(200, [m1]));
+    fetchMock.respondTo('/api/offerings', () => jsonResponse(200, []));
+    fetchMock.respondTo('/api/providers/p1/credentials', () => jsonResponse(200, []));
+    fetchMock.respondTo('/api/providers', () => jsonResponse(200, [provider]));
+    fetchMock.respondTo('/api/grants?', () => jsonResponse(200, [allowGrant]));
+
+    tabByText(root, 'Access').click();
     await settle(fixture);
-
-    const checkboxes = root.querySelectorAll<HTMLInputElement>('ui-checkbox input');
-    expect(checkboxes).toHaveLength(2);
-    expect(checkboxes[0].checked).toBe(true);
-
-    checkboxes[0].checked = false;
-    checkboxes[0].dispatchEvent(new Event('change'));
-    checkboxes[1].checked = true;
-    checkboxes[1].dispatchEvent(new Event('change'));
-    fixture.detectChanges();
-
-    fetchMock.respond(noContentResponse());
-    fetchMock.respond(jsonResponse(201, { ...allowGrant, id: 'g2', resource_id: 'm2' }));
-    fetchMock.respond(jsonResponse(200, [{ ...allowGrant, id: 'g2', resource_id: 'm2' }]));
-    fetchMock.respond(jsonResponse(200, [m1, m2]));
-    buttonByText(root, 'Save allow-list').click();
-    await settle(fixture);
-
-    const post = fetchMock.requests.find((call) => call.method === 'POST');
-    const del = fetchMock.requests.find((call) => call.method === 'DELETE');
-    expect(del?.url).toBe('/api/grants/g1');
-    expect(post?.url).toBe('/api/grants');
-    expect(post?.body).toEqual({
-      subject_type: 'user',
-      subject_id: 'u1',
-      resource_type: 'model',
-      resource_id: 'm2',
-      mode: 'allow',
-    });
-  });
-
-  it('keeps the advanced matrix working (add a deny grant)', async () => {
-    queueLimits([], [], [m1, m2]);
-    const fixture = await create();
-    const root = fixture.nativeElement as HTMLElement;
-
-    fetchMock.respond(jsonResponse(200, [allowGrant]));
-    fetchMock.respond(jsonResponse(200, [m1, m2]));
-    tabByText(root, 'Grants').click();
-    await settle(fixture);
-
-    fetchMock.respond(jsonResponse(200, []));
-    fetchMock.respond(jsonResponse(200, [provider]));
-    fetchMock.respond(jsonResponse(200, []));
-    buttonByText(root, 'Advanced matrix').click();
-    await settle(fixture);
-
-    comboboxInto(root, '#drawer-grant-resource', 'openai/gpt-5-mini');
-    selectInto(root, '#drawer-grant-mode', 'deny');
-    fixture.detectChanges();
-
-    fetchMock.respond(
-      jsonResponse(201, { ...allowGrant, id: 'g3', resource_id: 'm2', mode: 'deny' }),
+    await waitFor(
+      fixture,
+      () => root.querySelector('app-access-matrix tbody tr') !== null,
+      'the access matrix model row',
     );
-    fetchMock.respond(jsonResponse(200, [allowGrant]));
-    fetchMock.respond(jsonResponse(200, [m1, m2]));
-    buttonByText(root, 'Add grant').click();
-    await settle(fixture);
 
-    const post = fetchMock.requests.find((call) => call.method === 'POST');
-    expect(post?.body).toEqual({
-      subject_type: 'user',
-      subject_id: 'u1',
-      resource_type: 'model',
-      resource_id: 'm2',
-      mode: 'deny',
-    });
+    expect(root.querySelector('app-access-matrix')).not.toBeNull();
+    expect(root.textContent).toContain('All models');
+    expect(root.textContent).toContain('openai/gpt-5');
   });
 
   it('creates a key, shows the plaintext once, and lists the prefix', async () => {
@@ -438,21 +385,6 @@ describe('UserDrawer', () => {
     buttonByText(root, 'I have copied it').click();
     fixture.detectChanges();
     expect(root.textContent ?? '').not.toContain('pk_live_secret_once');
-  });
-
-  it('reveals an allow-listed model and announces the update without a reload', async () => {
-    queueLimits([], [], [m1]);
-    const fixture = await create();
-    const root = fixture.nativeElement as HTMLElement;
-
-    fetchMock.respond(jsonResponse(200, [allowGrant]));
-    fetchMock.respond(jsonResponse(200, [m1]));
-    tabByText(root, 'Grants').click();
-    await settle(fixture);
-
-    const checkbox = root.querySelector<HTMLInputElement>('ui-checkbox input');
-    expect(checkbox?.checked).toBe(true);
-    expect(root.textContent).toContain('openai/gpt-5');
   });
 
   it('closes on Escape through the dialog cancel event and returns focus to the trigger (owner page)', async () => {
