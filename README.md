@@ -187,9 +187,17 @@ What happens, in order:
 4. Renewal starts 30 days before expiry and hot-swaps the TLS configuration;
    no restart is needed and in-flight connections finish on the old one.
 
+A certificate inside that 30-day window is installed and served before the
+renewal attempt starts, so a restart or a failed renewal keeps HTTPS up until
+the certificate actually expires.
+
 The plain-HTTP listener on `GATEWAY_LISTEN` keeps serving. That is deliberate:
 a reverse proxy on another port, a local operator, and the desktop app do not
-lose access, and a failed renewal never takes the gateway down. `/api/setup/status`
+lose access, and a failed renewal never takes the gateway down. With
+`GATEWAY_HTTP01_ON_DEMAND=1` the port-80 listener is not kept open at all: it is
+bound only while a challenge is answered, so between attempts there is no
+HTTP→HTTPS redirect and nothing listens on port 80. A renewal attempt reopens it
+briefly about 30 days before expiry, then closes it again. `/api/setup/status`
 reports `tls: {enabled, domain, reason, error, expires_at}`; `reason` is
 `local`, `no_domain`, `off`, or `pending`, and a failure fills `error` while
 `enabled` stays `false`. Settings shows the same facts, and the console shows a
@@ -198,7 +206,9 @@ banner when a public bind is serving plain HTTP or a renewal is failing.
 Requirements and limits:
 
 - Ports 80 and 443 must be reachable from the internet; binding port 80 usually
-  needs root (or `CAP_NET_BIND_SERVICE` / a systemd socket).
+  needs root or `CAP_NET_BIND_SERVICE` held for the process lifetime. Socket
+  activation does not fit: the gateway binds the port itself, and with
+  `GATEWAY_HTTP01_ON_DEMAND=1` again at every renewal.
 - A loopback, RFC 1918, or link-local bind is never upgraded: a public CA cannot
   validate a private address. TLS stays off with reason `local`.
 - The domain must resolve to this host and answer `/.well-known/acme-challenge/*`
@@ -279,7 +289,8 @@ run it and open `http://127.0.0.1:8081/` (see *Run* above). See
 | `GATEWAY_TLS` | `auto` | `auto` obtains a Let's Encrypt certificate when the bind is public and `GATEWAY_PUBLIC_DOMAIN` is set; `off` keeps plain HTTP on every bind. A loopback/private bind never gets TLS, even with a domain. |
 | `GATEWAY_PUBLIC_DOMAIN` | unset | Public hostname for the certificate (e.g. `gateway.example.com`). Must point at this host and be reachable on ports 80 and 443. |
 | `GATEWAY_ACME_EMAIL` | unset | Contact address registered with the ACME account (Let's Encrypt expiry notices). Optional but recommended. |
-| `GATEWAY_HTTPS_PORT` | `443` | Port HTTPS is served on. Port 80 stays reserved for ACME HTTP-01 challenges and the HTTP→HTTPS redirect. |
+| `GATEWAY_HTTPS_PORT` | `443` | Port HTTPS is served on. Port 80 stays reserved for ACME HTTP-01 challenges and the HTTP→HTTPS redirect, unless `GATEWAY_HTTP01_ON_DEMAND=1`. |
+| `GATEWAY_HTTP01_ON_DEMAND` | unset | Set to `1` to bind port 80 only while an ACME HTTP-01 challenge is being answered, and release it as soon as the attempt ends. A start with a usable stored certificate never binds port 80; each renewal attempt reopens it briefly about 30 days before expiry. Between attempts there is no process on port 80 and no HTTP→HTTPS redirect. The process must keep `CAP_NET_BIND_SERVICE` for its lifetime. Without the variable, port 80 stays bound for challenges and redirects (D75). |
 | `GATEWAY_ACME_DIRECTORY` | Let's Encrypt production | ACME directory URL. Use `https://acme-staging-v02.api.letsencrypt.org/directory` for a staging dry run. |
 | `GATEWAY_TRUSTED_PROXY` | unset | Comma-separated IPv4/IPv6 CIDRs of reverse proxies allowed to vouch for the client address via `X-Forwarded-For`/`X-Real-IP` (e.g. `10.0.0.0/8,127.0.0.1/32`). This decides the client IP used for login rate limiting and audit rows: when unset, the peer address is the client and those headers are ignored ([review finding 4](docs/reviews/2026-11-16-m1-backend.md)). Startup warns when listening on a non-loopback address without it. |
 | `GATEWAY_MAX_BODY_BYTES` | `33554432` (32 MiB) | Largest `POST /v1/chat/completions` request body. The only conversation-length bound: there is no message-count limit (D62). |

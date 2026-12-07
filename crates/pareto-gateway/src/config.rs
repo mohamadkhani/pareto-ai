@@ -104,8 +104,9 @@ pub struct Config {
     /// `pricing.default_mix_profile` setting (decision D34); absent/blank
     /// means the setting decides.
     pub token_mix_profile: Option<String>,
-    /// Automatic TLS settings (D54). `GATEWAY_TLS`, `GATEWAY_PUBLIC_DOMAIN`,
-    /// `GATEWAY_ACME_EMAIL`, `GATEWAY_HTTPS_PORT`, `GATEWAY_ACME_DIRECTORY`.
+    /// Automatic TLS settings (D54, D75). `GATEWAY_TLS`, `GATEWAY_PUBLIC_DOMAIN`,
+    /// `GATEWAY_ACME_EMAIL`, `GATEWAY_HTTPS_PORT`, `GATEWAY_HTTP01_ON_DEMAND`,
+    /// `GATEWAY_ACME_DIRECTORY`.
     pub tls: TlsConfig,
     /// Version reported by the health endpoint.
     pub version: String,
@@ -143,6 +144,11 @@ pub struct TlsConfig {
     pub acme_email: Option<String>,
     /// HTTPS listen port (`GATEWAY_HTTPS_PORT`, default 443).
     pub https_port: u16,
+    /// When true, port 80 is bound only while an ACME challenge is being
+    /// answered, instead of for the process lifetime
+    /// (`GATEWAY_HTTP01_ON_DEMAND=1`, D75). No HTTP→HTTPS redirect is served
+    /// while the listener is closed.
+    pub http01_on_demand: bool,
     /// ACME directory URL (`GATEWAY_ACME_DIRECTORY`), default Let's Encrypt
     /// production. Use [`STAGING_ACME_DIRECTORY`] for a dry run.
     pub acme_directory: String,
@@ -159,6 +165,7 @@ impl TlsConfig {
             public_domain: None,
             acme_email: None,
             https_port: DEFAULT_HTTPS_PORT,
+            http01_on_demand: false,
             acme_directory: DEFAULT_ACME_DIRECTORY.to_string(),
             cert_dir: data_dir.join("tls"),
         }
@@ -267,6 +274,7 @@ impl Config {
                         u64::from(DEFAULT_HTTPS_PORT),
                     )?,
                 )?,
+                http01_on_demand: env::var("GATEWAY_HTTP01_ON_DEMAND").as_deref() == Ok("1"),
                 acme_directory: parse_acme_directory(env::var("GATEWAY_ACME_DIRECTORY").ok())?,
                 cert_dir: tls_cert_dir,
             },
@@ -485,6 +493,17 @@ mod tests {
                 "without the variable the key comes from <data>/master.key"
             );
         }
+        if env::var_os("GATEWAY_HTTP01_ON_DEMAND").is_none() {
+            assert!(
+                !cfg.tls.http01_on_demand,
+                "port 80 stays bound for challenges and redirects unless asked otherwise"
+            );
+        }
+    }
+
+    #[test]
+    fn on_demand_http01_is_off_for_a_locally_built_configuration() {
+        assert!(!TlsConfig::local(std::path::Path::new("data")).http01_on_demand);
     }
 
     #[test]

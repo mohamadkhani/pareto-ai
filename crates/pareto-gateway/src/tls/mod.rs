@@ -9,9 +9,10 @@
 //!
 //! With TLS active the gateway serves HTTPS on `GATEWAY_HTTPS_PORT` (default
 //! 443), answers ACME HTTP-01 challenges on port 80, and redirects every other
-//! port-80 request to HTTPS with `308`. The plain-HTTP listener on
-//! `GATEWAY_LISTEN` keeps working, so a reverse proxy or a local operator is
-//! never locked out.
+//! port-80 request to HTTPS with `308`. With `GATEWAY_HTTP01_ON_DEMAND=1`
+//! (D75) the port-80 listener exists only while a challenge is being answered.
+//! The plain-HTTP listener on `GATEWAY_LISTEN` keeps working, so a reverse
+//! proxy or a local operator is never locked out.
 //!
 //! Issuance happens in a background task. A failure never blocks or stops the
 //! gateway: the HTTP path keeps serving, the error is logged, and
@@ -423,6 +424,7 @@ mod tests {
             public_domain: domain.map(str::to_string),
             acme_email: None,
             https_port: 443,
+            http01_on_demand: false,
             acme_directory: DEFAULT_ACME_DIRECTORY.to_string(),
             cert_dir: std::path::PathBuf::from("/tmp/unused-cert-store"),
         }
