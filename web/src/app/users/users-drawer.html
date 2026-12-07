@@ -51,7 +51,7 @@
                   <ui-input
                     type="number"
                     min="0"
-                    [value]="budgetValue(period)?.toString() ?? ''"
+                    [value]="budgetValue(period)"
                     [ariaLabel]="period + ' budget limit in USD'"
                     (valueChange)="onBudgetInput(period, $event)"
                   />
@@ -97,7 +97,7 @@
                   <ui-input
                     type="number"
                     min="0"
-                    [value]="capValue(cap)?.toString() ?? ''"
+                    [value]="capValue(cap)"
                     [ariaLabel]="modelName(cap.model_id) + ' ' + cap.period + ' token limit'"
                     (valueChange)="onCapInput(cap, $event)"
                   />
@@ -145,7 +145,7 @@
                 [id]="'drawer-cap-limit'"
                 type="number"
                 min="0"
-                [value]="newCap().limit?.toString() ?? ''"
+                [value]="newCap().limit"
                 (valueChange)="setNewCapLimit($event)"
               />
             </ui-field>

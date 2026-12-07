@@ -258,6 +258,48 @@ describe('UserDrawer', () => {
     expect(root.querySelector('dialog')?.classList.contains('dialog--drawer')).toBe(true);
   });
 
+  it('saves a typed budget limit', async () => {
+    queueLimits([], [], [m1]);
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    typeInto(root, '.limit-row input[type="number"]', '12.5');
+    fixture.detectChanges();
+
+    const saved = { ...budget, period: 'day' as const, limit_usd: 12.5 };
+    fetchMock.respond(jsonResponse(200, saved));
+    fetchMock.respond(jsonResponse(200, [saved]));
+    fetchMock.respond(jsonResponse(200, []));
+    fetchMock.respond(jsonResponse(200, [m1]));
+    buttonByText(root, 'Save').click();
+    await settle(fixture);
+
+    const put = fetchMock.requests.find((call) => call.method === 'PUT');
+    expect(put?.url).toBe('/api/users/u1/budgets/day');
+    expect(put?.body).toEqual({ limit_usd: 12.5 });
+  });
+
+  it('adds a token cap from the typed draft', async () => {
+    queueLimits([], [], [m1]);
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    comboboxInto(root, '#drawer-cap-model', 'openai/gpt-5');
+    typeInto(root, '#drawer-cap-limit', '5000');
+    fixture.detectChanges();
+
+    fetchMock.respond(jsonResponse(200, { ...cap, limit_tokens: 5000 }));
+    fetchMock.respond(jsonResponse(200, []));
+    fetchMock.respond(jsonResponse(200, [{ ...cap, limit_tokens: 5000 }]));
+    fetchMock.respond(jsonResponse(200, [m1]));
+    buttonByText(root, 'Add cap').click();
+    await settle(fixture);
+
+    const put = fetchMock.requests.find((call) => call.method === 'PUT');
+    expect(put?.url).toBe('/api/users/u1/token-caps/m1/day');
+    expect(put?.body).toEqual({ limit_tokens: 5000 });
+  });
+
   it('renders the server access map for this account', async () => {
     queueLimits([], [], [m1]);
     const fixture = await create();
