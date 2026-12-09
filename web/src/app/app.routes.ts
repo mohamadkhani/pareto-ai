@@ -62,6 +62,12 @@ export const routes: Routes = [
           import('./available-models/available-models').then((m) => m.AvailableModels),
       },
       { path: 'combos', component: Combos },
+      // D78: alternate public names for models and combos. Lazy-loaded like
+      // the other list pages; the page itself refuses non-admin accounts.
+      {
+        path: 'aliases',
+        loadComponent: () => import('./aliases/aliases').then((m) => m.Aliases),
+      },
       { path: 'audit', component: Audit },
       { path: 'users', component: Users },
       { path: 'grants', component: Grants },

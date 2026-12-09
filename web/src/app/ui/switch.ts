@@ -14,6 +14,11 @@ import { ChangeDetectionStrategy, Component, input, model } from '@angular/core'
 export class UiSwitch {
   readonly checked = model(false);
   readonly label = input<string>('');
+  /**
+   * Accessible name when the visible label is generic and the surrounding row
+   * supplies the meaning, e.g. a switch labelled "Enabled" in a table row.
+   */
+  readonly ariaLabel = input<string>('');
   readonly disabled = input(false);
 
   protected toggle(): void {

@@ -4,7 +4,7 @@
     type="button"
     role="switch"
     [attr.aria-checked]="checked()"
-    [attr.aria-label]="label() || null"
+    [attr.aria-label]="ariaLabel() || label() || null"
     [disabled]="disabled()"
     (click)="toggle()"
   >
