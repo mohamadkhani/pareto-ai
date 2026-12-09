@@ -1,6 +1,6 @@
 # Spec: Anthropic-compatible `/v1/messages` and model aliases
 
-Status: proposed 2026-12-09. Owner: chief-of-staff (session
+Status: shipped 2026-12-09 — closed by `8e066f0`. Owner: chief-of-staff (session
 `anthropic-compat`). Conventions: [`AGENTS.md`](../../AGENTS.md). Decisions:
 D77 (the surface), D78 (aliases). Supersedes the "no non-OpenAI wire
 protocols" clause of D3; it does not supersede D3's rule that providers are
