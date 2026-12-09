@@ -37,26 +37,32 @@ use crate::test_support::{TestApp, api_request, body_text, login, send, send_str
 // Seeding and request helpers
 // -----------------------------------------------------------------------
 
-struct Seeded {
-    app: TestApp,
-    cookie: String,
-    uid: String,
+pub(crate) struct Seeded {
+    pub(crate) app: TestApp,
+    pub(crate) cookie: String,
+    pub(crate) csrf: String,
+    pub(crate) uid: String,
 }
 
-async fn seeded() -> Seeded {
+pub(crate) async fn seeded() -> Seeded {
     seeded_with(|_| {}).await
 }
 
-async fn seeded_with(mutate: impl FnOnce(&mut Config)) -> Seeded {
+pub(crate) async fn seeded_with(mutate: impl FnOnce(&mut Config)) -> Seeded {
     let app = TestApp::with_config(mutate).await;
     let uid = app
         .create_user("admin@example.test", Role::Admin, true)
         .await;
-    let (cookie, _csrf) = login(&app.router(), "admin@example.test").await;
-    Seeded { app, cookie, uid }
+    let (cookie, csrf) = login(&app.router(), "admin@example.test").await;
+    Seeded {
+        app,
+        cookie,
+        csrf,
+        uid,
+    }
 }
 
-fn headers(pairs: &[(&str, &str)]) -> Option<BTreeMap<String, serde_json::Value>> {
+pub(crate) fn headers(pairs: &[(&str, &str)]) -> Option<BTreeMap<String, serde_json::Value>> {
     match pairs.is_empty() {
         true => None,
         false => Some(
@@ -68,7 +74,7 @@ fn headers(pairs: &[(&str, &str)]) -> Option<BTreeMap<String, serde_json::Value>
     }
 }
 
-async fn provider_with_credential(
+pub(crate) async fn provider_with_credential(
     app: &TestApp,
     uid: &str,
     name: &str,
@@ -115,7 +121,12 @@ async fn provider_with_credential(
     (provider.id, credential.id)
 }
 
-async fn add_credential(app: &TestApp, uid: &str, provider_id: &str, label: &str) -> String {
+pub(crate) async fn add_credential(
+    app: &TestApp,
+    uid: &str,
+    provider_id: &str,
+    label: &str,
+) -> String {
     let actor = Actor {
         user_id: uid,
         ip: "127.0.0.1",
@@ -142,7 +153,7 @@ async fn add_credential(app: &TestApp, uid: &str, provider_id: &str, label: &str
     .id
 }
 
-async fn model(
+pub(crate) async fn model(
     app: &TestApp,
     uid: &str,
     name: &str,
@@ -174,7 +185,7 @@ async fn model(
 
 /// Creates an offering pinned to `created_at` so the fixed candidate
 /// order (creation order, id tiebreak) is deterministic in tests.
-async fn offering(
+pub(crate) async fn offering(
     app: &TestApp,
     uid: &str,
     provider_id: &str,
@@ -213,7 +224,7 @@ async fn offering(
     row.id
 }
 
-fn chat_request(cookie: &str, body: serde_json::Value) -> axum::http::Request<Body> {
+pub(crate) fn chat_request(cookie: &str, body: serde_json::Value) -> axum::http::Request<Body> {
     // Deliberately no X-CSRF-Token: /v1 is exempt from the CSRF guard
     // (asserted by every test here).
     api_request(
@@ -256,7 +267,7 @@ async fn set_price_with_fee(app: &TestApp, uid: &str, offering_id: &str, fee: f6
     .expect("price");
 }
 
-fn chat_body(model: &str, stream: bool) -> serde_json::Value {
+pub(crate) fn chat_body(model: &str, stream: bool) -> serde_json::Value {
     json!({
         "model": model,
         "messages": [{"role": "user", "content": "hi"}],
@@ -269,7 +280,7 @@ fn event(i: usize) -> String {
     format!(r#"{{"choices":[{{"delta":{{"content":"c{i}"}}}}]}}"#)
 }
 
-fn usage_json(prompt: i64, completion: i64) -> serde_json::Value {
+pub(crate) fn usage_json(prompt: i64, completion: i64) -> serde_json::Value {
     json!({"prompt_tokens": prompt, "completion_tokens": completion})
 }
 
@@ -2744,7 +2755,7 @@ async fn buffered_cap_overflow_is_terminal_and_exact() {
 // -----------------------------------------------------------------------
 
 /// A non-streaming completion carrying `usage`, for the money tests.
-fn completion(usage: serde_json::Value) -> Scenario {
+pub(crate) fn completion(usage: serde_json::Value) -> Scenario {
     Scenario::Json {
         body: json!({
             "id": "cmpl-1",
@@ -4357,7 +4368,7 @@ async fn settlement_reuses_the_routing_price_row_and_falls_back() {
 // M5: combo models and the circuit breaker
 // -----------------------------------------------------------------------
 /// Creates a combo and returns its id.
-async fn combo(
+pub(crate) async fn combo(
     s: &Seeded,
     name: &str,
     strategy: &str,

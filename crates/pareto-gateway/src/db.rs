@@ -72,7 +72,9 @@ mod tests {
 
     use super::*;
 
-    use pareto_core::db::{GATEWAY_FORWARD_MIGRATOR, LEGACY_MIGRATOR, migrator_for_host};
+    use pareto_core::db::{
+        ENGINE_MIGRATOR, GATEWAY_FORWARD_MIGRATOR, LEGACY_MIGRATOR, migrator_for_host,
+    };
 
     /// The 25 engine tables (SPLIT_PLAN.md §3.1), in `sqlite_master` order.
     const ENGINE_TABLES: [&str; 25] = [
@@ -277,8 +279,9 @@ mod tests {
             "every embedded migration is applied"
         );
         assert_eq!(
-            applied, 34,
-            "32 historical migrations, the engine baseline, and the 5001 forward migration"
+            applied as usize,
+            32 + ENGINE_MIGRATOR.migrations.len() + GATEWAY_FORWARD_MIGRATOR.migrations.len(),
+            "32 historical migrations, the engine range, and the forward gateway range"
         );
 
         migrate(&pool)
@@ -444,10 +447,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// `1001` alone must build the engine schema on an empty file: the 25
-    /// tables of SPLIT_PLAN.md §3.1, none of the gateway tables, and exactly
-    /// one `_sqlx_migrations` row.
-
+    /// The real gateway migrator builds every table and records each migration
+    /// once: 32 historical rows, the engine range, and the forward gateway row.
     #[tokio::test]
     async fn gateway_set_builds_the_full_schema() {
         let dir = temp_dir("gateway-full-schema");
@@ -458,8 +459,8 @@ mod tests {
         let tables = table_names(&pool).await;
         assert_eq!(
             tables.len(),
-            33,
-            "the gateway schema has 25 engine and 8 gateway tables: {tables:?}"
+            34,
+            "the gateway schema has 26 engine and 8 gateway tables: {tables:?}"
         );
         for table in ENGINE_TABLES.iter().chain(GATEWAY_TABLES.iter()) {
             assert!(
@@ -470,13 +471,18 @@ mod tests {
         let versions = applied_versions(&pool).await;
         assert_eq!(
             versions.len(),
-            34,
-            "32 historical migrations, the engine baseline, and the 5001 forward migration"
+            32 + ENGINE_MIGRATOR.migrations.len() + GATEWAY_FORWARD_MIGRATOR.migrations.len(),
+            "32 historical migrations, the engine range, and the forward gateway range"
         );
         assert_eq!(
             versions.iter().filter(|version| **version == 1001).count(),
             1,
             "1001 is applied exactly once: {versions:?}"
+        );
+        assert_eq!(
+            versions.iter().filter(|version| **version == 1003).count(),
+            1,
+            "1003 is applied exactly once: {versions:?}"
         );
         assert_eq!(
             versions.iter().filter(|version| **version == 5001).count(),
@@ -507,10 +513,23 @@ mod tests {
         };
         assert_eq!(before_versions.len(), 32, "the pre-split gateway set");
 
-        // Only the engine baseline: it must leave the frozen schema as it was.
+        // Only the engine baseline (`1001`): it must leave the frozen schema as
+        // it was. Later engine refinements are applied by the same range, so
+        // they are excluded here to keep testing the baseline in isolation.
         // `migrator_for_host` sets `ignore_missing`, as the real host does.
-        let engine_only = migrator_for_host(std::iter::empty());
-        apply(&path, &engine_only).await;
+        let baseline = Migrator {
+            migrations: Cow::Owned(
+                ENGINE_MIGRATOR
+                    .iter()
+                    .filter(|migration| migration.version == 1001)
+                    .cloned()
+                    .collect(),
+            ),
+            ..Migrator::DEFAULT
+        };
+        let mut baseline = baseline;
+        baseline.set_ignore_missing(true);
+        apply(&path, &baseline).await;
 
         let pool = read_pool(&path).await;
         assert_eq!(

@@ -45,6 +45,10 @@ declared as data (base URL, auth, headers, quirks flags).
 **Consequence:** Anthropic/Gemini native protocols are out of scope until an
 offering can only be reached natively.
 
+**Amended by D77 (2026-12-09):** an Anthropic-compatible *client* surface is in
+scope. The rule that providers are reached in one OpenAI wire format still
+stands.
+
 ### D4. Price and quality are separate tables
 
 **Decision:** `models` carry quality/benchmarks; `offerings` carry price, speed,
@@ -1948,6 +1952,76 @@ HTTPS survives until the certificate expires. The process must hold
 `CAP_NET_BIND_SERVICE` for its whole lifetime because it binds port 80 again at
 each renewal; socket activation, and wrappers that drop the capability after
 startup, do not work with this mode.
+
+### D76. Usage is attributed to the serving credential
+
+**Decision (2026-12-08):** settlement writes the served credential id to
+`usage_events.credential_id` (in addition to `request_logs.credential_id`) and
+`usage_daily` keys on `(day, user_id, offering_id, credential_id)`; the admin
+report accepts `group_by=credential`. A missing credential — a pre-send refusal
+or a deleted credential — is the `''` bucket, like a deleted user or offering.
+The offering grouping returns the model, provider, and route joined from the
+catalog, so the console renders names instead of an offering id.
+
+**Why:** token spend and provider cost belong to the credential that opened the
+upstream account; with several keys for one provider, the offering total cannot
+answer which key spent the money. Deriving the report from
+`usage_events`-joined-`request_logs` instead of extending the rollup would
+make day filtering disagree with `usage_daily`, because only the rebuild knows
+`GATEWAY_TIMEZONE`.
+
+**Consequences:** migration `1002` rebuilds `usage_daily`; existing rows keep
+`credential_id = ''` until a rebuild re-derives them, and history written
+before this decision stays in that bucket because the old `usage_events` rows
+have no credential. A credential delete sets the ledger id to NULL through the
+foreign key; the rollup keeps the old id until its next rebuild, and both
+states keep the spend in the totals. `usage_daily` deliberately has no foreign
+key on `credential_id`, since `ON DELETE SET NULL` cannot coexist with the `''`
+sentinel.
+
+### D77. The gateway serves an Anthropic-compatible inbound surface, not a native Anthropic provider
+
+**Decision (2026-12-09):** `POST /v1/messages` and
+`POST /v1/messages/count_tokens` accept the Anthropic Messages wire format and
+translate it to the existing OpenAI-shaped internal request. The outbound
+provider wire stays OpenAI. The translation lives in
+`pareto-core/src/protocol/anthropic/`, outside the routing, budget, breaker,
+settlement and logging code.
+
+**Why:** Claude Code and the official SDKs speak that format, and the whole
+pipeline already consumes one internal request shape, so an inbound adapter
+adds a protocol without a second routing or accounting path. See
+[`docs/specs/anthropic-compat.md`](../specs/anthropic-compat.md).
+
+**Consequence:** extended thinking, prompt caching, documents, server tools and
+exact Anthropic tokenization are not modeled. A native Anthropic *upstream*
+later needs an outbound adapter at the `pareto-core/src/upstream/` seam, and
+full fidelity across both sides would then require a typed canonical request
+instead of today's OpenAI-shaped one. The surface is documented in the spec and
+the README, not in `/openapi.json`.
+
+### D78. Model aliases are global, access-filtered names for a model or combo
+
+**Decision (2026-12-09):** one `model_aliases` table holds an operator-chosen
+name, a target (`upstream_model_id`, `models.id`, `canonical_name`, or
+`combo:<name>`), and an enabled flag. An enabled alias replaces `model` before
+normal resolution on both `/v1/chat/completions` and `/v1/messages`. Names are
+unique case-insensitively and may not shadow a currently callable id. A broken
+target answers `404 model_not_found` naming the alias and the target. Aliases
+appear in `GET /v1/models` as additional entries carrying `alias_of`, filtered
+by the target's visibility, and they create no grant rows.
+
+**Why:** operators want stable public names such as `claude-sonnet-4-5` or
+`gpt-5-codex` while the catalog keeps provider ids and one model can be served
+by several providers; protocol-scoped aliases would give one name two meanings
+and duplicate the admin surface. Access and spend stay keyed to the target, so
+an alias cannot widen access.
+
+**Consequence:** the listing can contain more entries than the catalog has
+models, and disabling or deleting a target can break an alias — visible as the
+explicit 404 rather than a silent fallback. The admin plane gains an alias CRUD
+surface and the console a page; see
+[`docs/specs/anthropic-compat.md`](../specs/anthropic-compat.md).
 
 ## Open questions
 

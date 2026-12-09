@@ -134,41 +134,9 @@ pub async fn chat_completions(
     // Read the body with a live byte count so `bytes_in` is the size actually
     // received — not the configured limit (review nit). The read stops as soon
     // as the limit is crossed; the unread remainder is never pulled.
-    let limit = state.config.max_body_bytes;
-    let mut frames = req.into_body().into_data_stream();
-    let mut body = Vec::new();
-    let mut bytes_in = 0u64;
-    let mut rejected = None;
-    while let Some(frame) = frames.next().await {
-        match frame {
-            Ok(chunk) => {
-                bytes_in += chunk.len() as u64;
-                if bytes_in > limit as u64 {
-                    rejected = Some(chat::ChatFailure {
-                        status: StatusCode::BAD_REQUEST,
-                        code: "invalid_request",
-                        message: format!("request body exceeds the {limit} byte limit"),
-                        retry_after: None,
-                        detail: None,
-                    });
-                    break;
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Err(e) => {
-                tracing::debug!(error = %e, "chat request body rejected");
-                rejected = Some(chat::ChatFailure {
-                    status: StatusCode::BAD_REQUEST,
-                    code: "invalid_request",
-                    message: "could not read the request body".to_string(),
-                    retry_after: None,
-                    detail: None,
-                });
-                break;
-            }
-        }
-    }
-    if let Some(failure) = rejected {
+    let read = read_limited_body(req.into_body(), state.config.max_body_bytes).await;
+    let bytes_in = read.bytes_in;
+    if let Some(failure) = read.failure {
         // Settled before the error response leaves: every completion has its
         // rows. Access is never evaluated on this path, so a deny-all policy
         // is enough to build the context.
@@ -188,6 +156,7 @@ pub async fn chat_completions(
         chat::record_rejection(&state.engine, &ctx, bytes_in, &failure).await;
         return Err(failure.into_api_error(rid.clone()));
     }
+    let body = read.body;
 
     // The host loads its own access data and hands the engine a trait object;
     // the engine never reads `grants`, `users`, or `api_keys` itself.
@@ -239,10 +208,64 @@ pub async fn chat_completions(
 
 /// The access policy used only for a request rejected before the pipeline
 /// runs; settlement never evaluates it.
-struct DenyAccess;
+pub(crate) struct DenyAccess;
 
 impl ModelAccess for DenyAccess {
     fn allows(&self, _candidate: &pareto_core::engine::CandidateRef<'_>) -> bool {
         false
+    }
+}
+
+/// A bounded body read shared by the data-plane handlers: the bytes received
+/// so far, their live count, and the `400 invalid_request` failure when the
+/// limit was crossed or the body could not be read.
+pub(crate) struct BoundedBody {
+    pub body: Vec<u8>,
+    pub bytes_in: u64,
+    pub failure: Option<chat::ChatFailure>,
+}
+
+/// Reads a request body up to `limit` bytes with a live byte count, so
+/// `bytes_in` is the size actually received — not the configured limit. The
+/// read stops as soon as the limit is crossed; the unread remainder is never
+/// pulled.
+pub(crate) async fn read_limited_body(body: Body, limit: usize) -> BoundedBody {
+    let mut frames = body.into_data_stream();
+    let mut bytes = Vec::new();
+    let mut bytes_in = 0u64;
+    let mut failure = None;
+    while let Some(frame) = frames.next().await {
+        match frame {
+            Ok(chunk) => {
+                bytes_in += chunk.len() as u64;
+                if bytes_in > limit as u64 {
+                    failure = Some(chat::ChatFailure {
+                        status: StatusCode::BAD_REQUEST,
+                        code: "invalid_request",
+                        message: format!("request body exceeds the {limit} byte limit"),
+                        retry_after: None,
+                        detail: None,
+                    });
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "request body rejected");
+                failure = Some(chat::ChatFailure {
+                    status: StatusCode::BAD_REQUEST,
+                    code: "invalid_request",
+                    message: "could not read the request body".to_string(),
+                    retry_after: None,
+                    detail: None,
+                });
+                break;
+            }
+        }
+    }
+    BoundedBody {
+        body: bytes,
+        bytes_in,
+        failure,
     }
 }

@@ -185,7 +185,7 @@ mod tests {
     use super::*;
 
     /// The 25 engine tables (SPLIT_PLAN.md §3.1), in `sqlite_master` order.
-    const ENGINE_TABLES: [&str; 25] = [
+    const ENGINE_TABLES: [&str; 26] = [
         "benchmark_sync_runs",
         "benchmarks",
         "breaker_trips",
@@ -193,6 +193,7 @@ mod tests {
         "combo_sticky_choices",
         "connector_runs",
         "db_meta",
+        "model_aliases",
         "model_quality_overrides",
         "model_registry",
         "models",
@@ -338,7 +339,7 @@ mod tests {
         let expected: Vec<String> = ENGINE_TABLES.iter().map(|name| name.to_string()).collect();
         assert_eq!(
             tables, expected,
-            "the engine schema is the 25 engine tables"
+            "the engine schema is the 26 engine tables"
         );
         for gateway_table in GATEWAY_TABLES {
             assert!(
@@ -346,24 +347,43 @@ mod tests {
                 "the engine schema must not create {gateway_table}: {tables:?}"
             );
         }
+        let versions = applied_versions(&pool).await;
         assert_eq!(
-            applied_versions(&pool).await,
-            vec![1001],
-            "only the engine baseline is applied"
+            versions.first(),
+            Some(&1001),
+            "the engine range starts at the baseline: {versions:?}"
+        );
+        assert_eq!(
+            versions.last(),
+            Some(&1003),
+            "the engine range ends at the newest refinement: {versions:?}"
+        );
+        assert!(
+            versions
+                .iter()
+                .all(|version| (1001..2001).contains(version)),
+            "only the engine range is applied: {versions:?}"
         );
 
         drop(pool);
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// The gateway set is `0001`-`0032` plus `1001`: a fresh gateway database
-    /// keeps all 33 tables and records the baseline once.
+    /// A gateway database applies the frozen `0001`-`0032` range, its `5001`+
+    /// forward range, and the current engine range; the engine-only database
+    /// must carry the same engine tables and columns.
     #[tokio::test]
     async fn engine_and_gateway_schemas_agree() {
         let dir = temp_dir("engine-parity");
         let gateway_path = dir.join("gateway.db");
         let engine_path = dir.join("engine.db");
-        apply(&gateway_path, &LEGACY_MIGRATOR).await;
+        let gateway_migrator = migrator_for_host(
+            LEGACY_MIGRATOR
+                .iter()
+                .chain(GATEWAY_FORWARD_MIGRATOR.iter())
+                .cloned(),
+        );
+        apply(&gateway_path, &gateway_migrator).await;
         apply(&engine_path, &ENGINE_MIGRATOR).await;
 
         let gateway = read_pool(&gateway_path).await;

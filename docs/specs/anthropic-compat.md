@@ -1,0 +1,353 @@
+# Spec: Anthropic-compatible `/v1/messages` and model aliases
+
+Status: proposed 2026-12-09. Owner: chief-of-staff (session
+`anthropic-compat`). Conventions: [`AGENTS.md`](../../AGENTS.md). Decisions:
+D77 (the surface), D78 (aliases). Supersedes the "no non-OpenAI wire
+protocols" clause of D3; it does not supersede D3's rule that providers are
+reached in one wire format — the outbound side stays OpenAI for now.
+
+## Goal
+
+A client that speaks the Anthropic Messages API (Claude Code, the official
+Python/TypeScript SDKs) points its base URL at the gateway and works: text,
+images, tools, streaming, `count_tokens`, the same catalog and combos, the same
+budgets, breakers, logs and usage rows. Separately, an operator can give any
+catalog model or combo an alternate public name (an **alias**), usable on both
+the OpenAI and Anthropic surfaces and visible in `GET /v1/models`.
+
+## Scope
+
+1. `POST /v1/messages` — JSON and SSE.
+2. `POST /v1/messages/count_tokens`.
+3. `pareto-core/src/protocol/anthropic/` — inbound translation, response
+   rendering, SSE translation, Anthropic error rendering. No DB, routing,
+   upstream or settlement code in this module.
+4. Migration `migrations-engine/1003_model_aliases.sql` plus resolution on both surfaces.
+5. Alias entries in `GET /v1/models`.
+6. `GET/POST/PATCH/DELETE /api/aliases` (admin plane, CSRF on mutations) and
+   an `/aliases` console page.
+
+## Wire contract
+
+### Authentication and headers
+
+| Header | Behaviour |
+| --- | --- |
+| `x-api-key` | The API key, same lookup as `Authorization: Bearer` (D39/D40 rules apply) |
+| `Authorization: Bearer` | Accepted as an alternative, for clients configured with `ANTHROPIC_AUTH_TOKEN` |
+| `anthropic-version` | Accepted, value not enforced (baseline `2023-06-01`) |
+| `anthropic-beta` | Accepted and ignored |
+| `x-session-id` | Sticky-combo hint, as on `/v1/chat/completions` |
+| `x-claude-code-session-id` | Sticky-combo hint when `x-session-id` is absent (Claude Code's per-session id) |
+| `request-id` | Set on every response, success or error, equal to the server request id |
+| `x-request-id` | Set as well, matching the existing data plane |
+
+Unknown top-level request fields are ignored, not rejected: the SDK adds
+parameters over time (`service_tier`, `speed`, `output_config`, …) and a
+gateway that rejects them breaks on an SDK upgrade. Unknown *content block*
+types and server tools are rejected (see the translation table); silently
+dropping those would change the meaning of the conversation.
+
+### `/v1/messages` request
+
+```jsonc
+{
+  "model": "combo:fast",          // alias, upstream_model_id, models.id, canonical_name, or combo:<name>
+  "max_tokens": 1024,             // required; 400 invalid_request_error when absent
+  "messages": [ ... ],
+  "system": "..." | [{"type":"text","text":"..."}],
+  "tools": [{"name":"get_weather","description":"...","input_schema":{...}}],
+  "tool_choice": {"type":"auto"} | {"type":"any"} | {"type":"tool","name":"..."} | {"type":"none"},
+  "temperature": 0.7, "top_p": 1.0, "stop_sequences": ["..."],
+  "stream": false,
+  "metadata": {"user_id": "..."},
+  "thinking": {...}, "cache_control": {...}   // accepted and ignored
+}
+```
+
+### Translation table (Anthropic → internal OpenAI-shaped request)
+
+| Anthropic input | Internal form |
+| --- | --- |
+| `system` string or text blocks | One `system` message; block texts joined with `\n\n`; `cache_control` stripped |
+| a message with `role: "system"` | An in-place `system` message (Claude Code sends mid-conversation system messages) |
+| `text` block | Text content (string when the message is text-only, part array otherwise) |
+| `image` with `source.type=base64` | `image_url` part with a `data:<media_type>;base64,...` URL |
+| `image` with `source.type=url` | `image_url` part with the URL |
+| assistant `tool_use` block | `tool_calls` entry: `id`, `function.name`, `function.arguments` = the input as a JSON string |
+| user `tool_result` block | One `tool`-role message per result, immediately after the assistant turn, in order; text content flattened |
+| `thinking`, `redacted_thinking` block | Dropped (`thinking: {"type":"adaptive"}` is a request field, also ignored) |
+| `document`, `search_result`, citations, image inside `tool_result` | `400 invalid_request_error`, code `unsupported_content` |
+| `tools[]` | `{"type":"function","function":{"name","description","parameters": input_schema}}` |
+| server tools (an entry with a `type` field such as `web_search_20250305`) | `400`, code `unsupported_tool` |
+| `tool_choice` `auto` / `any` / `tool` / `none` | `"auto"` / `"required"` / `{"type":"function","function":{"name"}}` / `"none"` |
+| `stop_sequences` | `stop` |
+| `temperature`, `top_p` | Passed through unchanged |
+| `top_k` | Dropped (no OpenAI equivalent) |
+| `metadata.user_id` | Sticky session hint, used only when neither `x-session-id` nor `x-claude-code-session-id` is present |
+| `stream: true` | `stream: true` plus `stream_options: {"include_usage": true}`, so the final usage chunk arrives |
+
+`max_tokens` is forwarded as-is. Body-size limit: the existing
+`GATEWAY_MAX_BODY_BYTES` applies unchanged.
+
+### `/v1/messages` non-streaming response
+
+```jsonc
+{
+  "id": "msg_<request-ulid>",
+  "type": "message",
+  "role": "assistant",
+  "model": "<the model string the client sent>",
+  "content": [
+    {"type": "text", "text": "..."},
+    {"type": "tool_use", "id": "call_...", "name": "...", "input": {...}}
+  ],
+  "stop_reason": "end_turn" | "max_tokens" | "stop_sequence" | "tool_use" | "refusal" | null,
+  "stop_sequence": "..." | null,
+  "usage": {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+}
+```
+
+`stop_reason` mapping: `stop` → `end_turn`, and `stop_sequence` when the text
+tails one of the requested sequences; `length` → `max_tokens`; `tool_calls` →
+`tool_use`; `content_filter` → `refusal`; missing → `null`.
+
+`input` is the parsed `arguments` object. If the upstream arguments are not a
+JSON object, `input` is `{}` and a warning is logged; the raw string is never
+returned in `input`.
+
+### `/v1/messages` streaming
+
+Anthropic event sequence, one JSON object per `event:` + `data:` pair, no
+`[DONE]` terminator:
+
+1. `message_start` — the message with empty `content`, `stop_reason: null`,
+   and `usage.input_tokens` set to the reservation estimate, `output_tokens: 0`,
+   cache fields `0`.
+2. For each content block, in order: `content_block_start`, zero or more
+   `content_block_delta`, `content_block_stop`. Text streams as `text_delta`
+   with the block index. Tool calls stream as one `tool_use` block each
+   (`input: {}` at start) with `input_json_delta` / `partial_json`.
+3. `message_delta` — `stop_reason`, `stop_sequence`, and the final `usage`
+   (`input_tokens`, `output_tokens`; cache fields `0`).
+4. `message_stop`.
+
+Tool-call arguments are buffered until the upstream's `finish_reason` so the
+blocks can be emitted sequentially with stable indices; parallel OpenAI tool
+calls therefore arrive after the text, never interleaved. Text is flushed on
+every upstream chunk and is not buffered.
+
+A `ping` event is emitted whenever no other event has been written for 15
+seconds, and once before `message_stop` if the stream has been idle that long.
+Claude Code aborts a response after its streaming idle timeout, and the OpenAI
+upstream's reasoning pauses can leave the translated stream silent; the
+upstream's own `: keep-alive` comments are not forwarded as data. `ping` is not
+a content event and does not change the sequence above.
+
+A failure after the first byte cannot change the HTTP status: it is emitted as
+`event: error` with the Anthropic envelope, followed by the end of the stream.
+No `message_stop` and no `[DONE]` follow an error.
+
+### Errors
+
+Every error on this surface uses the Anthropic envelope:
+
+```json
+{"type": "error", "error": {"type": "invalid_request_error", "message": "..."}}
+```
+
+| Status | Anthropic error type |
+| --- | --- |
+| 400 | `invalid_request_error` |
+| 401 | `authentication_error` |
+| 402 | `permission_error` |
+| 403 | `permission_error` |
+| 404 | `not_found_error` |
+| 413 | `request_too_large` |
+| 429 | `rate_limit_error` |
+| 5xx | `api_error` |
+
+The existing uniform body (`{error: {code, message, request_id}}`) stays on the
+OpenAI surface; the Anthropic surface carries the code in the message text only
+when it adds information. The `request-id` header is always present.
+
+### `/v1/messages/count_tokens`
+
+Request: `model`, `messages`, optional `system`, `tools`, `tool_choice`.
+Response: `{"input_tokens": N}`. The number is the same reservation estimate
+the chat pipeline uses (message text, tool schemas, image payload size), not an
+exact provider tokenizer; the README says so. It reads no usage and enforces no
+budget, exactly like the pipeline's pre-flight estimate.
+
+## Claude Code client facts
+
+Verified 2026-12-09 against
+[`code.claude.com/docs/en/llm-gateway-protocol`](https://code.claude.com/docs/en/llm-gateway-protocol):
+
+- Inference posts to `/v1/messages?beta=true`; the query string is ignored.
+- A `HEAD /api/hello` connection-warming probe may arrive and may be rejected.
+- The session header is `x-claude-code-session-id`; `x-claude-code-agent-id` and
+  `x-claude-code-parent-agent-id` identify subagents and are not user ids.
+- For a model id it does not recognize (a gateway alias), Claude Code sends
+  `thinking: {"type": "adaptive"}` and may send mid-conversation system
+  messages. Both are handled by the ignore rule and the in-place system message.
+- It reads the stream event by event and expects the full sequence through
+  `message_delta` and `message_stop`; a body that ends after a
+  `content_block_start` is treated as a dropped connection.
+- It aborts after its streaming idle timeout; SSE `ping` events can be the only
+  bytes during a reasoning pause, so the translator emits its own.
+- Gateway model discovery is opt-in (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`),
+  calls `GET /v1/models?limit=1000`, reads `id` / `display_name` /
+  `description`, and keeps only ids containing `claude` or `anthropic`. The
+  existing listing already answers that shape; no Anthropic-specific models
+  endpoint is added.
+- For an unrecognized id it assumes a 1M context window and the current
+  capabilities; the client-side `modelOverrides` setting is the supported way
+  to correct both for an alias.
+
+## Model aliases
+
+### Schema (`crates/pareto-core/migrations-engine/1003_model_aliases.sql`)
+
+The table belongs to the engine, so it lands in the engine range that every
+host applies (ADR 0008); the frozen gateway range `0001`-`0032` is not
+extended.
+
+```sql
+CREATE TABLE model_aliases (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    target     TEXT NOT NULL,
+    enabled    INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX model_aliases_name_unique ON model_aliases(name COLLATE NOCASE);
+CREATE INDEX model_aliases_target ON model_aliases(target);
+```
+
+### Resolution rules
+
+1. Before the normal lookup, on **both** `/v1/chat/completions` and
+   `/v1/messages`: an enabled alias whose `name` matches `model` (NOCASE)
+   replaces `model` with its `target`, then normal resolution continues.
+2. A disabled alias is treated as absent. If the name is not otherwise
+   callable, the request gets the usual `model_not_found`.
+3. An enabled alias whose target no longer resolves (model disabled/removed,
+   combo deleted) answers `404 model_not_found` with a message naming both the
+   alias and the target. It never falls through to another model silently.
+4. `name` is unique NOCASE and must not equal any currently callable id:
+   `upstream_model_id`, `models.id`, `canonical_name` (NOCASE), a `combo:<name>`
+   id, or another alias. Creating or renaming onto one returns
+   `409 alias_name_taken`.
+5. `target` must resolve to at least one routable candidate at write time;
+   otherwise `400 invalid_target`.
+6. Names beginning with `combo:` are rejected (`400 invalid_name`).
+7. No new grant rows are created for an alias. Access is evaluated on the
+   target's offerings, exactly as if the client had sent the target.
+
+### `GET /v1/models`
+
+The access-filtered listing gains one entry per enabled alias whose target has
+at least one offering visible to the caller. The entry mirrors the target's
+`V1Model` (limits, modalities, price, reasoning) with:
+
+- `id` = the alias name,
+- `name` = the alias name,
+- `alias_of` = the current callable id of the target (a new optional field;
+  absent for real models).
+
+The target's own entry stays. A caller who cannot see the target does not see
+the alias.
+
+### Admin API (`/api/aliases`, admin only, CSRF on mutations)
+
+```jsonc
+// GET /api/aliases
+{"data": [{"id": "...", "name": "claude-sonnet-4-5", "target": "combo:fast",
+           "target_kind": "combo", "enabled": true, "resolves": true,
+           "created_at": "...", "updated_at": "..."}]}
+// POST /api/aliases        {"name": "...", "target": "...", "enabled": true}
+// PATCH /api/aliases/{id}  {"name": "...", "target": "...", "enabled": false}
+// DELETE /api/aliases/{id}
+```
+
+`target_kind` is `combo` when the target starts with `combo:`, else `model`.
+`resolves` is computed at read time. Mutations write an audit row like the
+other admin resources, and the list is ordered by `name` NOCASE.
+
+### Console
+
+- Route `/aliases`, nav entry **Aliases** in the Models group, admin only.
+- Table: alias, target, kind badge, enabled, row actions (edit, delete).
+- A **Suggestions** section above the table lists a static, dated set of
+  Anthropic model ids with display name and context window; each row shows
+  `Mapped` (with the target) or a **Map** button that opens the add dialog with
+  the name prefilled. Adding a name that is not in the list is always allowed.
+- Add/edit dialog: name field, target combobox over the same model+combo list
+  the console already uses, enabled switch.
+- Reuse `web/src/app/ui/` primitives; no new primitive is expected. If one is
+  added, `/styleguide` gets it in the same change.
+- Both themes and 390px are checked; keyboard and focus behaviour follow the
+  existing dialog primitives.
+
+## Documentation
+
+- README: add the `/v1/messages` row to the API table and a short
+  "Anthropic-compatible clients" section with the Claude Code environment
+  (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY`,
+  `ANTHROPIC_MODEL`), plus the aliases paragraph. Document that Claude Code's
+  gateway model discovery (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`)
+  reads the existing `/v1/models` and keeps only ids containing `claude` or
+  `anthropic`, and that `modelOverrides` on the client supplies the context
+  window and capabilities for an alias.
+- `docs/live-verification.md`: a Claude Code smoke procedure (streamed answer,
+  one tool call, one aliased model).
+- D77 and D78 in `docs/research/05-decisions.md`.
+- No change to `/openapi.json`: that document describes the OpenAI surface.
+  The Anthropic surface is documented by this spec and the README.
+
+## Non-goals
+
+- Native Anthropic **upstream** providers (D77 keeps the outbound OpenAI wire;
+  the seam is `pareto-core/src/upstream/`).
+- Extended thinking, prompt caching and `cache_control` semantics.
+- `document`/PDF, citations, server tools, MCP connectors, batches, Files,
+  `/v1/complete`, and an Anthropic-shaped `/v1/models`.
+- Exact Anthropic tokenization.
+
+## Acceptance
+
+- A fixture test drives a full Anthropic request through a scripted upstream
+  and asserts the translated OpenAI request bytes (model, messages, tools,
+  tool_choice, stop, stream_options).
+- Non-streaming response: text, tool_use with parsed input, stop reason and
+  stop sequence detection, usage mapping with zeroed cache fields.
+- Streaming: the exact event sequence for text-only, text+tool, and
+  tool-only answers; block indices stable; a mid-stream upstream failure
+  produces `event: error` and ends without `message_stop`.
+- Errors: 400/401/402/403/404/429/5xx produce the Anthropic envelope and the
+  `request-id` header; a missing `max_tokens` is a 400.
+- Auth: `x-api-key` and `Authorization: Bearer` both authenticate; a bad key
+  is `authentication_error`.
+- Aliases: create/rename/delete; NOCASE uniqueness; shadowing rejected with
+  409; invalid target 400; a model resolvable only through an alias works on
+  both surfaces; a disabled alias falls through to `model_not_found`; a target
+  removed after creation gives the explicit 404.
+- `/v1/models`: the alias appears for a caller who can see the target and not
+  for one who cannot; `alias_of` names the target.
+- Console: `/aliases` lists, creates, edits and deletes; suggestions prefill;
+  light/dark/390px verified in the browser; component tests cover the dialog
+  and the error path.
+- `just check` passes.
+
+## Risks
+
+| Risk | Impact | Mitigation |
+| --- | --- | --- |
+| SSE parse/re-encode per chunk | latency and CPU on long streams | adapter works on borrowed frames; the existing 200-stream load test is extended with an Anthropic case |
+| Providers ignore `stream_options.include_usage` | `message_delta` usage is an estimate | estimate is labelled as such; usage rows keep the existing estimator fallback |
+| One PR for five layers | review burden | separate commits per layer; the spec is the review map |
+| Alias shadowing | two meanings for one name | write-time rejection plus the explicit broken-target 404 |
+| `finish_reason` arrives before the usage chunk | `message_delta` must wait | translator holds the terminal events until the stream ends |
+| A silent reasoning pause on the OpenAI upstream | Claude Code aborts on its idle timeout | translator emits `ping` after 15 s without output |

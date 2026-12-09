@@ -43,7 +43,8 @@ project rules.
 
 ## Non-goals (v1)
 
-Public signup, email flows, SSO, non-OpenAI wire protocols, MCP/A2A, Electron,
+Public signup, email flows, SSO, non-OpenAI **provider** wire protocols (an
+Anthropic-compatible inbound surface is in scope, D77), MCP/A2A, Electron,
 MITM, compression, embeddings/images, i18n, multi-node deployment.
 
 ## Repository layout
@@ -212,7 +213,8 @@ Acceptance:
 ## Later (explicitly out of scope now)
 
 User-defined price API extraction, prompt-cache affinity, request dedup,
-compression with savings accounting, non-OpenAI protocols, multi-instance.
+compression with savings accounting, native Anthropic/Gemini provider protocols
+(D77 adds the Anthropic-compatible inbound surface), multi-instance.
 
 ---
 

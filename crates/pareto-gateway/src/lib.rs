@@ -31,6 +31,8 @@ pub mod tls;
 pub mod users;
 
 #[cfg(test)]
+mod anthropic_tests;
+#[cfg(test)]
 mod catalog_discovery_tests;
 #[cfg(test)]
 mod catalog_overview_tests;

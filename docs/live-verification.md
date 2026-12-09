@@ -55,6 +55,58 @@ rows so you can compare `cost_usd`, tokens and `error_class`.
 Useful overrides: `GATEWAY_URL`, `OPENROUTER_BASE`, `SAIL_BASE`,
 `OR_MODEL`, `SAIL_MODEL`.
 
+## Anthropic-compatible surface (Claude Code)
+
+This half needs no provider passthrough of Anthropic features: it exercises the
+inbound translation onto an OpenAI-compatible offering.
+
+```bash
+# with the gateway running and at least one routable model or alias
+KEY=pk_live_...                       # an API key from the console
+BASE=http://127.0.0.1:8081
+
+# non-streaming
+curl -sS "$BASE/v1/messages" \
+  -H "x-api-key: $KEY" -H 'anthropic-version: 2023-06-01' \
+  -H 'content-type: application/json' \
+  -d '{"model":"claude-sonnet-4-5","max_tokens":128,
+       "messages":[{"role":"user","content":"Say hello in five words."}]}'
+
+# streaming: expect message_start, content_block_*, message_delta, message_stop
+curl -sSN "$BASE/v1/messages" \
+  -H "x-api-key: $KEY" -H 'content-type: application/json' \
+  -d '{"model":"claude-sonnet-4-5","max_tokens":128,"stream":true,
+       "messages":[{"role":"user","content":"Count to three."}]}'
+
+# token estimate
+curl -sS "$BASE/v1/messages/count_tokens" \
+  -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -d '{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}'
+```
+
+Then run Claude Code itself:
+
+```bash
+export ANTHROPIC_BASE_URL=$BASE
+export ANTHROPIC_AUTH_TOKEN=$KEY
+export ANTHROPIC_MODEL=claude-sonnet-4-5
+claude -p "List the files in this directory and read the smallest one."
+```
+
+Check:
+
+- The stream arrives incrementally (no stall before the first text), and a
+  reasoning pause produces `ping` events rather than silence.
+- A tool-using prompt returns `stop_reason: "tool_use"` and Claude Code runs the
+  tool and continues the conversation.
+- The request log shows the `POST /v1/messages` path, the alias as the requested
+  model, the resolved target, and usage rows.
+- `GET /v1/models` includes the alias with `alias_of`; with
+  `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` the `/model` picker lists ids
+  containing `claude` or `anthropic`.
+- With no `max_tokens`, the gateway answers 400 with the Anthropic error
+  envelope.
+
 ## What to check by hand afterwards
 
 - `/models`: the discovered offerings appear with prices (after a price sync)

@@ -2263,6 +2263,7 @@ where
             modalities,
             price: None,
             reasoning,
+            alias_of: None,
         };
         entries.push(ComboV1Entry {
             model,

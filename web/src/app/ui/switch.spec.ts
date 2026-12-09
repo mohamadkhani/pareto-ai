@@ -22,6 +22,18 @@ describe('UiSwitch', () => {
     expect(root.textContent).toContain('Offering enabled');
   });
 
+  it('prefers an explicit aria-label over the visible label', async () => {
+    const fixture = await create();
+    fixture.componentRef.setInput('ariaLabel', 'Alias claude-sonnet-5-5 enabled');
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+
+    expect(root.querySelector('button')?.getAttribute('aria-label')).toBe(
+      'Alias claude-sonnet-5-5 enabled',
+    );
+    expect(root.textContent).toContain('Offering enabled');
+  });
+
   it('toggles through the two-way checked model', async () => {
     const fixture = await create();
     const root = fixture.nativeElement as HTMLElement;
