@@ -16,10 +16,11 @@ use crate::AppState;
 use crate::auth::{ClientIp, RequireAdmin};
 use crate::routes::bad_body;
 use pareto_core::catalog::{
-    self, Actor, ModelInput, ModelPatch, ModelView, ModelsOverview, OfferingCapabilitiesInput,
-    OfferingCapabilitiesView, OfferingInput, OfferingPatch, OfferingView, OverviewQuery,
-    PriceInput, PriceView, V1ModelList,
+    self, Actor, ModelInput, ModelPatch, ModelsOverview, OfferingCapabilitiesInput,
+    OfferingCapabilitiesView, OfferingInput, OfferingPatch, OverviewQuery, PriceInput, V1ModelList,
 };
+
+pub use pareto_admin_types::{ModelView, OfferingView, PriceView};
 use pareto_core::error::{self, ApiError, ErrorBody};
 
 // ---------------------------------------------------------------------------
