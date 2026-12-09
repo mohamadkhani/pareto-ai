@@ -159,7 +159,55 @@ retroactively, because the one-time repair only uses spelling identity. Check
 the upstream license before redistributing the data; see
 [`docs/research/03-data-sources.md`](docs/research/03-data-sources.md).
 
-### HTTPS on a domain
+### API surfaces
+
+| Surface | Routes | Authentication |
+| --- | --- | --- |
+| OpenAI-compatible | `POST /v1/chat/completions`, `GET /v1/models` | `Authorization: Bearer pk_live_…` or an admin session |
+| Anthropic-compatible | `POST /v1/messages`, `POST /v1/messages/count_tokens` | `x-api-key: pk_live_…` or `Authorization: Bearer pk_live_…` |
+
+Both surfaces share the same catalog, combos, aliases, budgets, breakers, usage
+rows and request logs. The Anthropic surface is documented in
+[`docs/specs/anthropic-compat.md`](docs/specs/anthropic-compat.md); it is not
+part of `/openapi.json`.
+
+### Anthropic-compatible clients
+
+Point Claude Code at the gateway. `ANTHROPIC_AUTH_TOKEN` arrives as a Bearer
+token and `ANTHROPIC_API_KEY` as `x-api-key`; either one works.
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8081
+export ANTHROPIC_AUTH_TOKEN=pk_live_...
+export ANTHROPIC_MODEL=claude-sonnet-4-5   # an alias, a model id, or combo:<name>
+claude
+```
+
+The base URL is the gateway root; the client appends `/v1/messages` itself.
+`anthropic-version` and `anthropic-beta` are accepted and not enforced.
+Extended thinking, prompt caching (`cache_control`), documents, server tools and
+batches are not supported: the first two are accepted and ignored, the rest are
+rejected with a 400. `count_tokens` returns the gateway's reservation estimate,
+not an exact Anthropic tokenizer.
+
+Claude Code's gateway model discovery is opt-in
+(`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`). It reads the existing
+`GET /v1/models` and keeps only ids containing `claude` or `anthropic`. For an
+alias, set `modelOverrides` in the client settings to declare the real context
+window and capabilities; Claude Code otherwise assumes 1M tokens.
+
+### Model aliases
+
+An alias is an operator-chosen public name for a catalog model or a combo. It
+works on both API surfaces and appears in `GET /v1/models` as an additional
+entry whose `alias_of` field names the target. Aliases carry no grants of their
+own: access and budgets are evaluated on the target. Names are unique
+case-insensitively and may not shadow an existing model or combo id; a target
+that later becomes unroutable answers `404 model_not_found` instead of silently
+falling back. Manage them on the console's **Aliases** page or through
+`/api/aliases`.
+
+## HTTPS on a domain
 
 When the gateway is meant to be reached at a public hostname, it can manage its
 own certificate (decision D54). Point the domain's DNS at the host, open ports
@@ -293,7 +341,7 @@ run it and open `http://127.0.0.1:8081/` (see *Run* above). See
 | `GATEWAY_HTTP01_ON_DEMAND` | unset | Set to `1` to bind port 80 only while an ACME HTTP-01 challenge is being answered, and release it as soon as the attempt ends. A start with a usable stored certificate never binds port 80; each renewal attempt reopens it briefly about 30 days before expiry. Between attempts there is no process on port 80 and no HTTP→HTTPS redirect. The process must keep `CAP_NET_BIND_SERVICE` for its lifetime. Without the variable, port 80 stays bound for challenges and redirects (D75). |
 | `GATEWAY_ACME_DIRECTORY` | Let's Encrypt production | ACME directory URL. Use `https://acme-staging-v02.api.letsencrypt.org/directory` for a staging dry run. |
 | `GATEWAY_TRUSTED_PROXY` | unset | Comma-separated IPv4/IPv6 CIDRs of reverse proxies allowed to vouch for the client address via `X-Forwarded-For`/`X-Real-IP` (e.g. `10.0.0.0/8,127.0.0.1/32`). This decides the client IP used for login rate limiting and audit rows: when unset, the peer address is the client and those headers are ignored ([review finding 4](docs/reviews/2026-11-16-m1-backend.md)). Startup warns when listening on a non-loopback address without it. |
-| `GATEWAY_MAX_BODY_BYTES` | `33554432` (32 MiB) | Largest `POST /v1/chat/completions` request body. The only conversation-length bound: there is no message-count limit (D62). |
+| `GATEWAY_MAX_BODY_BYTES` | `33554432` (32 MiB) | Largest `POST /v1/chat/completions` or `POST /v1/messages` request body. The only conversation-length bound: there is no message-count limit (D62). |
 | `GATEWAY_TIMEOUT_CONNECT_MS` | `10000` | Upstream TCP connect timeout |
 | `GATEWAY_TIMEOUT_FIRST_BYTE_MS` | `30000` | Budget from upstream request start to the first response byte |
 | `GATEWAY_TIMEOUT_IDLE_MS` | `60000` | Maximum gap between upstream body chunks |
