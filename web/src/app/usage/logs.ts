@@ -602,6 +602,48 @@ export class Logs {
   }
 
   /**
+   * The provider's own cost for the row (OpenRouter's `usage.cost`), or '—'
+   * when it did not report one. Observational: the Cost column above is the
+   * number budgets and reports enforce.
+   */
+  protected reportedCostText(entry: RequestLogEntry): string {
+    return entry.reported_cost_usd === null ? '—' : formatUsdPrecise(entry.reported_cost_usd);
+  }
+
+  /** `reported − computed`, or `null` unless both numbers exist. */
+  private costDelta(entry: RequestLogEntry): number | null {
+    if (this.isMoneyEvent(entry) || entry.cost_usd === null || entry.reported_cost_usd === null) {
+      return null;
+    }
+    // Round away binary-float noise: 0.11 − 0.12 must read as one cent, not
+    // as a sub-cent value with a different precision rule.
+    return Math.round((entry.reported_cost_usd - entry.cost_usd) * 1e6) / 1e6;
+  }
+
+  /** Signed difference from the computed cost, '' when unknown or zero. */
+  protected deltaText(entry: RequestLogEntry): string {
+    const delta = this.costDelta(entry);
+    if (delta === null || delta === 0) {
+      return '';
+    }
+    return `${delta > 0 ? '+' : '−'}${formatUsdPrecise(Math.abs(delta))}`;
+  }
+
+  /** Signed percentage of the computed cost; '' when it is unknown or zero. */
+  protected deltaPercent(entry: RequestLogEntry): string {
+    const delta = this.costDelta(entry);
+    if (delta === null || delta === 0 || entry.cost_usd === null || entry.cost_usd === 0) {
+      return '';
+    }
+    return `${delta > 0 ? '+' : '−'}${Math.abs((delta / entry.cost_usd) * 100).toFixed(1)}%`;
+  }
+
+  /** True when the provider charged more than we computed (our price is low). */
+  protected deltaOver(entry: RequestLogEntry): boolean {
+    return (this.costDelta(entry) ?? 0) > 0;
+  }
+
+  /**
    * The largest value each graph column scales against, over the rows currently
    * loaded (D64). Every metric column draws the same bar, so scaling each to its
    * own column keeps one column's numbers comparable with each other — the

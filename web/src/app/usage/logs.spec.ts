@@ -67,6 +67,7 @@ function entry(i: number, overrides: Partial<RequestLogEntry> = {}): RequestLogE
     input_tokens: 100,
     output_tokens: 50,
     cost_usd: 0.25,
+    reported_cost_usd: null,
     tokens_estimated: 120,
     latency_ms: 800,
     lifecycle: 'settled',
@@ -482,6 +483,7 @@ describe('Logs', () => {
       'Status',
       'Error',
       'Cost',
+      'Provider reported',
       'Tokens',
       'Latency',
       'Details',
@@ -672,6 +674,33 @@ describe('Logs', () => {
       cell.textContent?.trim(),
     );
     expect(cells).toEqual(['$0.000123', '$0.0234', '$2.10', '—', '—']);
+  });
+
+  it('shows the provider-reported cost and its signed delta', async () => {
+    fetchMock.respond(
+      jsonResponse(200, {
+        entries: [
+          entry(0, { cost_usd: 0.25, reported_cost_usd: 0.27 }),
+          entry(1, { cost_usd: 0.25, reported_cost_usd: null }),
+          entry(2, { cost_usd: null, reported_cost_usd: 0.3 }),
+        ],
+      }),
+    );
+    fetchMock.respond(jsonResponse(200, [userFixture()]));
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    const values = Array.from(root.querySelectorAll('td.col-reported .metric-value')).map((cell) =>
+      cell.textContent?.trim(),
+    );
+    expect(values).toEqual(['$0.2700', '—', '$0.3000']);
+
+    const deltas = Array.from(root.querySelectorAll('td.col-reported .metric-delta'));
+    // Only the row with both numbers gets a delta: +$0.0200 (+8.0%).
+    expect(deltas).toHaveLength(1);
+    expect(deltas[0]?.textContent?.trim()).toBe('+$0.0200');
+    expect(deltas[0]?.getAttribute('title')).toContain('+8.0%');
+    expect(deltas[0]?.classList.contains('over')).toBe(true);
   });
 
   it('shows the origin error with the provider status, code, and message', async () => {

@@ -59,6 +59,7 @@ function logFixture(overrides: Partial<RequestLogEntry> = {}): RequestLogEntry {
     input_tokens: 100,
     output_tokens: 50,
     cost_usd: 0.25,
+    reported_cost_usd: null,
     tokens_estimated: 120,
     latency_ms: 800,
     lifecycle: 'settled',

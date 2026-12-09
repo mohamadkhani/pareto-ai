@@ -29,13 +29,18 @@ use crate::upstream::detail::ProviderError;
 /// upstream omits stay `None` and are stored as NULL — never as 0. A negative
 /// count is garbage from a broken upstream and is clamped to `0` at parse
 /// time (review M2) so no downstream arithmetic can ever *credit* a budget.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Usage {
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
     pub cache_read_tokens: Option<i64>,
     pub cache_write_tokens: Option<i64>,
     pub reasoning_tokens: Option<i64>,
+    /// The provider's own cost for the request in USD, when it reports one
+    /// (OpenRouter's `usage.cost`). Observational only: it never replaces the
+    /// cost computed from the offering's price row. Absent, negative or
+    /// non-finite stays `None`.
+    pub reported_cost_usd: Option<f64>,
 }
 
 /// One non-negative token count from the `usage` object: missing or negative
@@ -45,6 +50,16 @@ fn non_negative_int(value: &serde_json::Value, key: &str) -> Option<i64> {
         .get(key)
         .and_then(serde_json::Value::as_i64)
         .map(|count| count.max(0))
+}
+
+/// One non-negative, finite dollar amount from the `usage` object. A negative
+/// or non-finite value is garbage (it could only credit the operator) and
+/// becomes `None`; a JSON string is not a number and also stays `None`.
+fn non_negative_amount(value: &serde_json::Value, key: &str) -> Option<f64> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_f64)
+        .filter(|amount| amount.is_finite() && *amount >= 0.0)
 }
 
 /// Extracts `usage` from a chunk object or a non-streaming response body.
@@ -70,6 +85,7 @@ pub fn usage_from_json(value: &serde_json::Value) -> Option<Usage> {
             &["cache_creation_tokens", "cache_creation_input_tokens"],
         ),
         reasoning_tokens: details_int("completion_tokens_details", &["reasoning_tokens"]),
+        reported_cost_usd: non_negative_amount(usage, "cost"),
     })
 }
 
@@ -250,7 +266,7 @@ mod tests {
         inspector.push(
             b"data: {\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\
              \"prompt_tokens_details\":{\"cached_tokens\":3,\"cache_creation_tokens\":2},\
-             \"completion_tokens_details\":{\"reasoning_tokens\":4}}}\n\n",
+             \"completion_tokens_details\":{\"reasoning_tokens\":4},\"cost\":0.00123}}\n\n",
         );
         inspector.push(b"data: [DONE]\n\n");
         assert!(!inspector.truncated());
@@ -263,6 +279,7 @@ mod tests {
                 cache_read_tokens: Some(3),
                 cache_write_tokens: Some(2),
                 reasoning_tokens: Some(4),
+                reported_cost_usd: Some(0.00123),
             })
         );
     }
@@ -279,6 +296,7 @@ mod tests {
                 cache_read_tokens: None,
                 cache_write_tokens: None,
                 reasoning_tokens: None,
+                reported_cost_usd: None,
             })
         );
 
@@ -314,6 +332,7 @@ mod tests {
                 cache_read_tokens: Some(0),
                 cache_write_tokens: Some(0),
                 reasoning_tokens: Some(0),
+                reported_cost_usd: None,
             }),
             "negative counts book 0, never a credit"
         );
@@ -328,6 +347,50 @@ mod tests {
         let usage = extreme.usage.expect("usage");
         assert_eq!(usage.input_tokens, Some(i64::MAX));
         assert_eq!(usage.reasoning_tokens, Some(i64::MAX));
+    }
+
+    #[test]
+    fn provider_cost_is_optional_and_rejects_hostile_values() {
+        let usage_of = |payload: &str| {
+            let mut inspector = SseInspector::new();
+            inspector.push(format!("data: {payload}\n\n").as_bytes());
+            inspector.usage
+        };
+
+        // A plain number is kept; a known zero stays zero.
+        assert_eq!(
+            usage_of(r#"{"usage":{"cost":0.00123}}"#)
+                .unwrap()
+                .reported_cost_usd,
+            Some(0.00123)
+        );
+        assert_eq!(
+            usage_of(r#"{"usage":{"cost":0}}"#)
+                .unwrap()
+                .reported_cost_usd,
+            Some(0.0)
+        );
+        // Absent, null, a string, and a negative number are all unknown: the
+        // value can only ever inform the operator, never credit a budget.
+        assert_eq!(usage_of(r#"{"usage":{}}"#).unwrap().reported_cost_usd, None);
+        assert_eq!(
+            usage_of(r#"{"usage":{"cost":null}}"#)
+                .unwrap()
+                .reported_cost_usd,
+            None
+        );
+        assert_eq!(
+            usage_of(r#"{"usage":{"cost":"0.5"}}"#)
+                .unwrap()
+                .reported_cost_usd,
+            None
+        );
+        assert_eq!(
+            usage_of(r#"{"usage":{"cost":-1.0}}"#)
+                .unwrap()
+                .reported_cost_usd,
+            None
+        );
     }
 
     #[test]

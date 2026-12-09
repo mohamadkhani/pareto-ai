@@ -480,6 +480,11 @@ mod tests {
             "1001 is applied exactly once: {versions:?}"
         );
         assert_eq!(
+            versions.iter().filter(|version| **version == 1004).count(),
+            1,
+            "1004 is applied exactly once: {versions:?}"
+        );
+        assert_eq!(
             versions.iter().filter(|version| **version == 1003).count(),
             1,
             "1003 is applied exactly once: {versions:?}"

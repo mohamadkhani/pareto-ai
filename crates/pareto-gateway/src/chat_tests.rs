@@ -301,6 +301,7 @@ struct UsageRow {
     reasoning_tokens: Option<i64>,
     tokens_estimated: i64,
     cost_usd: Option<f64>,
+    reported_cost_usd: Option<f64>,
     latency_ms: Option<i64>,
     ttft_ms: Option<i64>,
     status: Option<i64>,
@@ -329,7 +330,7 @@ async fn usage_rows(app: &TestApp) -> Vec<UsageRow> {
     sqlx::query_as::<_, UsageRow>(
         "SELECT request_id, user_id, offering_id, model_id, input_tokens, output_tokens, \
              cache_read_tokens, cache_write_tokens, reasoning_tokens, tokens_estimated, \
-             cost_usd, latency_ms, ttft_ms, status, error_class \
+             cost_usd, reported_cost_usd, latency_ms, ttft_ms, status, error_class \
              FROM usage_events ORDER BY id",
     )
     .fetch_all(&app.state.pool)
@@ -377,6 +378,7 @@ async fn stream_with_usage_is_forwarded_and_settled() {
             "completion_tokens": 7,
             "prompt_tokens_details": {"cached_tokens": 3, "cache_creation_tokens": 2},
             "completion_tokens_details": {"reasoning_tokens": 4},
+            "cost": 0.00123,
         })),
     }])
     .await;
@@ -460,6 +462,11 @@ async fn stream_with_usage_is_forwarded_and_settled() {
     assert_eq!(row.reasoning_tokens, Some(4));
     assert_eq!(row.tokens_estimated, 0);
     assert!(row.cost_usd.is_none(), "cost accounting is M4's job");
+    assert_eq!(
+        row.reported_cost_usd,
+        Some(0.00123),
+        "the provider's own cost is kept even when our price row is missing"
+    );
     assert_eq!(row.status, Some(200));
     assert!(row.error_class.is_none());
     assert!(row.ttft_ms.is_some(), "ttft recorded from the first chunk");
@@ -607,6 +614,7 @@ async fn settled_usage_lookup_returns_the_actual_row_once() {
             "completion_tokens": 7,
             "prompt_tokens_details": {"cached_tokens": 3, "cache_creation_tokens": 2},
             "completion_tokens_details": {"reasoning_tokens": 4},
+            "cost": 0.0042,
         },
     })
     .to_string();
@@ -649,6 +657,11 @@ async fn settled_usage_lookup_returns_the_actual_row_once() {
     assert_eq!(first.cache_write_tokens, Some(2));
     assert_eq!(first.reasoning_tokens, Some(4));
     assert_eq!(first.request_fee_usd, Some(0.001));
+    assert_eq!(
+        first.reported_cost_usd,
+        Some(0.0042),
+        "the public settled-usage record carries the provider's own cost"
+    );
     assert!(!first.estimated);
     assert_eq!(first.model.as_deref(), Some(model_id.as_str()));
     assert_eq!(first.status, Some(200));

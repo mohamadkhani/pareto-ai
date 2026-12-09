@@ -90,6 +90,7 @@
               <th scope="col">Status</th>
               <th scope="col">Error</th>
               <th scope="col">Cost</th>
+              <th scope="col">Provider reported</th>
               <th scope="col">Tokens</th>
               <th scope="col">Latency</th>
               <th scope="col">Details</th>
@@ -176,6 +177,23 @@
                       <span class="metric-track" aria-hidden="true"
                         ><span class="metric-fill" [style.width.%]="costPercent(entry)"></span
                       ></span>
+                    }
+                  </span>
+                </td>
+                <td class="col-reported">
+                  <span class="metric">
+                    <span class="metric-value">{{ reportedCostText(entry) }}</span>
+                    @if (deltaText(entry); as delta) {
+                      <span
+                        class="metric-delta"
+                        [class.over]="deltaOver(entry)"
+                        [attr.title]="
+                          deltaPercent(entry)
+                            ? 'Difference from the computed cost: ' + deltaPercent(entry)
+                            : 'Difference from the computed cost'
+                        "
+                        >{{ delta }}</span
+                      >
                     }
                   </span>
                 </td>

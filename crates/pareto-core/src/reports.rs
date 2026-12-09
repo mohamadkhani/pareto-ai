@@ -64,6 +64,20 @@ pub struct UsageTotals {
     pub refused_requests: i64,
 }
 
+/// The admin aggregate's counters: the shared [`UsageTotals`] plus the
+/// provider-reported cost, which only `GET /api/usage` exposes. The
+/// self-service report keeps the plain [`UsageTotals`].
+#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+pub struct AdminUsageTotals {
+    #[serde(flatten)]
+    pub usage: UsageTotals,
+    /// Sum of `reported_cost_usd` over the rows that reported one; `None` when
+    /// none did, so an unknown total is never shown as `$0.00`.
+    pub reported_cost_usd: Option<f64>,
+    /// Rows that reported a cost — the denominator of the sum above.
+    pub reported_cost_requests: i64,
+}
+
 /// One `usage_daily` group as `GET /api/usage` returns it. Which key fields
 /// are set depends on `group_by` (`day`/`user`/`offering`).
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -75,7 +89,7 @@ pub struct UsageGroup {
     pub email: Option<String>,
     pub offering_id: Option<String>,
     #[serde(flatten)]
-    pub totals: UsageTotals,
+    pub totals: AdminUsageTotals,
 }
 
 /// One row of `GET /api/usage/me`.
@@ -97,7 +111,7 @@ pub struct MyUsageReport {
 /// The admin aggregate report.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct UsageReport {
-    pub totals: UsageTotals,
+    pub totals: AdminUsageTotals,
     pub groups: Vec<UsageGroup>,
 }
 
@@ -134,6 +148,8 @@ pub struct UsageRow<'a> {
     pub output_tokens: i64,
     /// `None` when unpriced.
     pub cost_usd: Option<f64>,
+    /// The provider's own cost when it reported one (observational).
+    pub reported_cost_usd: Option<f64>,
     /// Whether the cost is complete.
     pub priced: bool,
     /// The request was answered before anything was sent upstream: it
@@ -151,8 +167,9 @@ pub async fn record_usage(
     sqlx::query(
         "INSERT INTO usage_daily \
            (day, user_id, offering_id, input_tokens, output_tokens, requests, cost_usd, \
-            unpriced_requests, priced_requests, partial_requests, refused_requests) \
-         VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?) \
+            unpriced_requests, priced_requests, partial_requests, refused_requests, \
+            reported_cost_usd, reported_cost_requests) \
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT (day, user_id, offering_id) DO UPDATE SET \
            input_tokens = input_tokens + excluded.input_tokens, \
            output_tokens = output_tokens + excluded.output_tokens, \
@@ -161,7 +178,9 @@ pub async fn record_usage(
            unpriced_requests = unpriced_requests + excluded.unpriced_requests, \
            priced_requests = priced_requests + excluded.priced_requests, \
            partial_requests = partial_requests + excluded.partial_requests, \
-           refused_requests = refused_requests + excluded.refused_requests",
+           refused_requests = refused_requests + excluded.refused_requests, \
+           reported_cost_usd = reported_cost_usd + excluded.reported_cost_usd, \
+           reported_cost_requests = reported_cost_requests + excluded.reported_cost_requests",
     )
     .bind(row.day)
     .bind(row.user_id)
@@ -180,6 +199,10 @@ pub async fn record_usage(
         !row.refused && row.cost_usd.is_some() && !row.priced,
     ))
     .bind(i64::from(row.refused))
+    // A missing reported cost adds nothing and is never counted: the sum
+    // stays the sum of the rows that actually reported one.
+    .bind(row.reported_cost_usd.unwrap_or(0.0))
+    .bind(i64::from(row.reported_cost_usd.is_some()))
     .execute(&mut *tx)
     .await?;
     Ok(())
@@ -217,6 +240,7 @@ pub async fn rebuild_rollups(pool: &SqlitePool, tz: Tz) -> Result<RebuildStats, 
         input_tokens: Option<i64>,
         output_tokens: Option<i64>,
         cost_usd: Option<f64>,
+        reported_cost_usd: Option<f64>,
         priced: i64,
         refused: i64,
     }
@@ -231,6 +255,8 @@ pub async fn rebuild_rollups(pool: &SqlitePool, tz: Tz) -> Result<RebuildStats, 
         priced_requests: i64,
         partial_requests: i64,
         refused_requests: i64,
+        reported_cost_usd: f64,
+        reported_cost_requests: i64,
     }
 
     let mut tx = pool.begin().await?;
@@ -241,7 +267,7 @@ pub async fn rebuild_rollups(pool: &SqlitePool, tz: Tz) -> Result<RebuildStats, 
         .await?;
     let events = sqlx::query_as::<_, Event>(
         "SELECT user_id, offering_id, occurred_at, started_at, input_tokens, output_tokens, \
-                cost_usd, priced, refused \
+                cost_usd, reported_cost_usd, priced, refused \
          FROM usage_events",
     )
     .fetch_all(&mut *tx)
@@ -273,14 +299,21 @@ pub async fn rebuild_rollups(pool: &SqlitePool, tz: Tz) -> Result<RebuildStats, 
         agg.priced_requests += i64::from(!refused && event.cost_usd.is_some() && event.priced != 0);
         agg.partial_requests +=
             i64::from(!refused && event.cost_usd.is_some() && event.priced == 0);
+        // Provider-reported cost: only rows that carry one add to the sum or
+        // the counter (a missing value is unknown, never 0).
+        if let Some(reported) = event.reported_cost_usd {
+            agg.reported_cost_usd += reported;
+            agg.reported_cost_requests += 1;
+        }
     }
 
     for ((day, user_id, offering_id), agg) in &rollup {
         sqlx::query(
             "INSERT INTO usage_daily \
                (day, user_id, offering_id, input_tokens, output_tokens, requests, cost_usd, \
-                unpriced_requests, priced_requests, partial_requests, refused_requests) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                unpriced_requests, priced_requests, partial_requests, refused_requests, \
+                reported_cost_usd, reported_cost_requests) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(day)
         .bind(user_id)
@@ -293,6 +326,8 @@ pub async fn rebuild_rollups(pool: &SqlitePool, tz: Tz) -> Result<RebuildStats, 
         .bind(agg.priced_requests)
         .bind(agg.partial_requests)
         .bind(agg.refused_requests)
+        .bind(agg.reported_cost_usd)
+        .bind(agg.reported_cost_requests)
         .execute(&mut *tx)
         .await?;
     }
@@ -329,9 +364,19 @@ const GROUP_COLUMNS: &str = "SUM(requests), SUM(input_tokens), SUM(output_tokens
      SUM(cost_usd), SUM(priced_requests), SUM(unpriced_requests), SUM(partial_requests), \
      SUM(refused_requests)";
 
+/// [`GROUP_COLUMNS`] plus the provider-reported cost columns the admin report
+/// exposes. The self-service report keeps the plain set.
+const ADMIN_GROUP_COLUMNS: &str = "SUM(requests), SUM(input_tokens), SUM(output_tokens), \
+     SUM(cost_usd), SUM(priced_requests), SUM(unpriced_requests), SUM(partial_requests), \
+     SUM(refused_requests), SUM(reported_cost_usd), SUM(reported_cost_requests)";
+
 /// Flat decode shapes for the aggregate queries (the fixed column order of
 /// [`GROUP_COLUMNS`], optionally preceded by the group key).
 type GroupRow = (String, i64, i64, i64, f64, i64, i64, i64, i64);
+
+/// The admin shape adds `SUM(reported_cost_usd)` and
+/// `SUM(reported_cost_requests)` to [`GroupRow`].
+type AdminGroupRow = (String, i64, i64, i64, f64, i64, i64, i64, i64, f64, i64);
 
 /// Builds totals from the fixed column order of [`GROUP_COLUMNS`].
 #[allow(clippy::too_many_arguments)]
@@ -357,6 +402,37 @@ fn totals_of(
     }
 }
 
+/// Builds the admin totals: the shared counters plus the reported-cost sum,
+/// which is `None` when no row in the group reported one.
+#[allow(clippy::too_many_arguments)]
+fn admin_totals_of(
+    requests: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cost_usd: f64,
+    priced_requests: i64,
+    unpriced_requests: i64,
+    partial_requests: i64,
+    refused_requests: i64,
+    reported_cost_sum: f64,
+    reported_cost_requests: i64,
+) -> AdminUsageTotals {
+    AdminUsageTotals {
+        usage: totals_of(
+            requests,
+            input_tokens,
+            output_tokens,
+            cost_usd,
+            priced_requests,
+            unpriced_requests,
+            partial_requests,
+            refused_requests,
+        ),
+        reported_cost_usd: (reported_cost_requests > 0).then_some(reported_cost_sum),
+        reported_cost_requests,
+    }
+}
+
 fn sum_totals(totals: &[UsageTotals]) -> UsageTotals {
     totals.iter().fold(UsageTotals::default(), |mut acc, row| {
         acc.requests += row.requests;
@@ -369,6 +445,21 @@ fn sum_totals(totals: &[UsageTotals]) -> UsageTotals {
         acc.refused_requests += row.refused_requests;
         acc
     })
+}
+
+fn sum_admin_totals(totals: &[AdminUsageTotals]) -> AdminUsageTotals {
+    let base: Vec<UsageTotals> = totals.iter().map(|row| row.usage.clone()).collect();
+    let mut reported_cost_usd = 0.0;
+    let mut reported_cost_requests = 0;
+    for row in totals {
+        reported_cost_usd += row.reported_cost_usd.unwrap_or(0.0);
+        reported_cost_requests += row.reported_cost_requests;
+    }
+    AdminUsageTotals {
+        usage: sum_totals(&base),
+        reported_cost_usd: (reported_cost_requests > 0).then_some(reported_cost_usd),
+        reported_cost_requests,
+    }
 }
 
 /// The self-service report: totals plus one row per local day. `from`/`to`
@@ -423,8 +514,8 @@ pub async fn usage_admin(
 ) -> Result<UsageReport, sqlx::Error> {
     let groups: Vec<UsageGroup> = match group_by {
         GroupBy::Day => {
-            let rows: Vec<GroupRow> = sqlx::query_as(&format!(
-                "SELECT day, {GROUP_COLUMNS} FROM usage_daily \
+            let rows: Vec<AdminGroupRow> = sqlx::query_as(&format!(
+                "SELECT day, {ADMIN_GROUP_COLUMNS} FROM usage_daily \
                      WHERE (?1 IS NULL OR user_id = ?1) \
                        AND (?2 IS NULL OR day >= ?2) AND (?3 IS NULL OR day <= ?3) \
                      GROUP BY day ORDER BY day"
@@ -436,17 +527,35 @@ pub async fn usage_admin(
             .await?;
             rows.iter()
                 .map(
-                    |(day, requests, input, output, cost, priced, unpriced, partial, refused)| {
-                        UsageGroup {
-                            day: Some(day.clone()),
-                            user_id: None,
-                            email: None,
-                            offering_id: None,
-                            totals: totals_of(
-                                *requests, *input, *output, *cost, *priced, *unpriced, *partial,
-                                *refused,
-                            ),
-                        }
+                    |(
+                        day,
+                        requests,
+                        input,
+                        output,
+                        cost,
+                        priced,
+                        unpriced,
+                        partial,
+                        refused,
+                        reported,
+                        reported_count,
+                    )| UsageGroup {
+                        day: Some(day.clone()),
+                        user_id: None,
+                        email: None,
+                        offering_id: None,
+                        totals: admin_totals_of(
+                            *requests,
+                            *input,
+                            *output,
+                            *cost,
+                            *priced,
+                            *unpriced,
+                            *partial,
+                            *refused,
+                            *reported,
+                            *reported_count,
+                        ),
                     },
                 )
                 .collect()
@@ -456,8 +565,8 @@ pub async fn usage_admin(
             // engine-only schema does not have. The aggregate is identity-
             // agnostic here; the gateway's usage route fills `email` from its
             // account table (SPLIT_PLAN.md §1.2).
-            let rows: Vec<GroupRow> = sqlx::query_as(&format!(
-                "SELECT d.user_id, {GROUP_COLUMNS} FROM usage_daily d \
+            let rows: Vec<AdminGroupRow> = sqlx::query_as(&format!(
+                "SELECT d.user_id, {ADMIN_GROUP_COLUMNS} FROM usage_daily d \
                  WHERE (?1 IS NULL OR d.user_id = ?1) \
                    AND (?2 IS NULL OR d.day >= ?2) AND (?3 IS NULL OR d.day <= ?3) \
                  GROUP BY d.user_id ORDER BY d.user_id"
@@ -469,24 +578,42 @@ pub async fn usage_admin(
             .await?;
             rows.iter()
                 .map(
-                    |(id, requests, input, output, cost, priced, unpriced, partial, refused)| {
-                        UsageGroup {
-                            day: None,
-                            user_id: Some(id.clone()),
-                            email: None,
-                            offering_id: None,
-                            totals: totals_of(
-                                *requests, *input, *output, *cost, *priced, *unpriced, *partial,
-                                *refused,
-                            ),
-                        }
+                    |(
+                        id,
+                        requests,
+                        input,
+                        output,
+                        cost,
+                        priced,
+                        unpriced,
+                        partial,
+                        refused,
+                        reported,
+                        reported_count,
+                    )| UsageGroup {
+                        day: None,
+                        user_id: Some(id.clone()),
+                        email: None,
+                        offering_id: None,
+                        totals: admin_totals_of(
+                            *requests,
+                            *input,
+                            *output,
+                            *cost,
+                            *priced,
+                            *unpriced,
+                            *partial,
+                            *refused,
+                            *reported,
+                            *reported_count,
+                        ),
                     },
                 )
                 .collect()
         }
         GroupBy::Offering => {
-            let rows: Vec<GroupRow> = sqlx::query_as(&format!(
-                "SELECT offering_id, {GROUP_COLUMNS} FROM usage_daily \
+            let rows: Vec<AdminGroupRow> = sqlx::query_as(&format!(
+                "SELECT offering_id, {ADMIN_GROUP_COLUMNS} FROM usage_daily \
                      WHERE (?1 IS NULL OR user_id = ?1) \
                        AND (?2 IS NULL OR day >= ?2) AND (?3 IS NULL OR day <= ?3) \
                      GROUP BY offering_id ORDER BY offering_id"
@@ -508,23 +635,31 @@ pub async fn usage_admin(
                         unpriced,
                         partial,
                         refused,
-                    )| {
-                        UsageGroup {
-                            day: None,
-                            user_id: None,
-                            email: None,
-                            offering_id: Some(offering_id.clone()),
-                            totals: totals_of(
-                                *requests, *input, *output, *cost, *priced, *unpriced, *partial,
-                                *refused,
-                            ),
-                        }
+                        reported,
+                        reported_count,
+                    )| UsageGroup {
+                        day: None,
+                        user_id: None,
+                        email: None,
+                        offering_id: Some(offering_id.clone()),
+                        totals: admin_totals_of(
+                            *requests,
+                            *input,
+                            *output,
+                            *cost,
+                            *priced,
+                            *unpriced,
+                            *partial,
+                            *refused,
+                            *reported,
+                            *reported_count,
+                        ),
                     },
                 )
                 .collect()
         }
     };
-    let totals = sum_totals(
+    let totals = sum_admin_totals(
         &groups
             .iter()
             .map(|group| group.totals.clone())
@@ -601,6 +736,9 @@ pub struct RequestLogEntry {
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
     pub cost_usd: Option<f64>,
+    /// The provider's own cost, when it reported one (observational; the
+    /// ledger's `cost_usd` stays the number budgets use).
+    pub reported_cost_usd: Option<f64>,
     pub tokens_estimated: Option<i64>,
     pub latency_ms: Option<i64>,
     /// Whether this request is still in flight or already settled.
@@ -939,7 +1077,8 @@ pub async fn list_request_logs(
                 m.canonical_name AS model_canonical_name, \
                 o.upstream_model_id AS model_upstream_model_id, \
                 c.label AS credential_name, \
-                u.input_tokens, u.output_tokens, u.cost_usd, u.tokens_estimated, u.latency_ms \
+                u.input_tokens, u.output_tokens, u.cost_usd, u.reported_cost_usd, \
+                u.tokens_estimated, u.latency_ms \
          FROM request_logs l \
          LEFT JOIN usage_events u ON u.request_id = l.request_id \
          LEFT JOIN offerings o ON o.id = l.resolved_offering_id \
@@ -1443,19 +1582,19 @@ mod tests {
         let report = usage_admin(&pool, None, None, None, GroupBy::User)
             .await
             .expect("report");
-        assert_eq!(report.totals.requests, events);
-        assert_eq!(report.totals.input_tokens, input);
-        assert_eq!(report.totals.output_tokens, output);
-        assert!((report.totals.cost_usd - cost.unwrap_or(0.0)).abs() < 1e-9);
-        assert_eq!(report.totals.unpriced_requests, unpriced);
+        assert_eq!(report.totals.usage.requests, events);
+        assert_eq!(report.totals.usage.input_tokens, input);
+        assert_eq!(report.totals.usage.output_tokens, output);
+        assert!((report.totals.usage.cost_usd - cost.unwrap_or(0.0)).abs() < 1e-9);
+        assert_eq!(report.totals.usage.unpriced_requests, unpriced);
 
         // Grouped by day and by offering the totals must agree exactly.
         for group_by in [GroupBy::Day, GroupBy::Offering] {
             let report = usage_admin(&pool, None, None, None, group_by)
                 .await
                 .expect("report");
-            assert_eq!(report.totals.requests, events, "{group_by:?}");
-            assert!((report.totals.cost_usd - cost.unwrap_or(0.0)).abs() < 1e-9);
+            assert_eq!(report.totals.usage.requests, events, "{group_by:?}");
+            assert!((report.totals.usage.cost_usd - cost.unwrap_or(0.0)).abs() < 1e-9);
         }
 
         // The deleted-user bucket is still visible by user, as `''`.
@@ -1520,6 +1659,7 @@ mod tests {
                     input_tokens: 10,
                     output_tokens: 5,
                     cost_usd: cost,
+                    reported_cost_usd: None,
                     priced,
                     refused: false,
                 },
@@ -1708,6 +1848,7 @@ mod tests {
                     input_tokens: 10,
                     output_tokens: 5,
                     cost_usd: cost,
+                    reported_cost_usd: None,
                     priced,
                     refused: false,
                 },
@@ -1721,19 +1862,19 @@ mod tests {
         let incremental = usage_admin(&pool, None, None, None, GroupBy::Day)
             .await
             .expect("report");
-        assert_eq!(incremental.totals.requests, 3);
-        assert_eq!(incremental.totals.priced_requests, 1);
-        assert_eq!(incremental.totals.unpriced_requests, 1);
+        assert_eq!(incremental.totals.usage.requests, 3);
+        assert_eq!(incremental.totals.usage.priced_requests, 1);
+        assert_eq!(incremental.totals.usage.unpriced_requests, 1);
         assert_eq!(
-            incremental.totals.partial_requests, 1,
+            incremental.totals.usage.partial_requests, 1,
             "a priced=0 row with a non-NULL understated cost"
         );
         assert_eq!(
-            incremental.totals.priced_requests
-                + incremental.totals.unpriced_requests
-                + incremental.totals.partial_requests
-                + incremental.totals.refused_requests,
-            incremental.totals.requests,
+            incremental.totals.usage.priced_requests
+                + incremental.totals.usage.unpriced_requests
+                + incremental.totals.usage.partial_requests
+                + incremental.totals.usage.refused_requests,
+            incremental.totals.usage.requests,
             "the four counters partition requests"
         );
 
@@ -1742,9 +1883,9 @@ mod tests {
         let rebuilt = usage_admin(&pool, None, None, None, GroupBy::Day)
             .await
             .expect("report");
-        assert_eq!(rebuilt.totals.partial_requests, 1);
-        assert_eq!(rebuilt.totals.priced_requests, 1);
-        assert_eq!(rebuilt.totals.unpriced_requests, 1);
+        assert_eq!(rebuilt.totals.usage.partial_requests, 1);
+        assert_eq!(rebuilt.totals.usage.priced_requests, 1);
+        assert_eq!(rebuilt.totals.usage.unpriced_requests, 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1758,20 +1899,20 @@ mod tests {
             let report = usage_admin(pool, None, None, None, GroupBy::Day)
                 .await
                 .expect("report");
-            assert_eq!(report.totals.requests, 2, "requests counts every row");
-            assert_eq!(report.totals.priced_requests, 1);
+            assert_eq!(report.totals.usage.requests, 2, "requests counts every row");
+            assert_eq!(report.totals.usage.priced_requests, 1);
             assert_eq!(
-                report.totals.refused_requests, 1,
+                report.totals.usage.refused_requests, 1,
                 "the refusal has its own counter"
             );
-            assert_eq!(report.totals.unpriced_requests, 0);
-            assert_eq!(report.totals.partial_requests, 0);
+            assert_eq!(report.totals.usage.unpriced_requests, 0);
+            assert_eq!(report.totals.usage.partial_requests, 0);
             assert_eq!(
-                report.totals.priced_requests
-                    + report.totals.unpriced_requests
-                    + report.totals.partial_requests
-                    + report.totals.refused_requests,
-                report.totals.requests,
+                report.totals.usage.priced_requests
+                    + report.totals.usage.unpriced_requests
+                    + report.totals.usage.partial_requests
+                    + report.totals.usage.refused_requests,
+                report.totals.usage.requests,
                 "the four counters partition requests"
             );
         }
@@ -1811,6 +1952,7 @@ mod tests {
                 input_tokens: 10,
                 output_tokens: 5,
                 cost_usd: Some(0.25),
+                reported_cost_usd: None,
                 priced: true,
                 refused: false,
             },
@@ -1821,6 +1963,7 @@ mod tests {
                 input_tokens: 0,
                 output_tokens: 0,
                 cost_usd: Some(0.0),
+                reported_cost_usd: None,
                 priced: true,
                 refused: true,
             },
@@ -1834,6 +1977,130 @@ mod tests {
         // ...and the rebuild derives the same split from `usage_events`.
         rebuild_rollups(&pool, Tz::UTC).await.expect("rebuild");
         assert_counters(&pool).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Provider-reported cost: only rows that have one add to the sum and the
+    /// counter, and a rebuild derives exactly what the incremental path did.
+    #[tokio::test]
+    async fn provider_reported_cost_sums_only_the_rows_that_reported_it() {
+        let (dir, pool) = pool().await;
+        let user = seed_user(&pool).await;
+        let off = seed_offering(&pool, "a").await;
+        for (request_id, cost, reported) in [
+            ("one", Some(0.10), Some(0.11)),
+            ("two", Some(0.20), Some(0.22)),
+            ("three", Some(0.30), None),
+        ] {
+            seed_event(
+                &pool,
+                request_id,
+                Some(&user),
+                Some(&off),
+                "2026-11-16T10:00:00.000Z",
+                10,
+                5,
+                cost,
+                true,
+            )
+            .await;
+            if let Some(reported) = reported {
+                sqlx::query("UPDATE usage_events SET reported_cost_usd = ? WHERE request_id = ?")
+                    .bind(reported)
+                    .bind(request_id)
+                    .execute(&pool)
+                    .await
+                    .expect("reported cost");
+            }
+            let mut tx = pool.begin().await.expect("tx");
+            record_usage(
+                &mut tx,
+                &UsageRow {
+                    day: "2026-11-16",
+                    user_id: &user,
+                    offering_id: &off,
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cost_usd: cost,
+                    reported_cost_usd: reported,
+                    priced: true,
+                    refused: false,
+                },
+            )
+            .await
+            .expect("record");
+            tx.commit().await.expect("commit");
+        }
+
+        let assert_reported = |report: &UsageReport| {
+            assert_eq!(report.totals.reported_cost_requests, 2);
+            assert!(
+                (report.totals.reported_cost_usd.expect("reported sum") - 0.33).abs() < 1e-9,
+                "only the two reporting rows are summed"
+            );
+            assert_eq!(report.groups.len(), 1, "one local day");
+            assert_eq!(report.groups[0].totals.reported_cost_requests, 2);
+            assert!(
+                (report.groups[0]
+                    .totals
+                    .reported_cost_usd
+                    .expect("group sum")
+                    - 0.33)
+                    .abs()
+                    < 1e-9
+            );
+        };
+
+        let incremental = usage_admin(&pool, None, None, None, GroupBy::Day)
+            .await
+            .expect("report");
+        assert_reported(&incremental);
+
+        rebuild_rollups(&pool, Tz::UTC).await.expect("rebuild");
+        let rebuilt = usage_admin(&pool, None, None, None, GroupBy::Day)
+            .await
+            .expect("report");
+        assert_reported(&rebuilt);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A group whose rows never reported a cost exposes `null`, never `$0.00`.
+    #[tokio::test]
+    async fn an_unreported_cost_total_stays_null() {
+        let (dir, pool) = pool().await;
+        let user = seed_user(&pool).await;
+        let off = seed_offering(&pool, "a").await;
+        seed_event(
+            &pool,
+            "sent",
+            Some(&user),
+            Some(&off),
+            "2026-11-16T10:00:00.000Z",
+            10,
+            5,
+            Some(0.25),
+            true,
+        )
+        .await;
+
+        // The report reads `usage_daily`, so fold the seeded event first.
+        rebuild_rollups(&pool, Tz::UTC).await.expect("rebuild");
+
+        for group_by in [GroupBy::Day, GroupBy::User, GroupBy::Offering] {
+            let report = usage_admin(&pool, None, None, None, group_by)
+                .await
+                .expect("report");
+            assert_eq!(report.totals.reported_cost_usd, None, "{group_by:?}");
+            assert_eq!(report.totals.reported_cost_requests, 0, "{group_by:?}");
+            assert_eq!(
+                report.groups[0].totals.reported_cost_usd, None,
+                "{group_by:?}"
+            );
+            assert_eq!(
+                report.groups[0].totals.reported_cost_requests, 0,
+                "{group_by:?}"
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1867,6 +2134,7 @@ mod tests {
             input_tokens: None,
             output_tokens: None,
             cost_usd: None,
+            reported_cost_usd: None,
             tokens_estimated: None,
             latency_ms: None,
             lifecycle: LogLifecycle::InFlight,

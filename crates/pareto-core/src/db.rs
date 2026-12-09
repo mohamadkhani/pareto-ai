@@ -355,8 +355,12 @@ mod tests {
         );
         assert_eq!(
             versions.last(),
-            Some(&1003),
+            Some(&1004),
             "the engine range ends at the newest refinement: {versions:?}"
+        );
+        assert!(
+            versions.contains(&1004),
+            "the reported-cost migration is applied: {versions:?}"
         );
         assert!(
             versions
@@ -385,7 +389,6 @@ mod tests {
         );
         apply(&gateway_path, &gateway_migrator).await;
         apply(&engine_path, &ENGINE_MIGRATOR).await;
-
         let gateway = read_pool(&gateway_path).await;
         let engine = read_pool(&engine_path).await;
 

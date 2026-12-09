@@ -76,6 +76,15 @@
           <span class="total-label">Cost</span>
           <span class="total-value">{{ formatUsd(totals.cost_usd) }}</span>
         </ui-card>
+        @if (reportedTotals(); as reported) {
+          <ui-card padding="sm" class="total-card">
+            <span class="total-label">Provider reported</span>
+            <span class="total-value">{{ reportedText(reported) }}</span>
+            @if (reportedShare(reported, totals.requests); as share) {
+              <span class="total-note">{{ share }}</span>
+            }
+          </ui-card>
+        }
       </div>
 
       <div class="pricing-line">
@@ -115,6 +124,9 @@
                 <th scope="col">Input tokens</th>
                 <th scope="col">Output tokens</th>
                 <th scope="col">Cost</th>
+                @if (reportedTotals()) {
+                  <th scope="col">Provider reported</th>
+                }
                 <th scope="col">Refused</th>
                 <th scope="col">Unpriced</th>
                 <th scope="col">Partial</th>
@@ -130,6 +142,14 @@
                   <td>{{ formatTokens(row.totals.input_tokens) }}</td>
                   <td>{{ formatTokens(row.totals.output_tokens) }}</td>
                   <td>{{ formatUsd(row.totals.cost_usd) }}</td>
+                  @if (reportedTotals()) {
+                    <td>
+                      <span class="reported-value">{{ reportedText(row.reported) }}</span>
+                      @if (reportedShare(row.reported, row.totals.requests); as share) {
+                        <span class="reported-note">{{ share }}</span>
+                      }
+                    </td>
+                  }
                   <td>
                     @if (row.totals.refused_requests > 0) {
                       <ui-badge tone="warning">{{ row.totals.refused_requests }}</ui-badge>
