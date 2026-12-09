@@ -1970,7 +1970,7 @@ answer which key spent the money. Deriving the report from
 make day filtering disagree with `usage_daily`, because only the rebuild knows
 `GATEWAY_TIMEZONE`.
 
-**Consequences:** migration `1002` rebuilds `usage_daily`; existing rows keep
+**Consequences:** migration `1005` rebuilds `usage_daily`; existing rows keep
 `credential_id = ''` until a rebuild re-derives them, and history written
 before this decision stays in that bucket because the old `usage_events` rows
 have no credential. A credential delete sets the ledger id to NULL through the

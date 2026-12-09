@@ -363,6 +363,10 @@ mod tests {
             "the reported-cost and alias-owner migrations are applied: {versions:?}"
         );
         assert!(
+            versions.contains(&1005),
+            "the credential attribution migration is applied: {versions:?}"
+        );
+        assert!(
             versions
                 .iter()
                 .all(|version| (1001..2001).contains(version)),

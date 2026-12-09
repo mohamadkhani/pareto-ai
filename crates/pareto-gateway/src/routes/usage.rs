@@ -1,7 +1,8 @@
 //! Usage reports and the request-log viewer (M4).
 //!
 //! `GET /api/usage/me` is self-service; `GET /api/usage` aggregates for
-//! admins (`group_by=day|user|offering`); both read the `usage_daily` rollup,
+//! admins (`group_by=day|user|offering|credential`); both read the `usage_daily`
+//! rollup,
 //! which settlement keeps current and the job/command rebuild from
 //! `usage_events`. `GET /api/logs` is the admin request-log viewer: metadata
 //! only (decision D11), paginated with monotonic ULID `before_request_id` and
@@ -44,7 +45,7 @@ pub struct AdminUsageQuery {
     pub user: Option<String>,
     pub from: Option<String>,
     pub to: Option<String>,
-    /// `day`, `user`, or `offering`. Defaults to `day`.
+    /// `day`, `user`, `offering`, or `credential`. Defaults to `day`.
     pub group_by: Option<String>,
 }
 
@@ -145,8 +146,8 @@ pub async fn usage_me(
     Ok(Json(report))
 }
 
-/// Aggregated usage across accounts, grouped by day, user, or offering.
-/// Admin only.
+/// Aggregated usage across accounts, grouped by day, user, offering, or
+/// credential. Admin only.
 #[utoipa::path(
     get,
     path = "/api/usage",
@@ -155,7 +156,7 @@ pub async fn usage_me(
         ("user" = Option<String>, Query, description = "narrow to one user id"),
         ("from" = Option<String>, Query, description = "inclusive start day (YYYY-MM-DD)"),
         ("to" = Option<String>, Query, description = "inclusive end day (YYYY-MM-DD)"),
-        ("group_by" = Option<String>, Query, description = "day, user, or offering (default day)")
+        ("group_by" = Option<String>, Query, description = "day, user, offering, or credential (default day)")
     ),
     responses(
         (status = 200, description = "the aggregate report", body = UsageReport),
@@ -178,7 +179,7 @@ pub async fn usage_admin(
     let group_by = match query.group_by.as_deref() {
         None => GroupBy::Day,
         Some(raw) => GroupBy::parse(raw).ok_or_else(|| {
-            ApiError::bad_request("group_by must be `day`, `user`, or `offering`")
+            ApiError::bad_request("group_by must be `day`, `user`, `offering`, or `credential`")
                 .with_request_id(rid.clone())
         })?,
     };
@@ -641,6 +642,28 @@ mod tests {
             ranged.body
         );
         assert_eq!(ranged.body["totals"]["reported_cost_requests"], 0);
+
+        // The credential grouping is accepted; rows seeded before D76 carry
+        // the empty credential bucket instead of disappearing.
+        let by_credential = send(
+            router.clone(),
+            api_request(
+                Method::GET,
+                "/api/usage?group_by=credential",
+                None,
+                Some(&admin_cookie),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(
+            by_credential.status,
+            StatusCode::OK,
+            "{}",
+            by_credential.body
+        );
+        assert_eq!(by_credential.body["totals"]["requests"], 3);
+        assert_eq!(by_credential.body["groups"][0]["credential_id"], "");
 
         // RBAC: the plain user may not aggregate, read logs, or pass bad
         // query parameters.

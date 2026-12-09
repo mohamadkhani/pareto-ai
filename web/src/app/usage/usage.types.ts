@@ -51,11 +51,14 @@ export interface ReportedCostCounters {
 }
 
 /** How `GET /api/usage` groups its rows. */
-export type UsageGroupBy = 'day' | 'user' | 'offering';
+export type UsageGroupBy = 'day' | 'user' | 'offering' | 'credential';
 
 /**
  * One `GET /api/usage` group row: which key fields are set depends on
- * `group_by` (`day`/`user`/`offering`), plus flattened counters.
+ * `group_by` (`day`/`user`/`offering`/`credential`), plus flattened counters.
+ * The server joins display names from the catalog, so offering rows carry the
+ * model and provider and credential rows carry the credential label and its
+ * provider.
  */
 export interface UsageGroup extends UsageCounters, ReportedCostCounters {
   day: string | null;
@@ -63,6 +66,14 @@ export interface UsageGroup extends UsageCounters, ReportedCostCounters {
   /** Email of the user, when grouping by user and the account still exists. */
   email: string | null;
   offering_id: string | null;
+  model_id: string | null;
+  model_canonical_name: string | null;
+  provider_id: string | null;
+  provider_name: string | null;
+  /** OpenRouter route slug; `''` when the offering is not route-specific. */
+  route: string | null;
+  credential_id: string | null;
+  credential_name: string | null;
 }
 
 /** The self-service usage report. */

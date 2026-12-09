@@ -66,7 +66,7 @@ export class UsageService {
     return requestJson<MyUsageReport>(`/api/usage/me${queryString(range)}`);
   }
 
-  /** The admin aggregate (`GET /api/usage`), grouped by day, user, or offering. */
+  /** The admin aggregate (`GET /api/usage`), grouped by day, user, offering, or credential. */
   adminUsage(query: AdminUsageQuery = {}): Promise<UsageReport> {
     const params = new URLSearchParams();
     if (query.user !== undefined) {

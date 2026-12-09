@@ -64,19 +64,56 @@ function refusedReport(): MyUsageReport {
   return { totals: row, days: [{ day: '2026-01-05', ...row }] };
 }
 
+function group(overrides: Partial<UsageGroup> = {}): UsageGroup {
+  return {
+    day: null,
+    user_id: null,
+    email: null,
+    offering_id: null,
+    model_id: null,
+    model_canonical_name: null,
+    provider_id: null,
+    provider_name: null,
+    route: null,
+    credential_id: null,
+    credential_name: null,
+    ...counters(),
+    reported_cost_usd: null,
+    reported_cost_requests: 0,
+    ...overrides,
+  };
+}
+
 function adminReport(): UsageReport {
   return {
     totals: { ...counters(), reported_cost_usd: 0.2, reported_cost_requests: 1 },
     groups: [
-      {
-        day: null,
-        user_id: null,
-        email: null,
+      group({
         offering_id: 'off1',
-        ...counters(),
+        model_id: 'm1',
+        model_canonical_name: 'openai/gpt-5',
+        provider_id: 'p1',
+        provider_name: 'OpenRouter',
+        route: 'azure',
         reported_cost_usd: 0.2,
         reported_cost_requests: 1,
-      },
+      }),
+    ],
+  };
+}
+
+function credentialReport(): UsageReport {
+  return {
+    totals: { ...counters(), reported_cost_usd: 0.2, reported_cost_requests: 1 },
+    groups: [
+      group({
+        credential_id: 'cred1',
+        credential_name: 'primary',
+        provider_id: 'p1',
+        provider_name: 'OpenRouter',
+        reported_cost_usd: 0.2,
+        reported_cost_requests: 1,
+      }),
     ],
   };
 }
@@ -199,6 +236,7 @@ describe('Usage', () => {
     fetchMock.respond(jsonResponse(200, myReport()));
     fetchMock.respond(jsonResponse(200, adminReport()));
     fetchMock.respond(jsonResponse(200, adminReport()));
+    fetchMock.respond(jsonResponse(200, credentialReport()));
     const fixture = await create('admin');
     const root = fixture.nativeElement as HTMLElement;
 
@@ -216,8 +254,21 @@ describe('Usage', () => {
 
     const groupedUrl = new URL(fetchMock.requests[3].url, 'https://example.test');
     expect(groupedUrl.searchParams.get('group_by')).toBe('offering');
-    expect(root.textContent).toContain('off1');
+    // The offering row names the model and its provider (plus the route that
+    // keeps two per-provider offerings of one model distinct).
+    expect(root.textContent).toContain('openai/gpt-5');
+    expect(root.textContent).toContain('OpenRouter · azure');
     expect(root.textContent).toContain('Offering');
+
+    buttonByText(root, 'Credential').click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const credentialUrl = new URL(fetchMock.requests[4].url, 'https://example.test');
+    expect(credentialUrl.searchParams.get('group_by')).toBe('credential');
+    expect(root.textContent).toContain('primary');
+    expect(root.textContent).toContain('Credential');
+    expect(root.textContent).not.toContain('cred1');
   });
 
   it('shows the provider-reported cost only on the admin aggregate', async () => {
@@ -248,15 +299,11 @@ describe('Usage', () => {
     const noReport: UsageReport = {
       totals: { ...counters(), reported_cost_usd: null, reported_cost_requests: 0 },
       groups: [
-        {
+        group({
           day: '2026-01-01',
-          user_id: null,
-          email: null,
-          offering_id: null,
-          ...counters(),
           reported_cost_usd: null,
           reported_cost_requests: 0,
-        },
+        }),
       ],
     };
     fetchMock.respond(jsonResponse(200, [{}]));
