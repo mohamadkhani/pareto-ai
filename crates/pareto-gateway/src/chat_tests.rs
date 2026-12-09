@@ -301,6 +301,8 @@ struct UsageRow {
     reasoning_tokens: Option<i64>,
     tokens_estimated: i64,
     cost_usd: Option<f64>,
+    reported_cost_usd: Option<f64>,
+    priced: i64,
     latency_ms: Option<i64>,
     ttft_ms: Option<i64>,
     status: Option<i64>,
@@ -329,7 +331,7 @@ async fn usage_rows(app: &TestApp) -> Vec<UsageRow> {
     sqlx::query_as::<_, UsageRow>(
         "SELECT request_id, user_id, offering_id, model_id, input_tokens, output_tokens, \
              cache_read_tokens, cache_write_tokens, reasoning_tokens, tokens_estimated, \
-             cost_usd, latency_ms, ttft_ms, status, error_class \
+             cost_usd, reported_cost_usd, priced, latency_ms, ttft_ms, status, error_class \
              FROM usage_events ORDER BY id",
     )
     .fetch_all(&app.state.pool)
@@ -377,6 +379,7 @@ async fn stream_with_usage_is_forwarded_and_settled() {
             "completion_tokens": 7,
             "prompt_tokens_details": {"cached_tokens": 3, "cache_creation_tokens": 2},
             "completion_tokens_details": {"reasoning_tokens": 4},
+            "cost": 0.00123,
         })),
     }])
     .await;
@@ -459,11 +462,39 @@ async fn stream_with_usage_is_forwarded_and_settled() {
     assert_eq!(row.cache_write_tokens, Some(2));
     assert_eq!(row.reasoning_tokens, Some(4));
     assert_eq!(row.tokens_estimated, 0);
-    assert!(row.cost_usd.is_none(), "cost accounting is M4's job");
+    assert!(
+        row.cost_usd.is_none(),
+        "no price row is set for this offering"
+    );
+    assert_eq!(
+        row.reported_cost_usd,
+        Some(0.00123),
+        "the provider's own cost is kept even when our price row is missing"
+    );
+    assert_eq!(
+        row.priced, 0,
+        "a provider-reported cost never makes an unpriced row look priced"
+    );
     assert_eq!(row.status, Some(200));
     assert!(row.error_class.is_none());
     assert!(row.ttft_ms.is_some(), "ttft recorded from the first chunk");
     assert!(row.latency_ms.is_some());
+
+    // The rollup treats the row as unpriced: the reported cost is not a price
+    // and never enters the priced/unpriced split or the spend.
+    let (priced, unpriced, partial, refused, daily_cost): (i64, i64, i64, i64, f64) =
+        sqlx::query_as(
+            "SELECT COALESCE(SUM(priced_requests), 0), COALESCE(SUM(unpriced_requests), 0), \
+                    COALESCE(SUM(partial_requests), 0), COALESCE(SUM(refused_requests), 0), \
+                    COALESCE(SUM(cost_usd), 0.0) \
+             FROM usage_daily WHERE user_id = ?",
+        )
+        .bind(&s.uid)
+        .fetch_one(&s.app.state.pool)
+        .await
+        .expect("usage_daily row");
+    assert_eq!((priced, unpriced, partial, refused), (0, 1, 0, 0));
+    assert!(daily_cost.abs() < 1e-12, "reported cost is not spend");
 
     let logs = log_rows(&s.app).await;
     assert_eq!(logs.len(), 1, "one request log row per request");
@@ -607,6 +638,7 @@ async fn settled_usage_lookup_returns_the_actual_row_once() {
             "completion_tokens": 7,
             "prompt_tokens_details": {"cached_tokens": 3, "cache_creation_tokens": 2},
             "completion_tokens_details": {"reasoning_tokens": 4},
+            "cost": 0.0042,
         },
     })
     .to_string();
@@ -649,6 +681,11 @@ async fn settled_usage_lookup_returns_the_actual_row_once() {
     assert_eq!(first.cache_write_tokens, Some(2));
     assert_eq!(first.reasoning_tokens, Some(4));
     assert_eq!(first.request_fee_usd, Some(0.001));
+    assert_eq!(
+        first.reported_cost_usd,
+        Some(0.0042),
+        "the public settled-usage record carries the provider's own cost"
+    );
     assert!(!first.estimated);
     assert_eq!(first.model.as_deref(), Some(model_id.as_str()));
     assert_eq!(first.status, Some(200));
@@ -2777,7 +2814,11 @@ pub(crate) fn completion(usage: serde_json::Value) -> Scenario {
 /// shows the spend of the first.
 #[tokio::test]
 async fn budget_exhaustion_returns_402_and_the_report_shows_the_spend() {
-    let stub = Stub::spawn(vec![completion(usage_json(11, 7))]).await;
+    // A provider-reported cost far above the real spend must not reach the
+    // budget: only the computed actual does.
+    let mut usage = usage_json(11, 7);
+    usage["cost"] = json!(999.0);
+    let stub = Stub::spawn(vec![completion(usage)]).await;
     let s = seeded().await;
     let (provider_id, _credential_id) =
         provider_with_credential(&s.app, &s.uid, "p1", &stub.base_url, None).await;
@@ -2844,6 +2885,11 @@ async fn budget_exhaustion_returns_402_and_the_report_shows_the_spend() {
     assert_eq!(usage.len(), 2);
     let actual = 11.0 * 2.5 / 1_000_000.0 + 7.0 * 10.0 / 1_000_000.0;
     assert!((usage[0].cost_usd.expect("priced cost") - actual).abs() < 1e-12);
+    assert_eq!(
+        usage[0].reported_cost_usd,
+        Some(999.0),
+        "the provider's own cost is stored separately"
+    );
     assert_eq!(usage[1].cost_usd, Some(0.0), "a 402 consumes nothing");
     assert_eq!(usage[1].status, Some(402));
 
@@ -2865,6 +2911,22 @@ async fn budget_exhaustion_returns_402_and_the_report_shows_the_spend() {
         (used - actual).abs() < 1e-12,
         "used_usd books the actual: {used}"
     );
+
+    // The rollup also keeps the computed spend and the priced/refused split;
+    // the 999.0 reported cost is not part of the spend.
+    let (priced, unpriced, partial, refused, daily_cost): (i64, i64, i64, i64, f64) =
+        sqlx::query_as(
+            "SELECT COALESCE(SUM(priced_requests), 0), COALESCE(SUM(unpriced_requests), 0), \
+                    COALESCE(SUM(partial_requests), 0), COALESCE(SUM(refused_requests), 0), \
+                    COALESCE(SUM(cost_usd), 0.0) \
+             FROM usage_daily WHERE user_id = ?",
+        )
+        .bind(&s.uid)
+        .fetch_one(&s.app.state.pool)
+        .await
+        .expect("usage_daily row");
+    assert_eq!((priced, unpriced, partial, refused), (1, 0, 0, 1));
+    assert!((daily_cost - actual).abs() < 1e-12);
 
     // And the report shows the spend (acceptance curl sequence).
     let report = send(

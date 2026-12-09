@@ -2023,6 +2023,14 @@ explicit 404 rather than a silent fallback. The admin plane gains an alias CRUD
 surface and the console a page; see
 [`docs/specs/anthropic-compat.md`](../specs/anthropic-compat.md).
 
+### D79. Provider-reported cost is stored beside the computed cost
+
+**Decision (2026-12-09):** `usage_events.reported_cost_usd` keeps the provider's own cost for a request when it reports one (OpenRouter's `usage.cost`, USD credits); `usage_daily` rolls it up as `reported_cost_usd` plus `reported_cost_requests`, and only rows with a value add to the sum. `cost_usd` stays the number budgets, token caps and routing use. `GET /api/usage` exposes the two counters; `GET /api/usage/me` and the dashboard do not. A missing value is `NULL` and renders `—`, never `$0.00`. The columns land in the engine migration range (`1004`) because `0001`–`0032` and the `1001` baseline are frozen (ADR 0008).
+
+**Why:** our cost is only as good as the synced `prices` row; a stale or missing row leaves the ledger unpriced or understated and there was no second number to check. OpenRouter already returns what it charged. It cannot drive enforcement: most providers omit it, so switching budgets to it would leave those providers unenforced. Keeping it observational answers "did our price drift?" without changing what is billed.
+
+**Consequence:** old ledger rows read `NULL`; pre-`1004` rollup rows already read zero reported requests (the column defaults to 0), so the admin totals show `—` without a rebuild. A rebuild only heals rows written by an older binary during a downgrade window, which leaves the reported values in `usage_events` but not in `usage_daily`. The Logs row shows both numbers and their signed delta; there is no aggregate delta because the two sums cover different subsets. `usage.cost_details` and per-provider cost breakdowns remain out of scope.
+
 ## Open questions
 
 1. **Where does the money actually come from?** Team-paid central account, or

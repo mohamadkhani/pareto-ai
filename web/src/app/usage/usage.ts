@@ -1,7 +1,7 @@
 import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
 import { AuthService } from '../auth/auth.service';
 import { describeError, isForbidden } from '../catalog/errors';
-import { formatUsd } from '../catalog/format';
+import { formatUsd, formatUsdPrecise } from '../catalog/format';
 import { UiBadge } from '../ui/badge';
 import { UiBanner } from '../ui/banner';
 import { UiButton } from '../ui/button';
@@ -16,6 +16,7 @@ import { UsersService } from '../users/users.service';
 import type { UserView } from '../users/users.types';
 import { UsageService } from './usage.service';
 import type {
+  ReportedCostCounters,
   UsageCounters,
   UsageDay,
   UsageGroup,
@@ -28,6 +29,8 @@ import type {
 interface RowView {
   key: string;
   totals: UsageCounters;
+  /** Admin aggregate only; `null` on the self report. */
+  reported: ReportedCostCounters | null;
 }
 
 /** Which report is loaded: the caller's own, or an admin aggregate. */
@@ -35,7 +38,7 @@ type Scope = 'me' | 'all' | string;
 
 /** Turns a self-report's day rows into display rows. */
 function dayRows(report: MyUsageReport): RowView[] {
-  return report.days.map((day: UsageDay) => ({ key: day.day, totals: day }));
+  return report.days.map((day: UsageDay) => ({ key: day.day, totals: day, reported: null }));
 }
 
 /** Turns an aggregate's group rows into display rows for the active grouping. */
@@ -43,6 +46,10 @@ function groupRows(report: UsageReport, groupBy: UsageGroupBy): RowView[] {
   return report.groups.map((group: UsageGroup) => ({
     key: groupKey(group, groupBy),
     totals: group,
+    reported: {
+      reported_cost_usd: group.reported_cost_usd,
+      reported_cost_requests: group.reported_cost_requests,
+    },
   }));
 }
 
@@ -90,6 +97,11 @@ export class Usage {
   protected readonly from = signal('');
   protected readonly to = signal('');
   protected readonly totals = signal<UsageCounters | null>(null);
+  /**
+   * The admin aggregate's provider-reported counters; `null` for the
+   * self report, which never receives them.
+   */
+  protected readonly reportedTotals = signal<ReportedCostCounters | null>(null);
   protected readonly rows = signal<RowView[]>([]);
   protected readonly loading = signal(false);
   protected readonly loadError = signal<string | null>(null);
@@ -136,6 +148,7 @@ export class Usage {
       if (scope === 'me') {
         const report = await this.usageService.myUsage(range);
         this.totals.set(report.totals);
+        this.reportedTotals.set(null);
         this.rows.set(dayRows(report));
       } else {
         const report = await this.usageService.adminUsage({
@@ -144,6 +157,7 @@ export class Usage {
           groupBy: this.groupBy(),
         });
         this.totals.set(report.totals);
+        this.reportedTotals.set(report.totals);
         this.rows.set(groupRows(report, this.groupBy()));
       }
     } catch (err) {
@@ -170,5 +184,21 @@ export class Usage {
   /** Token counts with grouping separators. */
   protected formatTokens(value: number): string {
     return value.toLocaleString();
+  }
+
+  /**
+   * The provider-reported cost, or '—' when nothing in the group reported one
+   * (unknown is never `$0.00`). Adaptive precision, like the request log.
+   */
+  protected reportedText(reported: ReportedCostCounters | null): string {
+    return formatUsdPrecise(reported?.reported_cost_usd ?? null);
+  }
+
+  /** How many rows contributed to the reported sum, e.g. "3 of 10 reported". */
+  protected reportedShare(reported: ReportedCostCounters | null, requests: number): string {
+    if (!reported?.reported_cost_requests) {
+      return '';
+    }
+    return `${reported.reported_cost_requests} of ${requests} reported`;
   }
 }

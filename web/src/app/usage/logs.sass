@@ -55,6 +55,23 @@
   border-radius: inherit
   background: var(--accent)
 /*
+ * Provider-reported cost: the signed difference from the computed cost sits
+ * under the number. A positive delta means the provider charged more than our
+ * price row predicted, so it is highlighted; a negative one stays muted.
+ */
+.metric-delta
+  display: block
+  color: var(--text-muted)
+  font-size: var(--text-small)
+  white-space: nowrap
+.metric-delta.over
+  color: var(--warning)
+.metric-delta-percent
+  display: block
+  color: var(--text-muted)
+  font-size: var(--text-small)
+  white-space: nowrap
+/*
  * Tokens stack: input on the first line, output under it in the small size,
  * like the model and provider cells (D64).
  */

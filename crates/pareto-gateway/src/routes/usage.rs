@@ -510,16 +510,18 @@ mod tests {
         request_id: &str,
         day: &str,
         cost: Option<f64>,
+        reported: Option<f64>,
     ) {
         sqlx::query(
             "INSERT INTO usage_events \
                (request_id, user_id, offering_id, model_id, input_tokens, output_tokens, \
-                tokens_estimated, cost_usd, priced, started_at, occurred_at) \
-             VALUES (?, ?, NULL, NULL, 10, 5, 0, ?, ?, ?, ?)",
+                tokens_estimated, cost_usd, reported_cost_usd, priced, started_at, occurred_at) \
+             VALUES (?, ?, NULL, NULL, 10, 5, 0, ?, ?, ?, ?, ?)",
         )
         .bind(request_id)
         .bind(user_id)
         .bind(cost)
+        .bind(reported)
         .bind(i64::from(cost.is_some()))
         .bind(day)
         .bind(day)
@@ -539,8 +541,16 @@ mod tests {
         let (admin_cookie, _) = test_support::login(&router, "admin@example.com").await;
         let (user_cookie, _) = test_support::login(&router, "user@example.com").await;
 
-        seed_usage(&app, &user_id, "r1", "2026-11-16T10:00:00.000Z", Some(0.25)).await;
-        seed_usage(&app, &user_id, "r2", "2026-11-16T11:00:00.000Z", None).await;
+        seed_usage(
+            &app,
+            &user_id,
+            "r1",
+            "2026-11-16T10:00:00.000Z",
+            Some(0.25),
+            Some(0.24),
+        )
+        .await;
+        seed_usage(&app, &user_id, "r2", "2026-11-16T11:00:00.000Z", None, None).await;
         pareto_core::reports::rebuild_rollups(&app.state.pool, app.state.config.tz)
             .await
             .expect("rebuild");
@@ -554,6 +564,16 @@ mod tests {
         assert_eq!(mine.status, StatusCode::OK, "{}", mine.body);
         assert_eq!(mine.body["totals"]["requests"], 2);
         assert_eq!(mine.body["totals"]["unpriced_requests"], 1);
+        assert!(
+            mine.body["totals"].get("reported_cost_usd").is_none(),
+            "the self report never carries the admin-only counters: {}",
+            mine.body
+        );
+        assert!(
+            mine.body["totals"].get("reported_cost_requests").is_none(),
+            "the self report never carries the admin-only counters: {}",
+            mine.body
+        );
         assert_eq!(mine.body["days"].as_array().expect("days").len(), 1);
 
         // The admin aggregate groups and filters.
@@ -575,10 +595,33 @@ mod tests {
         );
         assert_eq!(aggregate.body["totals"]["requests"], 2);
         assert_eq!(
+            aggregate.body["totals"]["reported_cost_usd"], 0.24,
+            "the reporting row's value reaches the admin totals: {}",
+            aggregate.body
+        );
+        assert_eq!(aggregate.body["totals"]["reported_cost_requests"], 1);
+        assert_eq!(aggregate.body["groups"][0]["reported_cost_usd"], 0.24);
+        assert_eq!(aggregate.body["groups"][0]["reported_cost_requests"], 1);
+        assert_eq!(
             aggregate.body["groups"][0]["email"], "user@example.com",
             "the gateway fills the account email after the engine aggregate: {}",
             aggregate.body
         );
+
+        // One day later, a row that did not report a cost must leave the
+        // admin total `null` with a zero denominator, never $0.00.
+        seed_usage(
+            &app,
+            &user_id,
+            "r3",
+            "2026-11-17T10:00:00.000Z",
+            Some(0.1),
+            None,
+        )
+        .await;
+        pareto_core::reports::rebuild_rollups(&app.state.pool, app.state.config.tz)
+            .await
+            .expect("rebuild");
 
         let ranged = send(
             router.clone(),
@@ -591,7 +634,13 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(ranged.body["totals"]["requests"], 0, "{}", ranged.body);
+        assert_eq!(ranged.body["totals"]["requests"], 1, "{}", ranged.body);
+        assert!(
+            ranged.body["totals"]["reported_cost_usd"].is_null(),
+            "unreported is null, not zero: {}",
+            ranged.body
+        );
+        assert_eq!(ranged.body["totals"]["reported_cost_requests"], 0);
 
         // RBAC: the plain user may not aggregate, read logs, or pass bad
         // query parameters.
@@ -632,6 +681,11 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["request_id"], "log-1");
         assert_eq!(entries[0]["path"], "/v1/chat/completions");
+        assert!(
+            entries[0]["reported_cost_usd"].is_null(),
+            "the log row always carries the field; no usage row means null: {}",
+            logs.body
+        );
         assert!(
             logs.body.to_string().contains("decision") || entries[0].get("cost_usd").is_some(),
             "metadata and usage, never bodies: {}",
@@ -1070,6 +1124,7 @@ mod tests {
                 input_tokens: None,
                 output_tokens: None,
                 cost_usd: None,
+                reported_cost_usd: None,
                 tokens_estimated: None,
                 latency_ms: None,
                 lifecycle: LogLifecycle::InFlight,
@@ -1217,6 +1272,7 @@ mod tests {
             input_tokens: Some(10),
             output_tokens: Some(20),
             cost_usd: Some(0.001),
+            reported_cost_usd: None,
             tokens_estimated: Some(0),
             latency_ms: Some(950),
             lifecycle: LogLifecycle::Settled,

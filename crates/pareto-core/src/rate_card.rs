@@ -242,6 +242,7 @@ mod tests {
             cache_read_tokens: Some(100_000),
             cache_write_tokens: Some(50_000),
             reasoning_tokens: Some(200_000),
+            reported_cost_usd: None,
         }
     }
 

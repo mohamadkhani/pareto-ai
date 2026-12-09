@@ -40,6 +40,10 @@ pub struct Usage {
     pub reasoning_tokens: Option<i64>,
     /// The provider's flat per-request fee in USD, when its price row has one.
     pub request_fee_usd: Option<f64>,
+    /// The provider's own cost for the request in USD, when it reports one
+    /// (OpenRouter's `usage.cost`, D79). Observational only: never a sale price
+    /// or a customer credit, and never the number budgets enforce.
+    pub reported_cost_usd: Option<f64>,
     /// True when the token counts are the `chars/4` fallback, not upstream
     /// `usage`; a caller that bills from usage must treat the value as an
     /// estimate.
@@ -83,8 +87,8 @@ pub enum UsageError {
 pub async fn lookup(pool: &SqlitePool, request_id: &str) -> Result<Option<Usage>, UsageError> {
     let row = sqlx::query_as::<_, UsageRow>(
         "SELECT request_id, input_tokens, output_tokens, cache_read_tokens, \
-         cache_write_tokens, reasoning_tokens, request_fee_usd, tokens_estimated, \
-         model_id, status, started_at \
+         cache_write_tokens, reasoning_tokens, request_fee_usd, reported_cost_usd, \
+         tokens_estimated, model_id, status, started_at \
          FROM usage_events WHERE request_id = ? LIMIT 1",
     )
     .bind(request_id)
@@ -129,6 +133,7 @@ struct UsageRow {
     cache_write_tokens: Option<i64>,
     reasoning_tokens: Option<i64>,
     request_fee_usd: Option<f64>,
+    reported_cost_usd: Option<f64>,
     tokens_estimated: i64,
     model_id: Option<String>,
     status: Option<i64>,
@@ -145,6 +150,7 @@ impl From<UsageRow> for Usage {
             cache_write_tokens: row.cache_write_tokens,
             reasoning_tokens: row.reasoning_tokens,
             request_fee_usd: row.request_fee_usd,
+            reported_cost_usd: row.reported_cost_usd,
             estimated: row.tokens_estimated != 0,
             model: row.model_id,
             status: row.status,
@@ -166,6 +172,7 @@ mod tests {
             cache_write_tokens: None,
             reasoning_tokens: None,
             request_fee_usd: None,
+            reported_cost_usd: None,
             estimated: false,
             model: Some("m".to_string()),
             status: Some(200),

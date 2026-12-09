@@ -38,6 +38,18 @@ export interface UsageDay extends UsageCounters {
   day: string;
 }
 
+/**
+ * Admin-only provider-reported cost counters. `GET /api/usage/me` omits them:
+ * a missing value is unknown, never `$0.00`, and the sum only covers the rows
+ * that actually reported one.
+ */
+export interface ReportedCostCounters {
+  /** Sum over the rows that reported a cost; `null` when none did. */
+  reported_cost_usd: number | null;
+  /** Rows that reported a cost — the denominator of the sum. */
+  reported_cost_requests: number;
+}
+
 /** How `GET /api/usage` groups its rows. */
 export type UsageGroupBy = 'day' | 'user' | 'offering';
 
@@ -45,7 +57,7 @@ export type UsageGroupBy = 'day' | 'user' | 'offering';
  * One `GET /api/usage` group row: which key fields are set depends on
  * `group_by` (`day`/`user`/`offering`), plus flattened counters.
  */
-export interface UsageGroup extends UsageCounters {
+export interface UsageGroup extends UsageCounters, ReportedCostCounters {
   day: string | null;
   user_id: string | null;
   /** Email of the user, when grouping by user and the account still exists. */
@@ -62,7 +74,7 @@ export interface MyUsageReport {
 
 /** The admin aggregate report. */
 export interface UsageReport {
-  totals: UsageCounters;
+  totals: UsageCounters & ReportedCostCounters;
   groups: UsageGroup[];
 }
 
@@ -121,6 +133,11 @@ export interface RequestLogEntry {
   input_tokens: number | null;
   output_tokens: number | null;
   cost_usd: number | null;
+  /**
+   * The provider's own cost for the request when it reports one (OpenRouter).
+   * Observational: `cost_usd` is still the number budgets enforce.
+   */
+  reported_cost_usd: number | null;
   tokens_estimated: number | null;
   latency_ms: number | null;
   /** Whether the request is currently in flight or settled. */

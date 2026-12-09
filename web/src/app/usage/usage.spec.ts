@@ -66,7 +66,7 @@ function refusedReport(): MyUsageReport {
 
 function adminReport(): UsageReport {
   return {
-    totals: counters(),
+    totals: { ...counters(), reported_cost_usd: 0.2, reported_cost_requests: 1 },
     groups: [
       {
         day: null,
@@ -74,6 +74,8 @@ function adminReport(): UsageReport {
         email: null,
         offering_id: 'off1',
         ...counters(),
+        reported_cost_usd: 0.2,
+        reported_cost_requests: 1,
       },
     ],
   };
@@ -216,5 +218,65 @@ describe('Usage', () => {
     expect(groupedUrl.searchParams.get('group_by')).toBe('offering');
     expect(root.textContent).toContain('off1');
     expect(root.textContent).toContain('Offering');
+  });
+
+  it('shows the provider-reported cost only on the admin aggregate', async () => {
+    fetchMock.respond(jsonResponse(200, [{}]));
+    fetchMock.respond(jsonResponse(200, myReport()));
+    fetchMock.respond(jsonResponse(200, adminReport()));
+    const fixture = await create('admin');
+    const root = fixture.nativeElement as HTMLElement;
+
+    // The self report never carries the admin-only counters.
+    expect(root.textContent).not.toContain('Provider reported');
+
+    selectInto(root, '#usage-scope', 'all');
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const text = root.textContent ?? '';
+    expect(text).toContain('Provider reported cost');
+    expect(text).toContain('$0.2000');
+    expect(text).toContain('1 of 2 reported');
+    const cells = Array.from(root.querySelectorAll('.reported-value')).map((cell) =>
+      cell.textContent?.trim(),
+    );
+    expect(cells).toEqual(['$0.2000']);
+  });
+
+  it('shows a dash when no admin row reported a cost', async () => {
+    const noReport: UsageReport = {
+      totals: { ...counters(), reported_cost_usd: null, reported_cost_requests: 0 },
+      groups: [
+        {
+          day: '2026-01-01',
+          user_id: null,
+          email: null,
+          offering_id: null,
+          ...counters(),
+          reported_cost_usd: null,
+          reported_cost_requests: 0,
+        },
+      ],
+    };
+    fetchMock.respond(jsonResponse(200, [{}]));
+    fetchMock.respond(jsonResponse(200, myReport()));
+    fetchMock.respond(jsonResponse(200, noReport));
+    const fixture = await create('admin');
+    const root = fixture.nativeElement as HTMLElement;
+
+    selectInto(root, '#usage-scope', 'all');
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const card = Array.from(root.querySelectorAll('.total-card')).find((candidate) =>
+      candidate.textContent?.includes('Provider reported cost'),
+    );
+    expect(card?.querySelector('.total-value')?.textContent?.trim()).toBe('—');
+    expect(card?.querySelector('.total-note')).toBeNull();
+    const cells = Array.from(root.querySelectorAll('.reported-value')).map((cell) =>
+      cell.textContent?.trim(),
+    );
+    expect(cells).toEqual(['—']);
   });
 });

@@ -4378,6 +4378,7 @@ fn resolve_usage(settlement: &Settlement) -> (Option<Usage>, bool) {
                 cache_read_tokens: None,
                 cache_write_tokens: None,
                 reasoning_tokens: None,
+                reported_cost_usd: None,
             }),
             true,
         ),
@@ -4454,6 +4455,7 @@ fn in_flight_log_entry(
         input_tokens: None,
         output_tokens: None,
         cost_usd: None,
+        reported_cost_usd: None,
         tokens_estimated: None,
         latency_ms: None,
         lifecycle: reports::LogLifecycle::InFlight,
@@ -4521,6 +4523,7 @@ fn settled_log_entry(
         input_tokens: usage.and_then(|u| u.input_tokens),
         output_tokens: usage.and_then(|u| u.output_tokens),
         cost_usd,
+        reported_cost_usd: usage.and_then(|u| u.reported_cost_usd),
         tokens_estimated: Some(i64::from(tokens_estimated)),
         latency_ms: Some(latency_ms),
         lifecycle: reports::LogLifecycle::Settled,
@@ -4619,9 +4622,9 @@ pub async fn settle(
         "INSERT INTO usage_events \
          (request_id, user_id, api_key_id, offering_id, model_id, input_tokens, output_tokens, \
           cache_read_tokens, cache_write_tokens, reasoning_tokens, tokens_estimated, \
-          request_fee_usd, cost_usd, priced, refused, started_at, latency_ms, ttft_ms, status, \
-          error_class, occurred_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          request_fee_usd, reported_cost_usd, cost_usd, priced, refused, started_at, latency_ms, \
+          ttft_ms, status, error_class, occurred_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&settlement.meta.request_id)
     .bind(&settlement.meta.subject_id)
@@ -4635,6 +4638,7 @@ pub async fn settle(
     .bind(usage.as_ref().and_then(|usage| usage.reasoning_tokens))
     .bind(i64::from(tokens_estimated))
     .bind(request_fee_usd)
+    .bind(usage.as_ref().and_then(|usage| usage.reported_cost_usd))
     .bind(cost.cost_usd)
     .bind(i64::from(cost.priced))
     // Refusal marker (migration 0006): `resolve_usage` books no usage
@@ -4719,6 +4723,7 @@ pub async fn settle(
                 .and_then(|usage| usage.output_tokens)
                 .unwrap_or(0),
             cost_usd: cost.cost_usd,
+            reported_cost_usd: usage.as_ref().and_then(|usage| usage.reported_cost_usd),
             priced: cost.priced,
             refused: usage.is_none(),
         },
@@ -4803,6 +4808,7 @@ fn build_settled_usage(
         cache_write_tokens: usage.and_then(|usage| usage.cache_write_tokens),
         reasoning_tokens: usage.and_then(|usage| usage.reasoning_tokens),
         request_fee_usd,
+        reported_cost_usd: usage.and_then(|usage| usage.reported_cost_usd),
         estimated: tokens_estimated,
         model: settlement.model_id.clone(),
         status: Some(settlement.status),
@@ -5042,6 +5048,7 @@ pub async fn settle_for_measurement(
             cache_read_tokens: None,
             cache_write_tokens: None,
             reasoning_tokens: None,
+            reported_cost_usd: None,
         }),
         output_chars: 1200,
         input_chars: 3600,
@@ -5644,6 +5651,7 @@ mod tests {
                 cache_read_tokens: None,
                 cache_write_tokens: None,
                 reasoning_tokens: None,
+                reported_cost_usd: None,
             }),
             ..sent
         };

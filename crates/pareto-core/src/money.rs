@@ -347,6 +347,7 @@ mod tests {
             cache_read_tokens: Some(1_000_000),
             cache_write_tokens: Some(1_000_000),
             reasoning_tokens: Some(1_000_000),
+            reported_cost_usd: None,
         };
         // (2.5 + 0.5 + 2 + 10 + 5) + 0.0004
         let cost = compute_cost(Some(&price), Some(&usage));
@@ -361,6 +362,7 @@ mod tests {
             cache_read_tokens: Some(1_000_000),
             cache_write_tokens: Some(0),
             reasoning_tokens: Some(1_000_000),
+            reported_cost_usd: None,
         };
         // 0*2.5 + 1M*0.5 + 0*2 + 0*10 + 1M*5 + 0.0004
         let cost = compute_cost(Some(&price), Some(&overlapping));
@@ -380,6 +382,7 @@ mod tests {
             cache_read_tokens: Some(1_000_000),
             cache_write_tokens: None,
             reasoning_tokens: Some(1_000_000),
+            reported_cost_usd: None,
         };
         // 0*2.5 (all input cached) + 1M*2.5 (fallback) + 0*10 + 1M*10
         // (fallback)
@@ -409,6 +412,7 @@ mod tests {
             cache_read_tokens: Some(i64::MIN),
             cache_write_tokens: None,
             reasoning_tokens: Some(i64::MAX),
+            reported_cost_usd: None,
         };
         let cost = compute_cost(Some(&price), Some(&hostile))
             .cost_usd
@@ -427,6 +431,7 @@ mod tests {
             cache_read_tokens: Some(i64::MAX),
             cache_write_tokens: Some(i64::MAX),
             reasoning_tokens: Some(i64::MAX),
+            reported_cost_usd: None,
         };
         let cost = compute_cost(Some(&price), Some(&extreme))
             .cost_usd
