@@ -185,6 +185,27 @@ impl ApiError {
         self.retry_after = Some(seconds.max(1));
         self
     }
+
+    /// Consumes the error into `(status, code, message, request_id,
+    /// retry_after)`, for a host that renders a protocol-specific envelope
+    /// (the Anthropic surface, D77) instead of the uniform body.
+    pub fn into_parts(
+        self,
+    ) -> (
+        StatusCode,
+        &'static str,
+        String,
+        Option<String>,
+        Option<u64>,
+    ) {
+        (
+            self.status,
+            self.code,
+            self.message,
+            self.request_id,
+            self.retry_after,
+        )
+    }
 }
 
 impl IntoResponse for ApiError {

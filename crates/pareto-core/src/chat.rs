@@ -87,6 +87,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::aliases;
 use crate::benchmarks;
 use crate::catalog;
 use crate::combos;
@@ -291,6 +292,19 @@ fn message_text_chars(messages: &[Value]) -> usize {
         .filter_map(|message| message.get("content"))
         .map(sse::text_chars)
         .sum()
+}
+
+/// The `404 model_not_found` message for an unresolved model. When the
+/// request came through an alias (D78), it names both the alias and the
+/// target so the operator can see the broken link instead of a silent
+/// fallback to another model.
+fn missing_model_message(requested: &str, resolved: &str, alias_target: Option<&str>) -> String {
+    match alias_target {
+        Some(target) => format!(
+            "the alias {requested:?} points at {target:?}, which no longer resolves to a model or combo"
+        ),
+        None => format!("no eligible offering serves model {resolved:?}"),
+    }
 }
 
 /// Parses and validates the request body. Failure mode: `400 invalid_request`.
@@ -642,6 +656,38 @@ pub async fn serving_candidates(
         .into_iter()
         .map(|row| build_candidate(breaker, row, &mut credentials, &now))
         .collect())
+}
+
+/// Whether `requested` (a plain model id, upstream id, canonical name, or
+/// `combo:<name>`) resolves to at least one routable candidate **before** the
+/// caller's access filter. Alias validation and the alias listing use it, so
+/// "resolves" means exactly what the request path would resolve to.
+///
+/// Failure mode: `500 internal` on database errors.
+pub async fn target_resolves(
+    pool: &sqlx::SqlitePool,
+    requested: &str,
+) -> Result<bool, ChatFailure> {
+    let breaker = crate::breaker::BreakerRegistry::new(crate::breaker::BreakerConfig::default());
+    let now = catalog::now_ts();
+    match requested.strip_prefix(combos::NAMESPACE) {
+        Some(name) => match combos::load_by_name(pool, name).await {
+            Ok(Some(combo)) if combo.enabled => match combo.pool {
+                combos::Pool::All => Ok(!serving_candidates(pool, &breaker).await?.is_empty()),
+                combos::Pool::Members => Ok(!resolve_members(pool, &breaker, &combo, &now, false)
+                    .await?
+                    .is_empty()),
+            },
+            Ok(_) => Ok(false),
+            Err(e) => {
+                tracing::error!(error = %e, "loading the combo failed");
+                Err(ChatFailure::internal())
+            }
+        },
+        None => Ok(!resolve_candidates(pool, &breaker, requested, &now)
+            .await?
+            .is_empty()),
+    }
 }
 
 /// Resolves a combo's member offerings in member order. Members pointing at
@@ -1829,7 +1875,7 @@ pub async fn execute(
     let started = Instant::now();
     let bytes_in = raw_body.len() as u64;
 
-    let parsed = match parse_request(&raw_body) {
+    let mut parsed = match parse_request(&raw_body) {
         Ok(parsed) => parsed,
         Err(failure) => {
             settle(
@@ -1842,6 +1888,21 @@ pub async fn execute(
     };
     let input_chars = message_text_chars(&parsed.messages);
 
+    // D78: an enabled alias replaces `model` before normal resolution on both
+    // surfaces. The client's own string stays the request log's
+    // `requested_model`; the resolved target is what routes.
+    let requested_model = parsed.model.clone();
+    let alias_target = match aliases::resolve(&state.pool, &requested_model).await {
+        Ok(target) => target,
+        Err(e) => {
+            tracing::error!(error = %e, "resolving a model alias failed");
+            return Err(ChatFailure::internal());
+        }
+    };
+    if let Some(target) = &alias_target {
+        parsed.model = target.clone();
+    }
+
     // M5: `combo:<name>` resolves to the combo's member offerings and the
     // combo's strategy; an unknown or disabled combo is `404 model_not_found`,
     // exactly like an unknown model.
@@ -1853,7 +1914,7 @@ pub async fn execute(
                 let failure = ChatFailure::new(
                     StatusCode::NOT_FOUND,
                     "model_not_found",
-                    format!("no eligible offering serves model {:?}", parsed.model),
+                    missing_model_message(&requested_model, &parsed.model, alias_target.as_deref()),
                 );
                 settle(
                     state,
@@ -1863,7 +1924,7 @@ pub async fn execute(
                         bytes_in,
                         &failure,
                         Decision::default(),
-                        &parsed.model,
+                        &requested_model,
                     ),
                 )
                 .await;
@@ -1888,7 +1949,7 @@ pub async fn execute(
         let failure = ChatFailure::new(
             StatusCode::NOT_FOUND,
             "model_not_found",
-            format!("no eligible offering serves model {:?}", parsed.model),
+            missing_model_message(&requested_model, &parsed.model, alias_target.as_deref()),
         );
         settle(
             state,
@@ -1898,7 +1959,7 @@ pub async fn execute(
                 bytes_in,
                 &failure,
                 Decision::default(),
-                &parsed.model,
+                &requested_model,
             ),
         )
         .await;
@@ -1925,7 +1986,7 @@ pub async fn execute(
                 bytes_in,
                 &failure,
                 Decision::default(),
-                &parsed.model,
+                &requested_model,
             ),
         )
         .await;
@@ -2498,7 +2559,7 @@ pub async fn execute(
             false => ChatFailure::new(
                 StatusCode::NOT_FOUND,
                 "model_not_found",
-                format!("no eligible offering serves model {:?}", parsed.model),
+                missing_model_message(&requested_model, &parsed.model, alias_target.as_deref()),
             ),
         };
         decision.reason = decision_reason_with_mix(&decision);
@@ -2510,7 +2571,7 @@ pub async fn execute(
                 bytes_in,
                 &failure,
                 decision,
-                &parsed.model,
+                &requested_model,
             ),
         )
         .await;
@@ -2597,7 +2658,7 @@ pub async fn execute(
                 bytes_in,
                 &failure,
                 decision,
-                &parsed.model,
+                &requested_model,
             ),
         )
         .await;
@@ -2624,7 +2685,7 @@ pub async fn execute(
                 bytes_in,
                 &failure,
                 decision,
-                &parsed.model,
+                &requested_model,
             ),
         )
         .await;
@@ -2647,14 +2708,14 @@ pub async fn execute(
     let initial = &attempts[0].candidate;
     let initial_cred = initial.credential.as_ref();
     let in_flight_guard = state.live_logs.begin_in_flight(
-        in_flight_log_entry(meta, &parsed.model, bytes_in, initial, initial_cred),
+        in_flight_log_entry(meta, &requested_model, bytes_in, initial, initial_cred),
         Some(decision.to_json().to_string()),
     );
     let plan = Plan {
         parsed_stream: parsed.stream,
         attempts,
         decision,
-        requested_model: parsed.model,
+        requested_model,
         bytes_in,
         input_chars,
         has_request_body: bytes_in > 0,

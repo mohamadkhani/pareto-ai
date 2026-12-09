@@ -699,7 +699,7 @@ async fn data_plane_caller(
 ) -> Result<DataPlaneCaller, ApiError> {
     let rid = request_id(&parts.headers);
 
-    if let Some(presented) = bearer_token(&parts.headers) {
+    if let Some(presented) = presented_api_key(&parts.headers) {
         let key = crate::api_keys::authenticate(&state.pool, &presented, &state.key_usage_stamps)
             .await
             .map_err(|e| e.into_api_error(rid.clone()))?;
@@ -791,6 +791,21 @@ pub fn password_change_required(rid: Option<String>) -> ApiError {
 }
 
 /// The `Authorization: Bearer <token>` value, when present.
+/// The API key a data-plane request presents, from either accepted header:
+/// `Authorization: Bearer pk_live_...` (the OpenAI convention) or
+/// `x-api-key: pk_live_...` (the Anthropic convention). The bearer header wins
+/// when both are present.
+fn presented_api_key(headers: &HeaderMap) -> Option<String> {
+    bearer_token(headers).or_else(|| {
+        headers
+            .get("x-api-key")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    })
+}
+
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
     let value = headers
         .get(axum::http::header::AUTHORIZATION)?

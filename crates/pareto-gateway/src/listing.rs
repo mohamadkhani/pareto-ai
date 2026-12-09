@@ -17,7 +17,7 @@
 //! `id`: limits take the widest value a route offers, modalities are united,
 //! and a price or reasoning claim is reported only when every route agrees.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::AppState;
 use crate::access;
@@ -35,6 +35,8 @@ pub(crate) enum ListingError {
     Catalog(#[from] catalog::CatalogError),
     #[error("combo resolution failed: {0}")]
     Combo(#[from] combos::ComboError),
+    #[error("alias resolution failed: {0}")]
+    Alias(#[from] pareto_core::aliases::AliasError),
     #[error("resolving the request path's candidates failed")]
     Chat,
 }
@@ -45,6 +47,7 @@ impl ListingError {
     pub(crate) fn into_api_error(self, rid: Option<String>) -> ApiError {
         match self {
             ListingError::Catalog(error) => error.into_api_error(rid),
+            ListingError::Alias(error) => error.into_api_error(rid),
             other => ApiError::internal("listing models", other).with_request_id(rid),
         }
     }
@@ -65,6 +68,12 @@ pub(crate) async fn list_for(
         access::available_candidates_with_grants(state, role, user_id, api_key_id, &grants)
             .await
             .map_err(|_| ListingError::Chat)?;
+    // The alias pass needs to know which offerings the caller can reach; the
+    // candidate loop consumes the list, so record the ids first.
+    let visible_offerings: HashSet<String> = candidates
+        .iter()
+        .map(|candidate| candidate.offering_id.clone())
+        .collect();
     let entries = catalog::list_v1_models(&state.pool).await?;
     let by_offering: HashMap<&str, &V1Model> = entries
         .iter()
@@ -130,7 +139,65 @@ pub(crate) async fn list_for(
             data.push(combo.model);
         }
     }
+
+    // D78: one extra entry per enabled alias whose target the caller can
+    // reach. The target's own entry stays, and an alias whose target is
+    // invisible stays invisible.
+    data.extend(alias_entries(state, &visible_offerings, &data).await?);
     Ok(data)
+}
+
+/// Builds the alias entries for the listing: each mirrors the target's merged
+/// entry and carries `alias_of`. An alias whose target has no offering the
+/// caller can see is skipped.
+async fn alias_entries(
+    state: &AppState,
+    visible_offerings: &HashSet<String>,
+    data: &[V1Model],
+) -> Result<Vec<V1Model>, ListingError> {
+    let aliases = pareto_core::aliases::list_enabled(&state.pool).await?;
+    if aliases.is_empty() {
+        return Ok(Vec::new());
+    }
+    let serving = chat::serving_candidates(&state.pool, &state.breaker)
+        .await
+        .map_err(|_| ListingError::Chat)?;
+    let position: HashMap<&str, usize> = data
+        .iter()
+        .enumerate()
+        .map(|(index, model)| (model.id.as_str(), index))
+        .collect();
+
+    let mut entries = Vec::new();
+    for alias in aliases {
+        // The callable id the alias mirrors, when the target is visible.
+        let callable_id = match alias.target.strip_prefix(combos::NAMESPACE) {
+            Some(_) => position
+                .get(alias.target.as_str())
+                .map(|_| alias.target.clone()),
+            None => serving
+                .iter()
+                .filter(|candidate| {
+                    candidate.upstream_model_id == alias.target
+                        || candidate.model_id == alias.target
+                        || candidate.canonical_name.eq_ignore_ascii_case(&alias.target)
+                })
+                .find(|candidate| visible_offerings.contains(&candidate.offering_id))
+                .map(|candidate| candidate.upstream_model_id.clone()),
+        };
+        let Some(callable_id) = callable_id else {
+            continue;
+        };
+        let Some(&index) = position.get(callable_id.as_str()) else {
+            continue;
+        };
+        let mut entry = data[index].clone();
+        entry.id = alias.name.clone();
+        entry.name = alias.name;
+        entry.alias_of = Some(callable_id);
+        entries.push(entry);
+    }
+    Ok(entries)
 }
 
 /// Folds a second route of the same callable id into the first entry.
@@ -221,6 +288,7 @@ mod tests {
                 currency: "USD".to_string(),
             }),
             reasoning,
+            alias_of: None,
         }
     }
 

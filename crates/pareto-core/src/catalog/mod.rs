@@ -1812,6 +1812,8 @@ fn build_v1_model(row: &V1Row) -> V1Model {
         price,
         // Filled by `list_v1_models` from the offering's own claims (D67).
         reasoning: None,
+        // Only an alias entry (D78) carries this.
+        alias_of: None,
     }
 }
 

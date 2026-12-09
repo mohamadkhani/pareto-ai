@@ -511,6 +511,10 @@ pub struct V1Model {
     /// Null when nothing is known about the model's reasoning support; never
     /// an empty `efforts` list for a model whose labels are unknown.
     pub reasoning: Option<V1Reasoning>,
+    /// Present only on an alias entry (D78): the current callable id of the
+    /// target. Absent for a real model or combo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias_of: Option<String>,
 }
 
 /// The reasoning metadata a model advertises on `GET /v1/models`.

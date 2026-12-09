@@ -17,6 +17,7 @@
 //! or Telegram. Provider-cost accounting is exposed through the `RateCard` and
 //! `Quota` seams, and raw usage through [`usage::lookup`].
 
+pub mod aliases;
 pub mod audit;
 pub mod benchmark_sync;
 pub mod benchmarks;
@@ -37,6 +38,7 @@ pub mod money;
 pub mod presets;
 pub mod pricing;
 pub mod probe;
+pub mod protocol;
 pub mod quota;
 pub mod rate_card;
 pub mod reports;

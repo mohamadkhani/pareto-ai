@@ -22,6 +22,7 @@
 //! its password first (review finding 7).
 
 pub(crate) mod access_map;
+pub(crate) mod aliases;
 pub(crate) mod audit;
 pub(crate) mod auth;
 pub(crate) mod breaker;
@@ -30,6 +31,7 @@ pub(crate) mod chat;
 pub(crate) mod connectors;
 pub(crate) mod grants;
 pub(crate) mod health;
+pub(crate) mod messages;
 pub(crate) mod mix;
 pub(crate) mod money;
 pub(crate) mod openapi;
@@ -118,6 +120,13 @@ fn api_surface(state: AppState) -> Router<AppState> {
         // The admin access map (D73): one server-side computation shared by
         // the access-map page and the per-user drawer graph.
         .route("/access-map", get(access_map::get))
+        // Model aliases (D78): operator-chosen public names for a model or a
+        // combo, usable on both data-plane surfaces.
+        .route("/aliases", get(aliases::list).post(aliases::create))
+        .route(
+            "/aliases/{id}",
+            axum::routing::patch(aliases::update).delete(aliases::delete),
+        )
         // Reports and the request-log viewer (M4).
         .route("/usage/me", get(usage::usage_me))
         .route("/usage", get(usage::usage_admin))
@@ -307,6 +316,14 @@ fn v1_surface(_state: AppState) -> Router<AppState> {
         .route(
             "/chat/completions",
             axum::routing::post(chat::chat_completions),
+        )
+        // Anthropic-compatible surface (D77): translated onto the same chat
+        // pipeline. Documented by docs/specs/anthropic-compat.md, not by
+        // `/openapi.json`.
+        .route("/messages", axum::routing::post(messages::create))
+        .route(
+            "/messages/count_tokens",
+            axum::routing::post(messages::count_tokens),
         )
         .fallback(api_not_found)
         .method_not_allowed_fallback(method_not_allowed)
