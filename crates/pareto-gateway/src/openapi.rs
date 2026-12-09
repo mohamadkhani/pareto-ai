@@ -355,5 +355,31 @@ mod tests {
             ok["content"].get("text/event-stream").is_some(),
             "SSE content type documented: {ok}"
         );
+        // The admin report's provider-reported counters are part of the
+        // contract; the shared and self-service schemas must not gain them.
+        let admin = &json["components"]["schemas"]["AdminUsageTotals"]["allOf"][1]["properties"];
+        assert!(
+            admin["reported_cost_usd"].is_object(),
+            "admin totals document reported_cost_usd: {admin}"
+        );
+        assert!(
+            admin["reported_cost_requests"].is_object(),
+            "admin totals document reported_cost_requests: {admin}"
+        );
+        assert_eq!(
+            json["components"]["schemas"]["UsageGroup"]["allOf"][0]["$ref"],
+            "#/components/schemas/AdminUsageTotals"
+        );
+        assert!(
+            json["components"]["schemas"]["RequestLogEntry"]["properties"]["reported_cost_usd"]
+                .is_object(),
+            "the log entry documents reported_cost_usd"
+        );
+        let base = &json["components"]["schemas"]["UsageTotals"]["properties"];
+        assert!(
+            base.get("reported_cost_usd").is_none(),
+            "/api/usage/me keeps the plain totals: {base}"
+        );
+        assert!(base.get("reported_cost_requests").is_none());
     }
 }

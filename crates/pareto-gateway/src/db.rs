@@ -67,7 +67,7 @@ mod tests {
     use std::borrow::Cow;
 
     use sqlx::Connection;
-    use sqlx::migrate::Migrator;
+    use sqlx::migrate::{Migration, Migrator};
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
     use super::*;
@@ -571,6 +571,73 @@ mod tests {
             "a fresh gateway database has the same schema as the upgraded one"
         );
         drop(fresh);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The real upgrade order: a released gateway database already has the
+    /// `5001` forward row, and the engine range (`1001`-`1004`) arrives later
+    /// with lower versions. `sqlx` must still apply it, and the reported-cost
+    /// columns must exist.
+    #[tokio::test]
+    async fn engine_range_applies_after_the_forward_range() {
+        let dir = temp_dir("engine-after-forward");
+        let path = dir.join("gateway.db");
+
+        let mut pre_engine: Vec<Migration> = LEGACY_MIGRATOR
+            .iter()
+            .chain(GATEWAY_FORWARD_MIGRATOR.iter())
+            .cloned()
+            .collect();
+        pre_engine.sort_by_key(|migration| migration.version);
+        let pre_engine = Migrator {
+            migrations: Cow::Owned(pre_engine),
+            ..Migrator::DEFAULT
+        };
+        apply(&path, &pre_engine).await;
+
+        let before = {
+            let pool = read_pool(&path).await;
+            let versions = applied_versions(&pool).await;
+            drop(pool);
+            versions
+        };
+        assert_eq!(before.len(), 33, "32 historical + the 5001 forward row");
+        assert!(before.contains(&5001));
+        assert!(
+            !before.contains(&1001),
+            "the engine range is not applied yet"
+        );
+
+        apply(&path, &migrator_for_host(std::iter::empty())).await;
+
+        let pool = read_pool(&path).await;
+        let after = applied_versions(&pool).await;
+        assert!(
+            after.contains(&1001) && after.contains(&1003) && after.contains(&1004),
+            "the engine rows are appended below the highest applied version: {after:?}"
+        );
+        assert!(after.contains(&5001), "the forward row is not re-run");
+        for (table, columns) in [
+            ("usage_events", &["reported_cost_usd"][..]),
+            (
+                "usage_daily",
+                &["reported_cost_usd", "reported_cost_requests"][..],
+            ),
+        ] {
+            let names: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?1)")
+                .bind(table)
+                .fetch_all(&pool)
+                .await
+                .expect("table columns");
+            for column in columns {
+                assert!(
+                    names.contains(&column.to_string()),
+                    "{table} gained {column}: {names:?}"
+                );
+            }
+        }
+        drop(pool);
 
         std::fs::remove_dir_all(&dir).ok();
     }

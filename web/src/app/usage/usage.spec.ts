@@ -235,8 +235,48 @@ describe('Usage', () => {
     fixture.detectChanges();
 
     const text = root.textContent ?? '';
-    expect(text).toContain('Provider reported');
-    expect(text).toContain('$0.20');
+    expect(text).toContain('Provider reported cost');
+    expect(text).toContain('$0.2000');
     expect(text).toContain('1 of 2 reported');
+    const cells = Array.from(root.querySelectorAll('.reported-value')).map((cell) =>
+      cell.textContent?.trim(),
+    );
+    expect(cells).toEqual(['$0.2000']);
+  });
+
+  it('shows a dash when no admin row reported a cost', async () => {
+    const noReport: UsageReport = {
+      totals: { ...counters(), reported_cost_usd: null, reported_cost_requests: 0 },
+      groups: [
+        {
+          day: '2026-01-01',
+          user_id: null,
+          email: null,
+          offering_id: null,
+          ...counters(),
+          reported_cost_usd: null,
+          reported_cost_requests: 0,
+        },
+      ],
+    };
+    fetchMock.respond(jsonResponse(200, [{}]));
+    fetchMock.respond(jsonResponse(200, myReport()));
+    fetchMock.respond(jsonResponse(200, noReport));
+    const fixture = await create('admin');
+    const root = fixture.nativeElement as HTMLElement;
+
+    selectInto(root, '#usage-scope', 'all');
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const card = Array.from(root.querySelectorAll('.total-card')).find((candidate) =>
+      candidate.textContent?.includes('Provider reported cost'),
+    );
+    expect(card?.querySelector('.total-value')?.textContent?.trim()).toBe('—');
+    expect(card?.querySelector('.total-note')).toBeNull();
+    const cells = Array.from(root.querySelectorAll('.reported-value')).map((cell) =>
+      cell.textContent?.trim(),
+    );
+    expect(cells).toEqual(['—']);
   });
 });

@@ -397,6 +397,9 @@ describe('Logs', () => {
     expect(expanded?.getAttribute('aria-controls')).toBe('details-r0');
     expect(root.querySelector('ui-button[aria-expanded]')).toBeNull();
     expect(root.querySelector('#details-r0')).not.toBeNull();
+    // The details panel spans the full 11-column row; a new column must not
+    // leave it one cell short.
+    expect(root.querySelector<HTMLTableCellElement>('#details-r0 > td')?.colSpan).toBe(11);
 
     buttonByText(root, 'Hide').click();
     fixture.detectChanges();
@@ -483,7 +486,7 @@ describe('Logs', () => {
       'Status',
       'Error',
       'Cost',
-      'Provider reported',
+      'Provider reported cost',
       'Tokens',
       'Latency',
       'Details',
@@ -683,6 +686,8 @@ describe('Logs', () => {
           entry(0, { cost_usd: 0.25, reported_cost_usd: 0.27 }),
           entry(1, { cost_usd: 0.25, reported_cost_usd: null }),
           entry(2, { cost_usd: null, reported_cost_usd: 0.3 }),
+          entry(3, { cost_usd: 0.25, reported_cost_usd: 0.25 }),
+          entry(4, { cost_usd: 0.25, reported_cost_usd: 0.24 }),
         ],
       }),
     );
@@ -693,14 +698,23 @@ describe('Logs', () => {
     const values = Array.from(root.querySelectorAll('td.col-reported .metric-value')).map((cell) =>
       cell.textContent?.trim(),
     );
-    expect(values).toEqual(['$0.2700', '—', '$0.3000']);
+    expect(values).toEqual(['$0.2700', '—', '$0.3000', '$0.2500', '$0.2400']);
 
     const deltas = Array.from(root.querySelectorAll('td.col-reported .metric-delta'));
-    // Only the row with both numbers gets a delta: +$0.0200 (+8.0%).
-    expect(deltas).toHaveLength(1);
+    // Only rows with both numbers and a non-zero difference get a delta:
+    // +$0.0200 (+8.0%) and −$0.0100 (−4.0%).
+    expect(deltas).toHaveLength(2);
     expect(deltas[0]?.textContent?.trim()).toBe('+$0.0200');
     expect(deltas[0]?.getAttribute('title')).toContain('+8.0%');
     expect(deltas[0]?.classList.contains('over')).toBe(true);
+    expect(deltas[1]?.textContent?.trim()).toBe('−$0.0100');
+    expect(deltas[1]?.getAttribute('title')).toContain('−4.0%');
+    expect(deltas[1]?.classList.contains('over')).toBe(false);
+
+    const percents = Array.from(root.querySelectorAll('td.col-reported .metric-delta-percent')).map(
+      (cell) => cell.textContent?.trim(),
+    );
+    expect(percents).toEqual(['+8.0%', '−4.0%']);
   });
 
   it('shows the origin error with the provider status, code, and message', async () => {

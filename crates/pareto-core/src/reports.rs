@@ -148,7 +148,7 @@ pub struct UsageRow<'a> {
     pub output_tokens: i64,
     /// `None` when unpriced.
     pub cost_usd: Option<f64>,
-    /// The provider's own cost when it reported one (observational).
+    /// The provider's own cost when it reported one (D79, observational).
     pub reported_cost_usd: Option<f64>,
     /// Whether the cost is complete.
     pub priced: bool,
@@ -736,7 +736,7 @@ pub struct RequestLogEntry {
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
     pub cost_usd: Option<f64>,
-    /// The provider's own cost, when it reported one (observational; the
+    /// The provider's own cost, when it reported one (observational, D79; the
     /// ledger's `cost_usd` stays the number budgets use).
     pub reported_cost_usd: Option<f64>,
     pub tokens_estimated: Option<i64>,
@@ -1292,19 +1292,22 @@ mod tests {
     use super::*;
 
     /// `usage_daily` rows as the tests compare them.
-    type RollupRow = (
-        String,
-        String,
-        String,
-        i64,
-        i64,
-        i64,
-        f64,
-        i64,
-        i64,
-        i64,
-        i64,
-    );
+    #[derive(Debug, PartialEq, sqlx::FromRow)]
+    struct RollupRow {
+        day: String,
+        user_id: String,
+        offering_id: String,
+        input_tokens: i64,
+        output_tokens: i64,
+        requests: i64,
+        cost_usd: f64,
+        unpriced_requests: i64,
+        priced_requests: i64,
+        partial_requests: i64,
+        refused_requests: i64,
+        reported_cost_usd: f64,
+        reported_cost_requests: i64,
+    }
     use crate::catalog::PriceRow;
     use crate::money::compute_cost;
     use crate::upstream::sse::Usage;
@@ -1474,22 +1477,25 @@ mod tests {
 
         let rows: Vec<RollupRow> = sqlx::query_as(
             "SELECT day, user_id, offering_id, input_tokens, output_tokens, requests, \
-                        cost_usd, unpriced_requests, priced_requests, partial_requests, refused_requests \
+                        cost_usd, unpriced_requests, priced_requests, partial_requests, refused_requests, reported_cost_usd, reported_cost_requests \
                  FROM usage_daily ORDER BY day, offering_id",
         )
         .fetch_all(&pool)
         .await
         .expect("rollup rows");
-        assert_eq!(rows[0].0, "2026-11-15");
-        assert_eq!(rows[0].5, 1);
-        assert!((rows[0].6 - 0.0).abs() < 1e-9);
-        assert_eq!(rows[0].7, 1, "the unpriced request is counted");
-        assert_eq!(rows[1].0, "2026-11-16");
-        assert_eq!(rows[1].3, 110);
-        assert_eq!(rows[1].4, 55);
-        assert_eq!(rows[1].5, 2);
-        assert!((rows[1].6 - 0.27).abs() < 1e-9);
-        assert_eq!(rows[1].8, 2);
+        assert_eq!(rows[0].day, "2026-11-15");
+        assert_eq!(rows[0].requests, 1);
+        assert!((rows[0].cost_usd - 0.0).abs() < 1e-9);
+        assert_eq!(
+            rows[0].unpriced_requests, 1,
+            "the unpriced request is counted"
+        );
+        assert_eq!(rows[1].day, "2026-11-16");
+        assert_eq!(rows[1].input_tokens, 110);
+        assert_eq!(rows[1].output_tokens, 55);
+        assert_eq!(rows[1].requests, 2);
+        assert!((rows[1].cost_usd - 0.27).abs() < 1e-9);
+        assert_eq!(rows[1].priced_requests, 2);
 
         // Rebuilding again converges on the same rows, and so does rebuilding
         // after incremental updates.
@@ -1502,7 +1508,7 @@ mod tests {
             .expect("third rebuild");
         let after: Vec<RollupRow> = sqlx::query_as(
             "SELECT day, user_id, offering_id, input_tokens, output_tokens, requests, \
-                    cost_usd, unpriced_requests, priced_requests, partial_requests, refused_requests \
+                    cost_usd, unpriced_requests, priced_requests, partial_requests, refused_requests, reported_cost_usd, reported_cost_requests \
              FROM usage_daily ORDER BY day, offering_id",
         )
         .fetch_all(&pool)
@@ -1671,7 +1677,7 @@ mod tests {
 
         let incremental: Vec<RollupRow> = sqlx::query_as(
             "SELECT day, user_id, offering_id, input_tokens, output_tokens, requests, \
-                        cost_usd, unpriced_requests, priced_requests, partial_requests, refused_requests \
+                        cost_usd, unpriced_requests, priced_requests, partial_requests, refused_requests, reported_cost_usd, reported_cost_requests \
                  FROM usage_daily",
         )
         .fetch_all(&pool)
@@ -1681,7 +1687,7 @@ mod tests {
         rebuild_rollups(&pool, Tz::UTC).await.expect("rebuild");
         let rebuilt: Vec<RollupRow> = sqlx::query_as(
             "SELECT day, user_id, offering_id, input_tokens, output_tokens, requests, \
-                    cost_usd, unpriced_requests, priced_requests, partial_requests, refused_requests \
+                    cost_usd, unpriced_requests, priced_requests, partial_requests, refused_requests, reported_cost_usd, reported_cost_requests \
              FROM usage_daily",
         )
         .fetch_all(&pool)

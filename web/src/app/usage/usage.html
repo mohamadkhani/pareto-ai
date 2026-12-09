@@ -78,7 +78,7 @@
         </ui-card>
         @if (reportedTotals(); as reported) {
           <ui-card padding="sm" class="total-card">
-            <span class="total-label">Provider reported</span>
+            <span class="total-label">Provider reported cost</span>
             <span class="total-value">{{ reportedText(reported) }}</span>
             @if (reportedShare(reported, totals.requests); as share) {
               <span class="total-note">{{ share }}</span>
@@ -125,7 +125,7 @@
                 <th scope="col">Output tokens</th>
                 <th scope="col">Cost</th>
                 @if (reportedTotals()) {
-                  <th scope="col">Provider reported</th>
+                  <th scope="col">Provider reported cost</th>
                 }
                 <th scope="col">Refused</th>
                 <th scope="col">Unpriced</th>

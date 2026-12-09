@@ -607,17 +607,28 @@ export class Logs {
    * number budgets and reports enforce.
    */
   protected reportedCostText(entry: RequestLogEntry): string {
-    return entry.reported_cost_usd === null ? '—' : formatUsdPrecise(entry.reported_cost_usd);
+    const reported = this.reportedCost(entry);
+    return reported === null ? '—' : formatUsdPrecise(reported);
+  }
+
+  /**
+   * The reported cost as a usable number. `undefined` (a payload from a host
+   * that predates the field) and non-finite values are unknown, never `NaN`.
+   */
+  private reportedCost(entry: RequestLogEntry): number | null {
+    const value = entry.reported_cost_usd;
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
   }
 
   /** `reported − computed`, or `null` unless both numbers exist. */
   private costDelta(entry: RequestLogEntry): number | null {
-    if (this.isMoneyEvent(entry) || entry.cost_usd === null || entry.reported_cost_usd === null) {
+    const reported = this.reportedCost(entry);
+    if (this.isMoneyEvent(entry) || entry.cost_usd === null || reported === null) {
       return null;
     }
     // Round away binary-float noise: 0.11 − 0.12 must read as one cent, not
     // as a sub-cent value with a different precision rule.
-    return Math.round((entry.reported_cost_usd - entry.cost_usd) * 1e6) / 1e6;
+    return Math.round((reported - entry.cost_usd) * 1e6) / 1e6;
   }
 
   /** Signed difference from the computed cost, '' when unknown or zero. */

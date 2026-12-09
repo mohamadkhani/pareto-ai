@@ -37,8 +37,8 @@ pub struct Usage {
     pub cache_write_tokens: Option<i64>,
     pub reasoning_tokens: Option<i64>,
     /// The provider's own cost for the request in USD, when it reports one
-    /// (OpenRouter's `usage.cost`). Observational only: it never replaces the
-    /// cost computed from the offering's price row. Absent, negative or
+    /// (OpenRouter's `usage.cost`, D79). Observational only: it never replaces
+    /// the cost computed from the offering's price row. Absent, negative or
     /// non-finite stays `None`.
     pub reported_cost_usd: Option<f64>,
 }

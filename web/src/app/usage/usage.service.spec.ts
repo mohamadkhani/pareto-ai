@@ -1,7 +1,7 @@
 import { TestBed } from '@angular/core/testing';
 import { FetchMock, jsonResponse } from '../../testing/fetch-mock';
 import { UsageService } from './usage.service';
-import type { MyUsageReport, RequestLogEntry } from './usage.types';
+import type { MyUsageReport, RequestLogEntry, UsageReport } from './usage.types';
 
 const report: MyUsageReport = {
   totals: {
@@ -25,6 +25,22 @@ const report: MyUsageReport = {
       unpriced_requests: 1,
       partial_requests: 0,
       refused_requests: 0,
+    },
+  ],
+};
+
+/** A real admin aggregate: the shared counters plus the reported-cost pair. */
+const adminReport: UsageReport = {
+  totals: { ...report.totals, reported_cost_usd: 0.27, reported_cost_requests: 2 },
+  groups: [
+    {
+      day: '2026-01-01',
+      user_id: null,
+      email: null,
+      offering_id: null,
+      ...report.totals,
+      reported_cost_usd: 0.27,
+      reported_cost_requests: 2,
     },
   ],
 };
@@ -101,7 +117,7 @@ describe('UsageService', () => {
   });
 
   it('sends user, range, and group_by to the admin aggregate', async () => {
-    fetchMock.respond(jsonResponse(200, { totals: report.totals, groups: [] }));
+    fetchMock.respond(jsonResponse(200, adminReport));
     const service = TestBed.inject(UsageService);
 
     await service.adminUsage({

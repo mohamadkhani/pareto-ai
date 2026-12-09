@@ -41,8 +41,8 @@ pub struct Usage {
     /// The provider's flat per-request fee in USD, when its price row has one.
     pub request_fee_usd: Option<f64>,
     /// The provider's own cost for the request in USD, when it reports one
-    /// (OpenRouter's `usage.cost`). Observational only: never a sale price or a
-    /// customer credit, and never the number budgets enforce.
+    /// (OpenRouter's `usage.cost`, D79). Observational only: never a sale price
+    /// or a customer credit, and never the number budgets enforce.
     pub reported_cost_usd: Option<f64>,
     /// True when the token counts are the `chars/4` fallback, not upstream
     /// `usage`; a caller that bills from usage must treat the value as an

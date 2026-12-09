@@ -1,6 +1,6 @@
 -- 1004_usage_reported_cost: keep the provider's own per-request cost next to
--- the cost we compute from the offering's price row (ADR 0008; the engine
--- range owns schema changes after the split, so `1001` stays frozen).
+-- the cost we compute from the offering's price row (D79; ADR 0008: the
+-- engine range owns schema changes after the split, so `1001` stays frozen).
 --
 -- OpenRouter returns it as `usage.cost` (USD credits); every other provider
 -- leaves it NULL. This is observational only: `cost_usd` stays the number

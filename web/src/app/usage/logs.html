@@ -90,7 +90,7 @@
               <th scope="col">Status</th>
               <th scope="col">Error</th>
               <th scope="col">Cost</th>
-              <th scope="col">Provider reported</th>
+              <th scope="col">Provider reported cost</th>
               <th scope="col">Tokens</th>
               <th scope="col">Latency</th>
               <th scope="col">Details</th>
@@ -194,6 +194,9 @@
                         "
                         >{{ delta }}</span
                       >
+                      @if (deltaPercent(entry); as percent) {
+                        <span class="metric-delta-percent">{{ percent }}</span>
+                      }
                     }
                   </span>
                 </td>
@@ -251,7 +254,7 @@
               </tr>
               @if (expandedId() === entry.request_id) {
                 <tr class="details-row" [attr.id]="'details-' + entry.request_id">
-                  <td colspan="10">
+                  <td colspan="11">
                     @if (hasOriginError(entry)) {
                       <section class="origin-error">
                         <h3>Origin error</h3>

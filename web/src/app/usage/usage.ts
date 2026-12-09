@@ -196,7 +196,7 @@ export class Usage {
 
   /** How many rows contributed to the reported sum, e.g. "3 of 10 reported". */
   protected reportedShare(reported: ReportedCostCounters | null, requests: number): string {
-    if (!reported || reported.reported_cost_requests === 0) {
+    if (!reported?.reported_cost_requests) {
       return '';
     }
     return `${reported.reported_cost_requests} of ${requests} reported`;
