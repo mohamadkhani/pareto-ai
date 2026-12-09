@@ -114,7 +114,11 @@ tails one of the requested sequences; `length` â†’ `max_tokens`; `tool_calls` â†
 
 `input` is the parsed `arguments` object. If the upstream arguments are not a
 JSON object, `input` is `{}` and a warning is logged; the raw string is never
-returned in `input`.
+returned in `input`. The streaming path buffers the arguments and sends no
+`input_json_delta` in that case, so the client builds the same empty input.
+If every upstream `tool_calls` entry is dropped (for example, an empty function
+name), the `tool_calls` finish reason becomes `end_turn`; the client is never
+left waiting for a tool block that is not there.
 
 ### `/v1/messages` streaming
 
@@ -245,6 +249,10 @@ CREATE INDEX model_aliases_target ON model_aliases(target);
 6. Names beginning with `combo:` are rejected (`400 invalid_name`).
 7. No new grant rows are created for an alias. Access is evaluated on the
    target's offerings, exactly as if the client had sent the target.
+8. If a later discovery creates a callable id equal to an alias name, the
+   alias entry is hidden from `GET /v1/models` and the real id keeps the entry,
+   so the list never repeats an id. The request path still resolves the alias
+   first until the operator renames or removes it.
 
 ### `GET /v1/models`
 

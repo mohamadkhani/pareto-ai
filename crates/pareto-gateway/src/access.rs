@@ -591,6 +591,8 @@ pub(crate) struct AvailableCredential {
 pub(crate) struct AvailableCandidate {
     pub offering_id: String,
     pub model_id: String,
+    pub upstream_model_id: String,
+    pub canonical_name: String,
     pub provider_id: String,
     pub provider_name: String,
     /// Only the credentials the caller may use, in router preference order.
@@ -723,6 +725,8 @@ pub(crate) async fn available_candidates_with_grants(
                 .collect(),
             offering_id: candidate.offering_id,
             model_id: candidate.model_id,
+            upstream_model_id: candidate.upstream_model_id,
+            canonical_name: candidate.canonical_name,
             provider_id: candidate.provider_id,
             provider_name: candidate.provider_name,
         })

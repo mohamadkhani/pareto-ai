@@ -54,7 +54,15 @@ pub fn render_message(raw: &[u8], ctx: &RenderContext) -> Result<Value, RenderEr
     }
 
     let finish_reason = choice.get("finish_reason").and_then(Value::as_str);
-    let (stop_reason, stop_sequence) = stop_reason(finish_reason, &text, &ctx.stop_sequences);
+    let has_tool_use = content
+        .iter()
+        .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"));
+    let (mut stop_reason, stop_sequence) = stop_reason(finish_reason, &text, &ctx.stop_sequences);
+    if !has_tool_use && matches!(finish_reason, Some("tool_calls") | Some("function_call")) {
+        // Every tool call was malformed and dropped. Reporting `tool_use`
+        // would make the client wait for a block that is not there.
+        stop_reason = Some("end_turn");
+    }
 
     let usage = root.get("usage");
     let usage_field = |key: &str| {
@@ -234,6 +242,28 @@ mod tests {
         });
         let message = render_message(raw.to_string().as_bytes(), &context(&[])).expect("renders");
         assert_eq!(message["content"][0]["input"], json!({}));
+    }
+
+    #[test]
+    fn a_dropped_tool_call_does_not_report_tool_use() {
+        let raw = json!({
+            "choices": [{
+                "message": {
+                    "content": "no call",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "function": {"name": "", "arguments": "{}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let message = render_message(raw.to_string().as_bytes(), &context(&[])).expect("renders");
+        assert_eq!(
+            message["content"],
+            json!([{"type": "text", "text": "no call"}])
+        );
+        assert_eq!(message["stop_reason"], "end_turn");
     }
 
     #[test]

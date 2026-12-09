@@ -17,7 +17,7 @@
 //! `id`: limits take the widest value a route offers, modalities are united,
 //! and a price or reasoning claim is reported only when every route agrees.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::AppState;
 use crate::access;
@@ -68,12 +68,6 @@ pub(crate) async fn list_for(
         access::available_candidates_with_grants(state, role, user_id, api_key_id, &grants)
             .await
             .map_err(|_| ListingError::Chat)?;
-    // The alias pass needs to know which offerings the caller can reach; the
-    // candidate loop consumes the list, so record the ids first.
-    let visible_offerings: HashSet<String> = candidates
-        .iter()
-        .map(|candidate| candidate.offering_id.clone())
-        .collect();
     let entries = catalog::list_v1_models(&state.pool).await?;
     let by_offering: HashMap<&str, &V1Model> = entries
         .iter()
@@ -82,7 +76,7 @@ pub(crate) async fn list_for(
 
     let mut data: Vec<V1Model> = Vec::new();
     let mut position: HashMap<String, usize> = HashMap::new();
-    for candidate in candidates {
+    for candidate in &candidates {
         let Some(model) = by_offering.get(candidate.offering_id.as_str()) else {
             // The candidate loader and the catalog query share one serving
             // predicate; a miss would mean they drifted. Skip quietly rather
@@ -143,7 +137,8 @@ pub(crate) async fn list_for(
     // D78: one extra entry per enabled alias whose target the caller can
     // reach. The target's own entry stays, and an alias whose target is
     // invisible stays invisible.
-    data.extend(alias_entries(state, &visible_offerings, &data).await?);
+    let alias_entries = alias_entries(state, &candidates, &data).await?;
+    data.extend(alias_entries);
     Ok(data)
 }
 
@@ -152,16 +147,13 @@ pub(crate) async fn list_for(
 /// caller can see is skipped.
 async fn alias_entries(
     state: &AppState,
-    visible_offerings: &HashSet<String>,
+    candidates: &[access::AvailableCandidate],
     data: &[V1Model],
 ) -> Result<Vec<V1Model>, ListingError> {
     let aliases = pareto_core::aliases::list_enabled(&state.pool).await?;
     if aliases.is_empty() {
         return Ok(Vec::new());
     }
-    let serving = chat::serving_candidates(&state.pool, &state.breaker)
-        .await
-        .map_err(|_| ListingError::Chat)?;
     let position: HashMap<&str, usize> = data
         .iter()
         .enumerate()
@@ -170,19 +162,29 @@ async fn alias_entries(
 
     let mut entries = Vec::new();
     for alias in aliases {
+        // A model discovered after the alias was created can already own the
+        // alias name. Listing both would repeat one id and make `alias_of`
+        // point at itself (D78's no-shadowing rule checked only at write
+        // time).
+        if position.contains_key(alias.name.as_str()) {
+            tracing::warn!(
+                alias = %alias.name,
+                "an alias is shadowed by a callable model id; hiding it from the listing"
+            );
+            continue;
+        }
         // The callable id the alias mirrors, when the target is visible.
         let callable_id = match alias.target.strip_prefix(combos::NAMESPACE) {
             Some(_) => position
                 .get(alias.target.as_str())
                 .map(|_| alias.target.clone()),
-            None => serving
+            None => candidates
                 .iter()
-                .filter(|candidate| {
+                .find(|candidate| {
                     candidate.upstream_model_id == alias.target
                         || candidate.model_id == alias.target
                         || candidate.canonical_name.eq_ignore_ascii_case(&alias.target)
                 })
-                .find(|candidate| visible_offerings.contains(&candidate.offering_id))
                 .map(|candidate| candidate.upstream_model_id.clone()),
         };
         let Some(callable_id) = callable_id else {

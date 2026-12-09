@@ -2023,6 +2023,11 @@ explicit 404 rather than a silent fallback. The admin plane gains an alias CRUD
 surface and the console a page; see
 [`docs/specs/anthropic-compat.md`](../specs/anthropic-compat.md).
 
+**Amended 2026-12-09:** a discovery that later creates a callable id equal to an
+alias name hides that alias from `GET /v1/models`; the real id keeps the entry,
+so the list never repeats an `id`. The request path still resolves the alias
+first until the operator renames or removes it.
+
 ### D79. Provider-reported cost is stored beside the computed cost
 
 **Decision (2026-12-09):** `usage_events.reported_cost_usd` keeps the provider's own cost for a request when it reports one (OpenRouter's `usage.cost`, USD credits); `usage_daily` rolls it up as `reported_cost_usd` plus `reported_cost_requests`, and only rows with a value add to the sum. `cost_usd` stays the number budgets, token caps and routing use. `GET /api/usage` exposes the two counters; `GET /api/usage/me` and the dashboard do not. A missing value is `NULL` and renders `—`, never `$0.00`. The columns land in the engine migration range (`1004`) because `0001`–`0032` and the `1001` baseline are frozen (ADR 0008).

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/pareto-core", "crates/pareto-gateway"]
+members = ["crates/pareto-admin-types", "crates/pareto-core", "crates/pareto-gateway"]
 # The Tauri desktop shell has its own Cargo.lock and downloads its crates on
 # first use; it is deliberately not a workspace member.
 exclude = ["desktop"]

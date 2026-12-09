@@ -16,9 +16,11 @@ use crate::AppState;
 use crate::auth::{ClientIp, RequireAdmin};
 use crate::routes::bad_body;
 use pareto_core::catalog::{
-    self, Actor, CredentialInput, CredentialPatch, CredentialTestView, CredentialView,
-    DiscoveryInput, DiscoverySummary, ProviderInput, ProviderPatch, ProviderView,
+    self, Actor, CredentialInput, CredentialPatch, DiscoveryInput, DiscoverySummary, ProviderInput,
+    ProviderPatch,
 };
+
+pub use pareto_admin_types::{CredentialTestView, CredentialView, ProviderView};
 use pareto_core::error::{self, ApiError, ErrorBody};
 use pareto_core::probe;
 
