@@ -52,7 +52,14 @@ pub struct Translator {
     text_open: bool,
     text_index: usize,
     next_index: usize,
-    text: String,
+    /// The last `stop_tail_chars` characters of the answer. Only the tail is
+    /// needed to detect a trailing stop sequence; keeping the whole answer
+    /// would grow memory with output size on every stream.
+    text_tail: String,
+    /// Total answer characters, for the fallback output-token estimate.
+    output_chars: usize,
+    /// Longest requested stop sequence, in characters.
+    stop_tail_chars: usize,
     tools: BTreeMap<i64, ToolAccum>,
     finish_reason: Option<String>,
     usage: Option<Usage>,
@@ -62,6 +69,12 @@ pub struct Translator {
 
 impl Translator {
     pub fn new(ctx: StreamContext) -> Self {
+        let stop_tail_chars = ctx
+            .stop_sequences
+            .iter()
+            .map(|sequence| sequence.chars().count())
+            .max()
+            .unwrap_or(0);
         Self {
             ctx,
             started: false,
@@ -69,7 +82,9 @@ impl Translator {
             text_open: false,
             text_index: 0,
             next_index: 0,
-            text: String::new(),
+            text_tail: String::new(),
+            output_chars: 0,
+            stop_tail_chars,
             tools: BTreeMap::new(),
             finish_reason: None,
             usage: None,
@@ -162,7 +177,15 @@ impl Translator {
             ));
             self.text_open = false;
         }
+        // The cached tool blocks are consumed below; their argument text still
+        // counts toward the fallback output-token estimate.
+        let tool_chars: usize = self
+            .tools
+            .values()
+            .map(|tool| tool.arguments.chars().count())
+            .sum();
         for (_, tool) in std::mem::take(&mut self.tools) {
+            let tool_name = tool.name.clone();
             let index = self.take_index();
             let id = match tool.id.is_empty() {
                 true => format!("toolu_{}_{index}", self.ctx.request_id),
@@ -185,13 +208,27 @@ impl Translator {
                     }
                 }),
             ));
-            if !tool.arguments.is_empty() {
+            // The non-streaming path replaces invalid arguments with `{}`; the
+            // stream must do the same, or the client's JSON parser fails on
+            // the partial input it accumulates.
+            let arguments = match serde_json::from_str::<Value>(&tool.arguments) {
+                Ok(Value::Object(_)) => tool.arguments,
+                _ if tool.arguments.is_empty() => String::new(),
+                _ => {
+                    tracing::warn!(
+                        tool = tool_name.as_str(),
+                        "the upstream tool arguments are not a JSON object; sending an empty input"
+                    );
+                    String::new()
+                }
+            };
+            if !arguments.is_empty() {
                 out.push(event(
                     "content_block_delta",
                     json!({
                         "type": "content_block_delta",
                         "index": index,
-                        "delta": { "type": "input_json_delta", "partial_json": tool.arguments }
+                        "delta": { "type": "input_json_delta", "partial_json": arguments }
                     }),
                 ));
             }
@@ -203,7 +240,7 @@ impl Translator {
 
         let (stop_reason, stop_sequence) = map_stop_reason(
             self.finish_reason.as_deref(),
-            &self.text,
+            &self.text_tail,
             &self.ctx.stop_sequences,
         );
         let input_tokens = self
@@ -215,7 +252,7 @@ impl Translator {
             .usage
             .as_ref()
             .and_then(|usage| usage.output_tokens)
-            .unwrap_or((self.text.chars().count() / 4) as i64);
+            .unwrap_or(((self.output_chars + tool_chars) / 4) as i64);
         out.push(event(
             "message_delta",
             json!({
@@ -320,7 +357,24 @@ impl Translator {
                 }),
             ));
         }
-        self.text.push_str(text);
+        self.output_chars += text.chars().count();
+        if self.stop_tail_chars > 0 {
+            self.text_tail.push_str(text);
+            let excess = self
+                .text_tail
+                .chars()
+                .count()
+                .saturating_sub(self.stop_tail_chars);
+            if excess > 0 {
+                let cut = self
+                    .text_tail
+                    .char_indices()
+                    .nth(excess)
+                    .map(|(index, _)| index)
+                    .unwrap_or(self.text_tail.len());
+                self.text_tail.drain(..cut);
+            }
+        }
         out.push(event(
             "content_block_delta",
             json!({
@@ -625,6 +679,104 @@ mod tests {
             .expect("message_delta");
         assert_eq!(delta["delta"]["stop_reason"], "stop_sequence");
         assert_eq!(delta["delta"]["stop_sequence"], "END");
+    }
+
+    #[test]
+    fn a_long_answer_keeps_only_the_stop_sequence_tail() {
+        let mut translator = Translator::new(context(1, &["END"]));
+        translator.start();
+        let long = "x".repeat(10_000);
+        translator.push(
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [{"delta": {"content": long}}]})
+            )
+            .as_bytes(),
+        );
+        assert!(
+            translator.text_tail.chars().count() <= 3,
+            "the retained tail is bounded by the longest stop sequence"
+        );
+        translator.push(
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [{"delta": {"content": "END"}, "finish_reason": "stop"}]})
+            )
+            .as_bytes(),
+        );
+        let events = events(&translator.finish());
+        let delta = events
+            .iter()
+            .find(|(name, _)| name == "message_delta")
+            .map(|(_, data)| data)
+            .expect("message_delta");
+        assert_eq!(delta["delta"]["stop_reason"], "stop_sequence");
+        assert_eq!(delta["delta"]["stop_sequence"], "END");
+    }
+
+    #[test]
+    fn invalid_streamed_tool_arguments_do_not_reach_the_client() {
+        let mut translator = Translator::new(context(1, &[]));
+        translator.start();
+        translator.push(
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1",
+                       "function": {"name": "get_weather", "arguments": "not json"}}]}}]})
+            )
+            .as_bytes(),
+        );
+        translator.push(
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+            )
+            .as_bytes(),
+        );
+        let events = events(&translator.finish());
+        let names = names(&events);
+        assert!(
+            !names.contains(&"content_block_delta"),
+            "no partial_json delta for invalid arguments: {names:?}"
+        );
+        let start = events
+            .iter()
+            .find(|(name, _)| name == "content_block_start")
+            .map(|(_, data)| data)
+            .expect("the tool block still starts");
+        assert_eq!(start["content_block"]["input"], json!({}));
+    }
+
+    #[test]
+    fn a_tool_only_answer_without_usage_reports_output_tokens() {
+        let mut translator = Translator::new(context(1, &[]));
+        translator.start();
+        translator.push(
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1",
+                       "function": {"name": "get_weather",
+                                    "arguments": "{\"city\":\"Paris\"}"}}]}}]})
+            )
+            .as_bytes(),
+        );
+        translator.push(
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+            )
+            .as_bytes(),
+        );
+        let events = events(&translator.finish());
+        let delta = events
+            .iter()
+            .find(|(name, _)| name == "message_delta")
+            .map(|(_, data)| data)
+            .expect("message_delta");
+        assert!(
+            delta["usage"]["output_tokens"].as_i64().unwrap_or(0) > 0,
+            "tool arguments count toward the fallback estimate"
+        );
     }
 
     #[tokio::test]

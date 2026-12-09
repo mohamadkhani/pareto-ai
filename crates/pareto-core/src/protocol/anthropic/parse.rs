@@ -208,14 +208,6 @@ pub fn translate_request(raw: &[u8]) -> Result<Translation, TranslateError> {
     if let Some(choice) = translate_tool_choice(object.get("tool_choice"))? {
         body.insert("tool_choice".to_string(), choice);
     }
-    if stream {
-        // Ask for the final usage chunk so `message_delta` carries real
-        // counts; `build_body` keeps this and merges `include_usage`.
-        body.insert(
-            "stream_options".to_string(),
-            json!({ "include_usage": true }),
-        );
-    }
 
     let metadata_user_id = object
         .get("metadata")
@@ -709,8 +701,7 @@ mod tests {
                     "name": "get_weather", "description": "weather",
                     "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
                 }}],
-                "tool_choice": "required",
-                "stream_options": {"include_usage": true}
+                "tool_choice": "required"
             })
         );
         assert_eq!(translation.model, "claude-sonnet-4-5");

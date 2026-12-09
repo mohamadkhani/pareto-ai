@@ -16,7 +16,8 @@ use crate::auth::Role;
 use crate::test_support::{TestApp, api_request, body_text, login, send, send_streaming};
 
 use crate::chat_tests::{
-    Seeded, completion, model, offering, provider_with_credential, seeded, seeded_with, usage_json,
+    Seeded, combo, completion, model, offering, provider_with_credential, seeded, seeded_with,
+    usage_json,
 };
 
 // -----------------------------------------------------------------------
@@ -1003,4 +1004,100 @@ async fn the_model_listing_shows_an_alias_only_to_a_caller_who_can_see_the_targe
         .find(|entry| entry["id"] == "claude-sonnet-4-5")
         .expect("the alias is visible with the target");
     assert_eq!(entry["alias_of"], "test-model");
+}
+
+#[tokio::test]
+async fn a_model_discovered_later_keeps_the_alias_out_of_the_listing() {
+    let stub = Stub::spawn(vec![]).await;
+    let s = seeded().await;
+    let _seeded = seeded_model(&s, &stub).await;
+    let router = s.app.router();
+
+    let created = send(
+        router.clone(),
+        alias_request(
+            Method::POST,
+            "/api/aliases",
+            &s.cookie,
+            &s.csrf,
+            Some(json!({"name": "claude-sonnet-4-5", "target": "m"})),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+    // A later discovery creates a model whose upstream id is the alias name.
+    let (provider_id, _credential_id) =
+        provider_with_credential(&s.app, &s.uid, "p2", &stub.base_url, None).await;
+    let late_model = model(&s.app, &s.uid, "claude-sonnet-4-5", None, Some(128)).await;
+    offering(
+        &s.app,
+        &s.uid,
+        &provider_id,
+        &late_model,
+        "claude-sonnet-4-5",
+        "2026-01-01T00:00:02.000Z",
+        None,
+    )
+    .await;
+
+    let listing = send(
+        router,
+        api_request(Method::GET, "/v1/models", None, Some(&s.cookie), None),
+    )
+    .await;
+    assert_eq!(listing.status, StatusCode::OK, "{}", listing.body);
+    let matching: Vec<&Value> = listing.body["data"]
+        .as_array()
+        .expect("data")
+        .iter()
+        .filter(|entry| entry["id"] == "claude-sonnet-4-5")
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "one entry per id, the alias is hidden: {}",
+        listing.body
+    );
+    assert!(
+        matching[0].get("alias_of").is_none(),
+        "the real model keeps the id: {}",
+        listing.body
+    );
+}
+
+#[tokio::test]
+async fn a_combo_target_alias_is_listed_with_its_combo_id() {
+    let stub = Stub::spawn(vec![]).await;
+    let s = seeded().await;
+    let (_model_id, offering_id, _credential_id) = seeded_model(&s, &stub).await;
+    combo(&s, "fast", "ordered", None, &[(&offering_id, None)]).await;
+    let router = s.app.router();
+
+    let created = send(
+        router.clone(),
+        alias_request(
+            Method::POST,
+            "/api/aliases",
+            &s.cookie,
+            &s.csrf,
+            Some(json!({"name": "claude-opus-5", "target": "combo:fast"})),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+    let listing = send(
+        router,
+        api_request(Method::GET, "/v1/models", None, Some(&s.cookie), None),
+    )
+    .await;
+    assert_eq!(listing.status, StatusCode::OK, "{}", listing.body);
+    let entry = listing.body["data"]
+        .as_array()
+        .expect("data")
+        .iter()
+        .find(|entry| entry["id"] == "claude-opus-5")
+        .expect("the combo alias entry");
+    assert_eq!(entry["alias_of"], "combo:fast");
 }

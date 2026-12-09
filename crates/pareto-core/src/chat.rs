@@ -1896,7 +1896,20 @@ pub async fn execute(
         Ok(target) => target,
         Err(e) => {
             tracing::error!(error = %e, "resolving a model alias failed");
-            return Err(ChatFailure::internal());
+            let failure = ChatFailure::internal();
+            settle(
+                state,
+                &Settlement::rejected_with_decision(
+                    meta,
+                    started,
+                    bytes_in,
+                    &failure,
+                    Decision::default(),
+                    &requested_model,
+                ),
+            )
+            .await;
+            return Err(failure);
         }
     };
     if let Some(target) = &alias_target {
