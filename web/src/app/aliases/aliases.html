@@ -4,156 +4,157 @@
     <p class="hint">
       Alternate public names for a catalog model or a combo. A client may send an alias wherever a
       model id is accepted, on <code>/v1/chat/completions</code> and <code>/v1/messages</code>, and
-      each enabled alias also appears in <code>/v1/models</code>. An alias never grants access: the
-      target's grants and limits apply unchanged.
+      each enabled alias also appears in <code>/v1/models</code>. Global aliases are managed by
+      administrators; a personal alias belongs to one account and wins over a global name with the
+      same name. An alias never grants access: the target's grants and limits apply unchanged.
     </p>
   </header>
 
-  @if (forbidden()) {
-    <ui-card>
-      <div ui-card-header>Access</div>
-      <ui-banner tone="warning"> Forbidden — aliases are restricted to administrators. </ui-banner>
-    </ui-card>
+  @if (actionError()) {
+    <ui-banner tone="danger" actionLabel="Dismiss" (actioned)="actionError.set(null)">
+      {{ actionError() }}
+    </ui-banner>
+  }
+  @if (notice()) {
+    <ui-banner tone="success" actionLabel="Dismiss" (actioned)="notice.set(null)">
+      {{ notice() }}
+    </ui-banner>
+  }
+
+  <div class="aliases-toolbar">
+    <ui-button variant="primary" (clicked)="openCreate()">New alias</ui-button>
+    <span class="toolbar-spacer"></span>
+    <ui-button [loading]="loading()" (clicked)="reload()">Refresh</ui-button>
+  </div>
+
+  @if (loadError()) {
+    <ui-banner tone="danger" actionLabel="Try again" (actioned)="reload()">
+      {{ loadError() }}
+    </ui-banner>
+  } @else if (loading() && aliases().length === 0) {
+    <p class="empty-note">Loading…</p>
   } @else {
-    @if (actionError()) {
-      <ui-banner tone="danger" actionLabel="Dismiss" (actioned)="actionError.set(null)">
-        {{ actionError() }}
-      </ui-banner>
-    }
-    @if (notice()) {
-      <ui-banner tone="success" actionLabel="Dismiss" (actioned)="notice.set(null)">
-        {{ notice() }}
-      </ui-banner>
-    }
+    <section class="suggestions" aria-labelledby="alias-suggestions-title">
+      <header class="section-head">
+        <h2 id="alias-suggestions-title">Suggestions</h2>
+        <p class="section-note">
+          Common Anthropic model ids, dated 2026-12-09. Map one to the model or combo that should
+          serve it, or add any other name with <strong>New alias</strong>.
+        </p>
+      </header>
 
-    <div class="aliases-toolbar">
-      <ui-button variant="primary" (clicked)="openCreate()">New alias</ui-button>
-      <span class="toolbar-spacer"></span>
-      <ui-button [loading]="loading()" (clicked)="reload()">Refresh</ui-button>
-    </div>
+      <ui-table>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Model</th>
+              <th scope="col">Model ID</th>
+              <th scope="col" class="num">Context</th>
+              <th scope="col">Status</th>
+              <th scope="col"><span class="visually-hidden">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (suggestion of suggestions; track suggestion.id) {
+              <tr>
+                <td>{{ suggestion.displayName }}</td>
+                <td>
+                  <code>{{ suggestion.id }}</code>
+                </td>
+                <td class="num">{{ formatCount(suggestion.contextWindow) }}</td>
+                <td>
+                  @if (mappedAlias(suggestion.id); as mapped) {
+                    <ui-badge [tone]="mapped.enabled ? 'success' : 'neutral'">Mapped</ui-badge>
+                    @if (!mapped.enabled) {
+                      <span class="mapped-note">disabled</span>
+                    }
+                  } @else {
+                    <ui-badge tone="neutral">Unmapped</ui-badge>
+                  }
+                </td>
+                <td class="actions">
+                  @if (mappedAlias(suggestion.id); as mapped) {
+                    <span class="mapped-target"
+                      ><code>{{ mapped.target }}</code></span
+                    >
+                  } @else {
+                    <ui-button
+                      size="sm"
+                      variant="ghost"
+                      [ariaLabel]="'Map ' + suggestion.id"
+                      (clicked)="openSuggestion(suggestion)"
+                    >
+                      Map
+                    </ui-button>
+                  }
+                </td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      </ui-table>
+    </section>
 
-    @if (loadError()) {
-      <ui-banner tone="danger" actionLabel="Try again" (actioned)="reload()">
-        {{ loadError() }}
-      </ui-banner>
-    } @else if (loading() && aliases().length === 0) {
-      <p class="empty-note">Loading…</p>
-    } @else {
-      <section class="suggestions" aria-labelledby="alias-suggestions-title">
-        <header class="section-head">
-          <h2 id="alias-suggestions-title">Suggestions</h2>
-          <p class="section-note">
-            Common Anthropic model ids, dated 2026-12-09. Map one to the model or combo that should
-            serve it, or add any other name with <strong>New alias</strong>.
-          </p>
-        </header>
+    <section aria-labelledby="alias-table-title">
+      <header class="section-head">
+        <h2 id="alias-table-title">Aliases</h2>
+        <p class="section-note">
+          Ordered by name. A disabled alias is treated as absent; an alias whose target no longer
+          resolves answers <code>model_not_found</code> instead of falling through to another model.
+        </p>
+      </header>
 
+      @if (aliases().length === 0) {
+        <ui-empty
+          title="No aliases yet"
+          description="Create an alias to let Anthropic clients reach a catalog model or combo under a name they already know."
+        >
+          <span ui-empty-action>
+            <ui-button size="sm" (clicked)="openCreate()">Add alias</ui-button>
+          </span>
+        </ui-empty>
+      } @else {
         <ui-table>
           <table>
             <thead>
               <tr>
-                <th scope="col">Model</th>
-                <th scope="col">Model ID</th>
-                <th scope="col" class="num">Context</th>
-                <th scope="col">Status</th>
+                <th scope="col">Alias</th>
+                <th scope="col">Target</th>
+                <th scope="col">Kind</th>
+                <th scope="col">Scope</th>
+                <th scope="col">Enabled</th>
                 <th scope="col"><span class="visually-hidden">Actions</span></th>
               </tr>
             </thead>
             <tbody>
-              @for (suggestion of suggestions; track suggestion.id) {
-                <tr>
-                  <td>{{ suggestion.displayName }}</td>
+              @for (alias of aliases(); track alias.id) {
+                <tr [class.is-unresolved]="!alias.resolves">
                   <td>
-                    <code>{{ suggestion.id }}</code>
+                    <code class="alias-name">{{ alias.name }}</code>
                   </td>
-                  <td class="num">{{ formatCount(suggestion.contextWindow) }}</td>
                   <td>
-                    @if (mappedAlias(suggestion.id); as mapped) {
-                      <ui-badge [tone]="mapped.enabled ? 'success' : 'neutral'">Mapped</ui-badge>
-                      @if (!mapped.enabled) {
-                        <span class="mapped-note">disabled</span>
-                      }
-                    } @else {
-                      <ui-badge tone="neutral">Unmapped</ui-badge>
-                    }
-                  </td>
-                  <td class="actions">
-                    @if (mappedAlias(suggestion.id); as mapped) {
-                      <span class="mapped-target"
-                        ><code>{{ mapped.target }}</code></span
-                      >
-                    } @else {
-                      <ui-button
-                        size="sm"
-                        variant="ghost"
-                        [ariaLabel]="'Map ' + suggestion.id"
-                        (clicked)="openSuggestion(suggestion)"
-                      >
-                        Map
-                      </ui-button>
-                    }
-                  </td>
-                </tr>
-              }
-            </tbody>
-          </table>
-        </ui-table>
-      </section>
-
-      <section aria-labelledby="alias-table-title">
-        <header class="section-head">
-          <h2 id="alias-table-title">Aliases</h2>
-          <p class="section-note">
-            Ordered by name. A disabled alias is treated as absent; an alias whose target no longer
-            resolves answers <code>model_not_found</code> instead of falling through to another
-            model.
-          </p>
-        </header>
-
-        @if (aliases().length === 0) {
-          <ui-empty
-            title="No aliases yet"
-            description="Create an alias to let Anthropic clients reach a catalog model or combo under a name they already know."
-          >
-            <span ui-empty-action>
-              <ui-button size="sm" (clicked)="openCreate()">Add alias</ui-button>
-            </span>
-          </ui-empty>
-        } @else {
-          <ui-table>
-            <table>
-              <thead>
-                <tr>
-                  <th scope="col">Alias</th>
-                  <th scope="col">Target</th>
-                  <th scope="col">Kind</th>
-                  <th scope="col">Enabled</th>
-                  <th scope="col"><span class="visually-hidden">Actions</span></th>
-                </tr>
-              </thead>
-              <tbody>
-                @for (alias of aliases(); track alias.id) {
-                  <tr [class.is-unresolved]="!alias.resolves">
-                    <td>
-                      <code class="alias-name">{{ alias.name }}</code>
-                    </td>
-                    <td>
-                      <code>{{ alias.target }}</code>
-                      @if (!alias.resolves) {
-                        <span class="unresolved">
-                          <ui-badge tone="warning">unresolved</ui-badge>
-                          <span class="unresolved-note">
-                            Requests using this alias fail until the target routes again.
-                          </span>
+                    <code>{{ alias.target }}</code>
+                    @if (!alias.resolves) {
+                      <span class="unresolved">
+                        <ui-badge tone="warning">unresolved</ui-badge>
+                        <span class="unresolved-note">
+                          Requests using this alias fail until the target routes again.
                         </span>
-                      }
-                    </td>
-                    <td>
-                      <ui-badge [tone]="alias.target_kind === 'combo' ? 'accent' : 'neutral'">{{
-                        alias.target_kind
-                      }}</ui-badge>
-                    </td>
-                    <td>
+                      </span>
+                    }
+                  </td>
+                  <td>
+                    <ui-badge [tone]="alias.target_kind === 'combo' ? 'accent' : 'neutral'">{{
+                      alias.target_kind
+                    }}</ui-badge>
+                  </td>
+                  <td>
+                    <ui-badge [tone]="alias.owner === null ? 'neutral' : 'accent'">{{
+                      scopeLabel(alias)
+                    }}</ui-badge>
+                  </td>
+                  <td>
+                    @if (alias.editable) {
                       <ui-switch
                         [checked]="alias.enabled"
                         [disabled]="togglingId() !== null"
@@ -161,8 +162,14 @@
                         [ariaLabel]="'Alias ' + alias.name + ' enabled'"
                         (checkedChange)="toggleEnabled(alias, $event)"
                       />
-                    </td>
-                    <td class="actions">
+                    } @else {
+                      <ui-badge [tone]="alias.enabled ? 'success' : 'neutral'">{{
+                        alias.enabled ? 'Enabled' : 'Disabled'
+                      }}</ui-badge>
+                    }
+                  </td>
+                  <td class="actions">
+                    @if (alias.editable) {
                       <ui-button
                         size="sm"
                         variant="ghost"
@@ -179,15 +186,15 @@
                       >
                         Delete
                       </ui-button>
-                    </td>
-                  </tr>
-                }
-              </tbody>
-            </table>
-          </ui-table>
-        }
-      </section>
-    }
+                    }
+                  </td>
+                </tr>
+              }
+            </tbody>
+          </table>
+        </ui-table>
+      }
+    </section>
   }
 </div>
 
@@ -198,12 +205,7 @@
         <ui-banner tone="danger">{{ formError() }}</ui-banner>
       }
 
-      <ui-field
-        label="Alias name"
-        controlId="alias-name"
-        [error]="nameError()"
-        hint="The public id clients send. It cannot equal a callable model id or start with combo:."
-      >
+      <ui-field label="Alias name" controlId="alias-name" [error]="nameError()" [hint]="nameHint()">
         <ui-input
           [value]="draft().name"
           placeholder="claude-sonnet-5-5"
@@ -224,6 +226,26 @@
           (valueChange)="setTarget($event)"
         />
       </ui-field>
+
+      @if (isAdmin() && state.mode === 'create') {
+        <ui-field
+          label="Owner"
+          controlId="alias-owner"
+          hint="Global applies to every account; pick an account for a personal alias."
+        >
+          <ui-combobox
+            [options]="userOptions()"
+            [value]="draft().ownerUserId"
+            placeholder="Global (all users)"
+            (focused)="openOwner()"
+            (valueChange)="setOwner($event)"
+          />
+        </ui-field>
+      } @else if (state.mode === 'edit') {
+        <p class="note">Scope: {{ scopeLabel(state.alias) }}. The owner does not change on edit.</p>
+      } @else {
+        <p class="note">This alias is personal to you.</p>
+      }
 
       <ui-switch [checked]="draft().enabled" label="Enabled" (checkedChange)="setEnabled($event)" />
 

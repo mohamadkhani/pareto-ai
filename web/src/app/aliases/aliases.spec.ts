@@ -30,8 +30,11 @@ function aliasFixture(overrides: Partial<ModelAlias> = {}): ModelAlias {
     name: 'fast-alias',
     target: 'openai/gpt-5',
     target_kind: 'model',
+    owner: null,
+    owner_email: null,
     enabled: true,
     resolves: true,
+    editable: true,
     created_at: '2026-01-01T00:00:00.000Z',
     updated_at: '2026-01-01T00:00:00.000Z',
     ...overrides,
@@ -140,12 +143,30 @@ describe('Aliases', () => {
     return fixture;
   }
 
-  it('shows a forbidden state for non-admins without calling the API', async () => {
+  it('lets a user see the global aliases read-only and their own editable', async () => {
+    queueLoad(fetchMock, [
+      aliasFixture({ name: 'global-name', owner: null, editable: false }),
+      aliasFixture({ name: 'mine', owner: 'u1', editable: true }),
+    ]);
     const fixture = await create('user');
     const root = fixture.nativeElement as HTMLElement;
 
-    expect(root.textContent).toContain('Forbidden');
-    expect(fetchMock.requests).toHaveLength(0);
+    expect(requestsTo(fetchMock, 'GET', '/api/aliases')).toHaveLength(1);
+    expect(root.textContent).toContain('global-name');
+    expect(root.textContent).toContain('Global');
+    expect(root.textContent).toContain('mine');
+    expect(root.textContent).toContain('You');
+    expect(root.textContent).not.toContain('Forbidden');
+    expect(
+      Array.from(root.querySelectorAll('button')).some(
+        (button) => button.getAttribute('aria-label') === 'Edit alias global-name',
+      ),
+    ).toBe(false);
+    expect(
+      Array.from(root.querySelectorAll('button')).some(
+        (button) => button.getAttribute('aria-label') === 'Edit alias mine',
+      ),
+    ).toBe(true);
   });
 
   it('lists aliases with their target, kind, and the unresolved warning', async () => {
@@ -337,5 +358,67 @@ describe('Aliases', () => {
 
     expect(root.textContent).toContain('The alias list could not be read.');
     expect(root.textContent).toContain('Try again');
+  });
+  it('creates a personal alias as a user without an owner field', async () => {
+    queueLoad(fetchMock);
+    fetchMock.respond(jsonResponse(201, {}));
+    queueLoad(fetchMock, [aliasFixture({ name: 'mine', owner: 'u1', editable: true })]);
+    const fixture = await create('user');
+    const root = fixture.nativeElement as HTMLElement;
+
+    buttonByText(root, 'New alias').click();
+    fixture.detectChanges();
+    expect(root.textContent).toContain('This alias is personal to you.');
+    typeInto(root, '#alias-name', 'mine');
+    comboboxInto(root, '#alias-target', 'combo:fast');
+    fixture.detectChanges();
+    submit(root);
+    await settle(fixture);
+
+    const [call] = requestsTo(fetchMock, 'POST', '/api/aliases');
+    expect(call.body).toEqual({ name: 'mine', target: 'combo:fast', enabled: true });
+  });
+
+  it('lets an admin create an alias for a chosen account', async () => {
+    queueLoad(fetchMock);
+    fetchMock.respond(
+      jsonResponse(200, [
+        {
+          id: 'u2',
+          email: 'user@example.test',
+          display_name: 'User',
+          role: 'user',
+          is_active: true,
+          must_change_password: false,
+          created_at: '2026-01-01T00:00:00.000Z',
+          updated_at: '2026-01-01T00:00:00.000Z',
+          last_login_at: null,
+        },
+      ]),
+    );
+    fetchMock.respond(jsonResponse(201, {}));
+    queueLoad(fetchMock, [aliasFixture({ name: 'theirs', owner: 'u2', editable: true })]);
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    buttonByText(root, 'New alias').click();
+    fixture.detectChanges();
+    typeInto(root, '#alias-name', 'theirs');
+    const owner = root.querySelector<HTMLInputElement>('#alias-owner');
+    owner?.dispatchEvent(new FocusEvent('focus'));
+    await settle(fixture);
+    comboboxInto(root, '#alias-owner', 'u2');
+    comboboxInto(root, '#alias-target', 'combo:fast');
+    fixture.detectChanges();
+    submit(root);
+    await settle(fixture);
+
+    const [call] = requestsTo(fetchMock, 'POST', '/api/aliases');
+    expect(call.body).toEqual({
+      name: 'theirs',
+      target: 'combo:fast',
+      enabled: true,
+      owner_user_id: 'u2',
+    });
   });
 });

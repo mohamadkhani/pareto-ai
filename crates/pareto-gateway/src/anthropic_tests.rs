@@ -1101,3 +1101,380 @@ async fn a_combo_target_alias_is_listed_with_its_combo_id() {
         .expect("the combo alias entry");
     assert_eq!(entry["alias_of"], "combo:fast");
 }
+
+#[tokio::test]
+async fn a_user_manages_only_personal_aliases_and_needs_target_access() {
+    let stub = Stub::spawn(vec![]).await;
+    let s = seeded().await;
+    let (model_id, _offering_id, credential_id) = seeded_model(&s, &stub).await;
+    let router = s.app.router();
+
+    let global = send(
+        router.clone(),
+        alias_request(
+            Method::POST,
+            "/api/aliases",
+            &s.cookie,
+            &s.csrf,
+            Some(json!({"name": "global-name", "target": "m"})),
+        ),
+    )
+    .await;
+    assert_eq!(global.status, StatusCode::CREATED, "{}", global.body);
+    let global_id = global.body["id"].as_str().expect("id").to_string();
+
+    let user_id = s
+        .app
+        .create_user("user@example.test", Role::User, true)
+        .await;
+    let (cookie, csrf) = login(&router, "user@example.test").await;
+
+    // Without a model grant the owner cannot point an alias at it.
+    let denied = send(
+        router.clone(),
+        alias_request(
+            Method::POST,
+            "/api/aliases",
+            &cookie,
+            &csrf,
+            Some(json!({"name": "mine", "target": "m"})),
+        ),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::BAD_REQUEST, "{}", denied.body);
+    assert_eq!(denied.body["error"]["code"], "invalid_target");
+
+    let actor = Actor {
+        user_id: &s.uid,
+        ip: "127.0.0.1",
+        audit: &crate::test_support::TestAudit,
+    };
+    for (resource_type, resource_id) in [
+        ("model", model_id.clone()),
+        ("credential", credential_id.clone()),
+    ] {
+        crate::access::create_grant(
+            &s.app.state.pool,
+            &actor,
+            &crate::access::GrantInput {
+                subject_type: "user".to_string(),
+                subject_id: user_id.clone(),
+                resource_type: resource_type.to_string(),
+                resource_id,
+                mode: "allow".to_string(),
+            },
+        )
+        .await
+        .expect("grant");
+    }
+
+    let mine = send(
+        router.clone(),
+        alias_request(
+            Method::POST,
+            "/api/aliases",
+            &cookie,
+            &csrf,
+            Some(json!({"name": "mine", "target": "m"})),
+        ),
+    )
+    .await;
+    assert_eq!(mine.status, StatusCode::CREATED, "{}", mine.body);
+    assert_eq!(mine.body["owner"], user_id);
+    assert_eq!(mine.body["editable"], true);
+    let mine_id = mine.body["id"].as_str().expect("id").to_string();
+
+    // The user sees the global row read-only and the personal row editable.
+    let listing = send(
+        router.clone(),
+        api_request(Method::GET, "/api/aliases", None, Some(&cookie), None),
+    )
+    .await;
+    assert_eq!(listing.status, StatusCode::OK, "{}", listing.body);
+    let data = listing.body["data"].as_array().expect("data");
+    let global_row = data
+        .iter()
+        .find(|row| row["name"] == "global-name")
+        .expect("global visible");
+    assert_eq!(global_row["owner"], Value::Null);
+    assert_eq!(global_row["editable"], false);
+    let personal = data
+        .iter()
+        .find(|row| row["name"] == "mine")
+        .expect("personal visible");
+    assert_eq!(personal["owner"], user_id);
+    assert_eq!(personal["editable"], true);
+
+    // A personal alias is not another user's to edit or delete.
+    for method in [Method::PATCH, Method::DELETE] {
+        let denied = send(
+            router.clone(),
+            alias_request(
+                method,
+                &format!("/api/aliases/{global_id}"),
+                &cookie,
+                &csrf,
+                Some(json!({"enabled": false})),
+            ),
+        )
+        .await;
+        assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.body);
+    }
+    let patched = send(
+        router.clone(),
+        alias_request(
+            Method::PATCH,
+            &format!("/api/aliases/{mine_id}"),
+            &cookie,
+            &csrf,
+            Some(json!({"enabled": false})),
+        ),
+    )
+    .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.body);
+    assert_eq!(patched.body["enabled"], false);
+    let deleted = send(
+        router,
+        alias_request(
+            Method::DELETE,
+            &format!("/api/aliases/{mine_id}"),
+            &cookie,
+            &csrf,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+}
+
+#[tokio::test]
+async fn an_admin_creates_an_alias_for_another_user() {
+    let stub = Stub::spawn(vec![]).await;
+    let s = seeded().await;
+    let (model_id, _offering_id, credential_id) = seeded_model(&s, &stub).await;
+    let router = s.app.router();
+    let user_id = s
+        .app
+        .create_user("user@example.test", Role::User, true)
+        .await;
+    let actor = Actor {
+        user_id: &s.uid,
+        ip: "127.0.0.1",
+        audit: &crate::test_support::TestAudit,
+    };
+    for (resource_type, resource_id) in [("model", model_id), ("credential", credential_id)] {
+        crate::access::create_grant(
+            &s.app.state.pool,
+            &actor,
+            &crate::access::GrantInput {
+                subject_type: "user".to_string(),
+                subject_id: user_id.clone(),
+                resource_type: resource_type.to_string(),
+                resource_id,
+                mode: "allow".to_string(),
+            },
+        )
+        .await
+        .expect("grant");
+    }
+
+    let created = send(
+        router.clone(),
+        alias_request(
+            Method::POST,
+            "/api/aliases",
+            &s.cookie,
+            &s.csrf,
+            Some(json!({"name": "theirs", "target": "m", "owner_user_id": user_id})),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["owner"], user_id);
+
+    let missing = send(
+        router.clone(),
+        alias_request(
+            Method::POST,
+            "/api/aliases",
+            &s.cookie,
+            &s.csrf,
+            Some(json!({"name": "nowhere", "target": "m", "owner_user_id": "missing"})),
+        ),
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+
+    let (cookie, csrf) = login(&router, "user@example.test").await;
+    let forbidden = send(
+        router.clone(),
+        alias_request(
+            Method::POST,
+            "/api/aliases",
+            &cookie,
+            &csrf,
+            Some(json!({"name": "other", "target": "m", "owner_user_id": s.uid})),
+        ),
+    )
+    .await;
+    assert_eq!(
+        forbidden.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        forbidden.body
+    );
+
+    let listing = send(
+        router,
+        api_request(Method::GET, "/api/aliases", None, Some(&cookie), None),
+    )
+    .await;
+    assert_eq!(listing.status, StatusCode::OK, "{}", listing.body);
+    let row = listing.body["data"]
+        .as_array()
+        .expect("data")
+        .iter()
+        .find(|row| row["name"] == "theirs")
+        .expect("the admin-created alias is visible to its owner");
+    assert_eq!(row["owner"], user_id);
+    assert_eq!(row["owner_email"], "user@example.test");
+    assert_eq!(row["editable"], true);
+}
+
+#[tokio::test]
+async fn a_personal_alias_wins_over_a_global_alias_and_shadows_a_real_id() {
+    let stub = Stub::spawn(vec![]).await;
+    let s = seeded().await;
+    let (_model_id, _offering_id, _credential_id) = seeded_model(&s, &stub).await;
+    let (provider_id, credential_id) =
+        provider_with_credential(&s.app, &s.uid, "p2", &stub.base_url, None).await;
+    let second_model = model(&s.app, &s.uid, "m2", None, Some(128)).await;
+    offering(
+        &s.app,
+        &s.uid,
+        &provider_id,
+        &second_model,
+        "test-model-2",
+        "2026-01-01T00:00:02.000Z",
+        None,
+    )
+    .await;
+    let router = s.app.router();
+
+    let user_id = s
+        .app
+        .create_user("user@example.test", Role::User, true)
+        .await;
+    let (cookie, csrf) = login(&router, "user@example.test").await;
+    let actor = Actor {
+        user_id: &s.uid,
+        ip: "127.0.0.1",
+        audit: &crate::test_support::TestAudit,
+    };
+    for (resource_type, resource_id) in [
+        ("model", second_model.clone()),
+        ("credential", credential_id),
+    ] {
+        crate::access::create_grant(
+            &s.app.state.pool,
+            &actor,
+            &crate::access::GrantInput {
+                subject_type: "user".to_string(),
+                subject_id: user_id.clone(),
+                resource_type: resource_type.to_string(),
+                resource_id,
+                mode: "allow".to_string(),
+            },
+        )
+        .await
+        .expect("grant");
+    }
+
+    let global = send(
+        router.clone(),
+        alias_request(
+            Method::POST,
+            "/api/aliases",
+            &s.cookie,
+            &s.csrf,
+            Some(json!({"name": "shared", "target": "m"})),
+        ),
+    )
+    .await;
+    assert_eq!(global.status, StatusCode::CREATED, "{}", global.body);
+    let personal = send(
+        router.clone(),
+        alias_request(
+            Method::POST,
+            "/api/aliases",
+            &cookie,
+            &csrf,
+            Some(json!({"name": "shared", "target": "m2"})),
+        ),
+    )
+    .await;
+    assert_eq!(personal.status, StatusCode::CREATED, "{}", personal.body);
+    let personal_id = personal.body["id"].as_str().expect("id").to_string();
+
+    assert_eq!(
+        pareto_core::aliases::resolve(&s.app.state.pool, "shared", &user_id)
+            .await
+            .expect("resolve"),
+        Some("m2".to_string())
+    );
+    assert_eq!(
+        pareto_core::aliases::resolve(&s.app.state.pool, "shared", &s.uid)
+            .await
+            .expect("resolve"),
+        Some("m".to_string())
+    );
+
+    // The personal name may shadow a real callable id: the listing keeps one
+    // entry with that id and points it at the personal target.
+    let shadow = send(
+        router.clone(),
+        alias_request(
+            Method::POST,
+            "/api/aliases",
+            &cookie,
+            &csrf,
+            Some(json!({"name": "test-model", "target": "m2"})),
+        ),
+    )
+    .await;
+    assert_eq!(shadow.status, StatusCode::CREATED, "{}", shadow.body);
+    let listing = send(
+        router.clone(),
+        api_request(Method::GET, "/v1/models", None, Some(&cookie), None),
+    )
+    .await;
+    assert_eq!(listing.status, StatusCode::OK, "{}", listing.body);
+    let matching: Vec<&Value> = listing.body["data"]
+        .as_array()
+        .expect("data")
+        .iter()
+        .filter(|entry| entry["id"] == "test-model")
+        .collect();
+    assert_eq!(matching.len(), 1, "one entry per id: {}", listing.body);
+    assert_eq!(matching[0]["alias_of"], "test-model-2");
+
+    // Disabling the personal alias falls back to the global one.
+    let disabled = send(
+        router,
+        alias_request(
+            Method::PATCH,
+            &format!("/api/aliases/{personal_id}"),
+            &cookie,
+            &csrf,
+            Some(json!({"enabled": false})),
+        ),
+    )
+    .await;
+    assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.body);
+    assert_eq!(
+        pareto_core::aliases::resolve(&s.app.state.pool, "shared", &user_id)
+            .await
+            .expect("resolve"),
+        Some("m".to_string())
+    );
+}

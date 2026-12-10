@@ -2036,6 +2036,14 @@ first until the operator renames or removes it.
 
 **Consequence:** old ledger rows read `NULL`; pre-`1004` rollup rows already read zero reported requests (the column defaults to 0), so the admin totals show `—` without a rebuild. A rebuild only heals rows written by an older binary during a downgrade window, which leaves the reported values in `usage_events` but not in `usage_daily`. The Logs row shows both numbers and their signed delta; there is no aggregate delta because the two sums cover different subsets. `usage.cost_details` and per-provider cost breakdowns remain out of scope.
 
+### D80. Aliases can be personal; global names remain
+
+**Decision (2026-12-10):** `model_aliases.owner_subject` (engine migration `1005`) holds the host's opaque subject id; `NULL` is a global alias. A personal alias belongs to one subject and is resolved before a global alias, then the normal model lookup; a disabled one falls through. A personal alias may reuse a callable id, a global name, or another subject's name; a global alias keeps D78's no-shadow rule. A personal alias's target must be visible to its owner at write time. `GET /v1/models` lists the caller's own aliases and then the globals, removes the real entry a personal alias shadows, and keeps the global later-discovery rule. The `/api/aliases` surface is session-wide: an administrator sees all and may create for an account; a user sees and edits only their own plus read-only globals. The console's Aliases page is available to every session and shows a scope column.
+
+**Why:** users need their own public names for the models and combos they can use, and a personal name may deliberately differ from the catalog id; D78's single global namespace forced every override through an administrator. Scoping by owner keeps one name meaningful per caller, while the global namespace stays predictable for shared clients.
+
+**Consequence:** the same name can resolve to different targets for different callers by design; a personal alias that shadows a callable id hides that id for its owner, and revoking the target's grants later makes the alias answer `403` rather than falling back to the global. Global aliases keep the old write-time restrictions and the later-discovery hiding rule. `1003` is changed only by the new `1005` migration.
+
 ## Open questions
 
 1. **Where does the money actually come from?** Team-paid central account, or

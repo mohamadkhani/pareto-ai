@@ -8,6 +8,7 @@ import {
   inject,
   input,
   model,
+  output,
   signal,
   viewChild,
 } from '@angular/core';
@@ -60,6 +61,8 @@ export class UiCombobox implements ControlValueAccessor {
   readonly size = input<'sm' | 'md'>('md');
   readonly options = input<readonly ComboboxOption[]>([]);
   readonly value = model<string>('');
+  /** Emitted when the operator focuses the input, before the list opens. */
+  readonly focused = output<void>();
   readonly placeholder = input<string>('');
   readonly disabled = input(false);
   readonly name = input<string>('');
@@ -223,6 +226,7 @@ export class UiCombobox implements ControlValueAccessor {
     if (this.isDisabled()) {
       return;
     }
+    this.focused.emit();
     this.query.set('');
     this.activeIndex.set(-1);
     this.open.set(true);

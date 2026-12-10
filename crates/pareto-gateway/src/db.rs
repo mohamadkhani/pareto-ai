@@ -485,6 +485,11 @@ mod tests {
             "1004 is applied exactly once: {versions:?}"
         );
         assert_eq!(
+            versions.iter().filter(|version| **version == 1005).count(),
+            1,
+            "1005 is applied exactly once: {versions:?}"
+        );
+        assert_eq!(
             versions.iter().filter(|version| **version == 1003).count(),
             1,
             "1003 is applied exactly once: {versions:?}"
@@ -576,7 +581,7 @@ mod tests {
     }
 
     /// The real upgrade order: a released gateway database already has the
-    /// `5001` forward row, and the engine range (`1001`-`1004`) arrives later
+    /// `5001` forward row, and the engine range (`1001`-`1005`) arrives later
     /// with lower versions. `sqlx` must still apply it, and the reported-cost
     /// columns must exist.
     #[tokio::test]
@@ -614,7 +619,10 @@ mod tests {
         let pool = read_pool(&path).await;
         let after = applied_versions(&pool).await;
         assert!(
-            after.contains(&1001) && after.contains(&1003) && after.contains(&1004),
+            after.contains(&1001)
+                && after.contains(&1003)
+                && after.contains(&1004)
+                && after.contains(&1005),
             "the engine rows are appended below the highest applied version: {after:?}"
         );
         assert!(after.contains(&5001), "the forward row is not re-run");

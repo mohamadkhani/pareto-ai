@@ -1892,7 +1892,7 @@ pub async fn execute(
     // surfaces. The client's own string stays the request log's
     // `requested_model`; the resolved target is what routes.
     let requested_model = parsed.model.clone();
-    let alias_target = match aliases::resolve(&state.pool, &requested_model).await {
+    let alias_target = match aliases::resolve(&state.pool, &requested_model, ctx.subject_id).await {
         Ok(target) => target,
         Err(e) => {
             tracing::error!(error = %e, "resolving a model alias failed");
