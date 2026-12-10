@@ -224,6 +224,49 @@ describe('Aliases', () => {
     ).toBe(true);
   });
 
+  it("does not treat another account's personal alias as a global mapping", async () => {
+    queueLoad(fetchMock, [
+      aliasFixture({
+        name: 'claude-sonnet-5-5',
+        owner: 'u2',
+        owner_email: 'user@example.test',
+        editable: true,
+      }),
+    ]);
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    const table = root.querySelector('section.suggestions table');
+    const row = Array.from(table?.querySelectorAll('tr') ?? []).find((candidate) =>
+      candidate.textContent?.includes('claude-sonnet-5-5'),
+    );
+    expect(row?.textContent).toContain('Unmapped');
+    expect(
+      Array.from(row?.querySelectorAll('button') ?? []).some(
+        (button) => button.getAttribute('aria-label') === 'Map claude-sonnet-5-5',
+      ),
+    ).toBe(true);
+  });
+
+  it('offers a personal override when a suggestion is mapped globally', async () => {
+    queueLoad(fetchMock, [
+      aliasFixture({
+        name: 'claude-sonnet-5-5',
+        owner: null,
+        editable: false,
+      }),
+    ]);
+    const fixture = await create('user');
+    const root = fixture.nativeElement as HTMLElement;
+
+    const personal = buttonByLabel(root, 'Create a personal alias for claude-sonnet-5-5');
+    personal.click();
+    fixture.detectChanges();
+
+    expect(root.querySelector<HTMLInputElement>('#alias-name')?.value).toBe('claude-sonnet-5-5');
+    expect(root.textContent).toContain('This alias is personal to you');
+  });
+
   it('prefills the add dialog from an unmapped suggestion', async () => {
     queueLoad(fetchMock);
     const fixture = await create();
@@ -368,7 +411,7 @@ describe('Aliases', () => {
 
     buttonByText(root, 'New alias').click();
     fixture.detectChanges();
-    expect(root.textContent).toContain('This alias is personal to you.');
+    expect(root.textContent).toContain('This alias is personal to you');
     typeInto(root, '#alias-name', 'mine');
     comboboxInto(root, '#alias-target', 'combo:fast');
     fixture.detectChanges();

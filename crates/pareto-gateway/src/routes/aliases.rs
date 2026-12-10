@@ -70,12 +70,12 @@ pub async fn list(
     let scope = (!user.role.is_admin()).then_some(user.user_id.as_str());
     let rows = aliases::list(&state.pool, scope)
         .await
-        .map_err(|e| e.into_api_error(rid))?;
+        .map_err(|e| e.into_api_error(rid.clone()))?;
     // The administrator's table shows the owner; one map covers every row.
     let emails: std::collections::HashMap<String, String> = if user.role.is_admin() {
         crate::users::list_users(&state.pool)
             .await
-            .map_err(|e| e.into_api_error(error::request_id(&headers)))?
+            .map_err(|e| e.into_api_error(rid))?
             .into_iter()
             .map(|row| (row.id, row.email))
             .collect()

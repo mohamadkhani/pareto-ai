@@ -198,14 +198,18 @@ window and capabilities; Claude Code otherwise assumes 1M tokens.
 
 ### Model aliases
 
-An alias is an operator-chosen public name for a catalog model or a combo. It
-works on both API surfaces and appears in `GET /v1/models` as an additional
-entry whose `alias_of` field names the target. Aliases carry no grants of their
-own: access and budgets are evaluated on the target. Names are unique
-case-insensitively and may not shadow an existing model or combo id; a target
-that later becomes unroutable answers `404 model_not_found` instead of silently
-falling back. Manage them on the console's **Aliases** page or through
-`/api/aliases`.
+An alias is an alternate public name for a catalog model or a combo. A
+**global** alias is managed by an administrator and applies to everyone; a
+**personal** alias belongs to one account and wins over a global alias with the
+same name for that account. Both work on the API surfaces and appear in
+`GET /v1/models` with `alias_of` naming the target. A personal alias may reuse
+a model id or a global name; a global alias may not shadow an existing model or
+combo id. Aliases carry no grants: access and budgets are evaluated on the
+target. A personal alias's target must be visible to its account when it is
+saved. A target that later becomes unroutable answers `404 model_not_found`
+instead of silently falling back. Manage them on the console's **Aliases**
+page: administrators see every alias and can create one for an account; users
+see their own plus the globals read-only.
 
 ## HTTPS on a domain
 

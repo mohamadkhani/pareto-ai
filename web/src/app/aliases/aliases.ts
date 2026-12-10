@@ -101,13 +101,21 @@ export class Aliases {
   protected readonly formatCount = formatCount;
 
   /**
-   * Aliases keyed by their NOCASE name for the suggestion rows. A personal
-   * alias wins over a global one with the same name.
+   * Aliases keyed by their NOCASE name for the suggestion rows. An
+   * administrator's suggestion is about a global name, so a personal alias of
+   * one account does not mark it mapped. A user's own alias wins over a global
+   * one with the same name.
    */
   private readonly aliasByName = computed(() => {
     const map = new Map<string, ModelAlias>();
     for (const alias of this.aliases()) {
       const key = alias.name.toLowerCase();
+      if (this.isAdmin()) {
+        if (alias.owner === null) {
+          map.set(key, alias);
+        }
+        continue;
+      }
       const existing = map.get(key);
       if (existing === undefined || (!existing.editable && alias.editable)) {
         map.set(key, alias);

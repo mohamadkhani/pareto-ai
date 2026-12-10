@@ -24,4 +24,3 @@ CREATE UNIQUE INDEX model_aliases_owner_name
     ON model_aliases (owner_subject, name COLLATE NOCASE)
     WHERE owner_subject IS NOT NULL;
 
-CREATE INDEX model_aliases_owner ON model_aliases (owner_subject);

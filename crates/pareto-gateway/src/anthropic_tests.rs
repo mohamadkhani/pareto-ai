@@ -1345,7 +1345,7 @@ async fn an_admin_creates_an_alias_for_another_user() {
 async fn a_personal_alias_wins_over_a_global_alias_and_shadows_a_real_id() {
     let stub = Stub::spawn(vec![]).await;
     let s = seeded().await;
-    let (_model_id, _offering_id, _credential_id) = seeded_model(&s, &stub).await;
+    let (model_id, _offering_id, first_credential_id) = seeded_model(&s, &stub).await;
     let (provider_id, credential_id) =
         provider_with_credential(&s.app, &s.uid, "p2", &stub.base_url, None).await;
     let second_model = model(&s.app, &s.uid, "m2", None, Some(128)).await;
@@ -1372,6 +1372,8 @@ async fn a_personal_alias_wins_over_a_global_alias_and_shadows_a_real_id() {
         audit: &crate::test_support::TestAudit,
     };
     for (resource_type, resource_id) in [
+        ("model", model_id.clone()),
+        ("credential", first_credential_id.clone()),
         ("model", second_model.clone()),
         ("credential", credential_id),
     ] {
@@ -1457,6 +1459,36 @@ async fn a_personal_alias_wins_over_a_global_alias_and_shadows_a_real_id() {
         .collect();
     assert_eq!(matching.len(), 1, "one entry per id: {}", listing.body);
     assert_eq!(matching[0]["alias_of"], "test-model-2");
+
+    // The target can disappear after the alias was created; the alias still
+    // owns the name, so the real entry must not stay in the list.
+    let deleted = send(
+        router.clone(),
+        api_request(
+            Method::DELETE,
+            &format!("/api/models/{second_model}"),
+            None,
+            Some(&s.cookie),
+            Some(&s.csrf),
+        ),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    let after = send(
+        router.clone(),
+        api_request(Method::GET, "/v1/models", None, Some(&cookie), None),
+    )
+    .await;
+    assert_eq!(after.status, StatusCode::OK, "{}", after.body);
+    assert!(
+        !after.body["data"]
+            .as_array()
+            .expect("data")
+            .iter()
+            .any(|entry| entry["id"] == "test-model"),
+        "the real id stays shadowed: {}",
+        after.body
+    );
 
     // Disabling the personal alias falls back to the global one.
     let disabled = send(

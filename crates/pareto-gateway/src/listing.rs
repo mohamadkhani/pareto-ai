@@ -185,6 +185,12 @@ async fn alias_entries(
             );
             continue;
         }
+        if collides {
+            // A personal alias owns the name even when its target later becomes
+            // invisible or broken: the request path still resolves the alias,
+            // so the real entry must not stay in the list.
+            shadowed.push(alias.name.clone());
+        }
         // The callable id the alias mirrors, when the target is visible.
         let callable_id = match alias.target.strip_prefix(combos::NAMESPACE) {
             Some(_) => position
@@ -208,12 +214,9 @@ async fn alias_entries(
         let alias_name = alias.name.clone();
         let mut entry = data[index].clone();
         entry.id = alias_name.clone();
-        entry.name = alias_name.clone();
+        entry.name = alias_name;
         entry.alias_of = Some(callable_id);
         entries.push(entry);
-        if collides {
-            shadowed.push(alias_name);
-        }
     }
     // A personal alias owns the name for this caller; the real id it shadows
     // must not appear twice.

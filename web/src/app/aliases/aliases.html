@@ -77,6 +77,16 @@
                     <span class="mapped-target"
                       ><code>{{ mapped.target }}</code></span
                     >
+                    @if (!isAdmin() && !mapped.editable) {
+                      <ui-button
+                        size="sm"
+                        variant="ghost"
+                        [ariaLabel]="'Create a personal alias for ' + suggestion.id"
+                        (clicked)="openSuggestion(suggestion)"
+                      >
+                        Personal
+                      </ui-button>
+                    }
                   } @else {
                     <ui-button
                       size="sm"
@@ -244,7 +254,9 @@
       } @else if (state.mode === 'edit') {
         <p class="note">Scope: {{ scopeLabel(state.alias) }}. The owner does not change on edit.</p>
       } @else {
-        <p class="note">This alias is personal to you.</p>
+        <p class="note">
+          This alias is personal to you and may only target a model or combo your account can use.
+        </p>
       }
 
       <ui-switch [checked]="draft().enabled" label="Enabled" (checkedChange)="setEnabled($event)" />
@@ -271,8 +283,9 @@
 <ui-dialog [open]="deleteTarget() !== null" [title]="deleteTitle()" (closed)="cancelDelete()">
   @if (deleteTarget(); as alias) {
     <p class="confirm-text">
-      Deleting <code>{{ alias.name }}</code> breaks every client that sends it. Requests then fail
-      with <code>model_not_found</code>. This cannot be undone.
+      Deleting <code>{{ alias.name }}</code> breaks requests that send it ({{
+        alias.owner === null ? 'every client' : 'this account only'
+      }}). Requests then fail with <code>model_not_found</code>. This cannot be undone.
     </p>
     @if (deleteError()) {
       <ui-banner tone="danger">{{ deleteError() }}</ui-banner>

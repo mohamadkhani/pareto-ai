@@ -227,11 +227,13 @@ pub async fn find(pool: &SqlitePool, id: &str) -> Result<Option<AliasRow>, Alias
     Ok(row)
 }
 
-/// Creates an alias after validating its name and target and rejecting a name
-/// that shadows a callable id. Audited as `alias.create`.
+/// Creates a global or personal alias after validating its name and target.
+/// A global name may not shadow a callable id; a personal name may (D80).
+/// Audited as `alias.create`.
 ///
 /// Failure mode: [`AliasError::InvalidName`], [`AliasError::InvalidTarget`],
-/// [`AliasError::NameTaken`], [`AliasError::Db`], [`AliasError::Audit`].
+/// [`AliasError::NameTaken`], [`AliasError::Db`], [`AliasError::Catalog`],
+/// [`AliasError::Engine`].
 pub async fn create(
     pool: &SqlitePool,
     actor: &Actor<'_>,
@@ -283,10 +285,11 @@ pub async fn create(
     })
 }
 
-/// Applies a partial change to one alias, re-validating the name and target it
-/// leaves behind. Audited as `alias.update`.
+/// Applies a partial change to one alias, re-validating the name and the
+/// patched target. Audited as `alias.update`.
 ///
-/// Failure mode: [`AliasError::NotFound`] plus every [`create`] failure mode.
+/// Failure mode: [`AliasError::NotFound`], [`AliasError::Forbidden`] when the
+/// scope does not own the row, plus every [`create`] failure mode.
 pub async fn update(
     pool: &SqlitePool,
     actor: &Actor<'_>,
@@ -365,8 +368,8 @@ pub async fn update(
 
 /// Deletes one alias. Audited as `alias.delete`.
 ///
-/// Failure mode: [`AliasError::NotFound`], [`AliasError::Db`],
-/// [`AliasError::Audit`].
+/// Failure mode: [`AliasError::NotFound`], [`AliasError::Forbidden`] when the
+/// scope does not own the row, [`AliasError::Db`], [`AliasError::Catalog`].
 pub async fn delete(
     pool: &SqlitePool,
     actor: &Actor<'_>,

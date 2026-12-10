@@ -12,8 +12,9 @@ A client that speaks the Anthropic Messages API (Claude Code, the official
 Python/TypeScript SDKs) points its base URL at the gateway and works: text,
 images, tools, streaming, `count_tokens`, the same catalog and combos, the same
 budgets, breakers, logs and usage rows. Separately, an operator can give any
-catalog model or combo an alternate public name (an **alias**), usable on both
-the OpenAI and Anthropic surfaces and visible in `GET /v1/models`.
+catalog model or combo a global public name, and an account can give it a
+personal name (an **alias**), usable on both the OpenAI and Anthropic surfaces
+and visible in `GET /v1/models`.
 
 ## Scope
 
@@ -258,17 +259,19 @@ CREATE UNIQUE INDEX model_aliases_owner_name
    (`409 alias_name_taken`).
 5. `target` must resolve to at least one routable candidate at write time;
    otherwise `400 invalid_target`. A personal alias's target must also be
-   visible to its owner through their grants; otherwise `400 invalid_target`.
-   A global alias only needs to resolve.
+   visible to its owner through the account's grants; a grant tied only to an
+   API key does not count, because the alias is account-scoped. Otherwise
+   `400 invalid_target`. A global alias only needs to resolve.
 6. Names beginning with `combo:` are rejected (`400 invalid_name`) in both
    scopes; that is a namespace, not a model name.
 7. No new grant rows are created for an alias. Access is evaluated on the
    target's offerings, exactly as if the client had sent the target.
 8. A personal alias shadows a callable id for its owner: at request time the
    alias wins, and `GET /v1/models` removes the real entry with that id for
-   that caller. Other callers keep the real entry. A global alias whose name a
-   later discovery turns into a callable id is hidden from the listing instead
-   (the real id keeps the entry).
+   that caller, even when the target later becomes invisible or broken: the
+   name stays owned by the alias. Other callers keep the real entry. A global
+   alias whose name a later discovery turns into a callable id is hidden from
+   the listing instead (the real id keeps the entry).
 
 ### `GET /v1/models`
 
@@ -289,8 +292,8 @@ caller cannot see is skipped. No list ever contains two entries with one id.
 ```jsonc
 // GET /api/aliases
 {"data": [{"id": "...", "name": "claude-sonnet-4-5", "target": "combo:fast",
-           "target_kind": "combo", "owner": null, "enabled": true,
-           "resolves": true, "editable": true,
+           "target_kind": "combo", "owner": null, "owner_email": null,
+           "enabled": true, "resolves": true, "editable": true,
            "created_at": "...", "updated_at": "..."}]}
 // POST /api/aliases        {"name": "...", "target": "...", "enabled": true,
 //                           "owner_user_id": "<admin only: omit for global>"}
@@ -298,10 +301,12 @@ caller cannot see is skipped. No list ever contains two entries with one id.
 // DELETE /api/aliases/{id}
 ```
 
-An administrator sees every alias and may create a global one or one for a
-chosen account; a user sees their own plus the globals, creates and edits only
-their own, and gets `403` for a global or another account's row. `owner` is the
-subject id (`null` = global); `editable` is computed for the caller. The owner
+An administrator sees every alias and may create, edit or delete any row,
+including a global one or one for a chosen account; a user sees their own plus
+the globals, creates and edits only their own, and gets `403` for a global or
+another account's row. `owner` is the subject id (`null` = global);
+`owner_email` is the owner's email for the administrator's table (`null` for a
+global or a deleted account); `editable` is computed for the caller. The owner
 does not change on `PATCH`. `target_kind` is `combo` when the target starts with
 `combo:`, else `model`. `resolves` is computed at read time. Mutations write an
 audit row like the other admin resources.
@@ -319,8 +324,11 @@ audit row like the other admin resources.
 - A **Suggestions** section above the table lists a static, dated set of
   Anthropic model ids with display name and context window; each row shows
   `Mapped` (with the target) or a **Map** button that opens the add dialog with
-  the name prefilled. A user's Map creates a personal alias; an
-  administrator's creates a global one unless an owner is chosen.
+  the name prefilled. A user's Map creates a personal alias; when the row is
+  already mapped globally, a **Personal** action creates an override for the
+  same name. An administrator's Map creates a global one unless an owner is
+  chosen. A personal alias can only target a model or combo the account can
+  use.
 - Add/edit dialog: name, target combobox, enabled, and (administrator create
   only) an owner combobox where empty means global. Edit shows the fixed scope
   and does not change the owner.
@@ -341,7 +349,7 @@ audit row like the other admin resources.
   window and capabilities for an alias.
 - `docs/live-verification.md`: a Claude Code smoke procedure (streamed answer,
   one tool call, one aliased model).
-- D77 and D78 in `docs/research/05-decisions.md`.
+- D77, D78 and D80 in `docs/research/05-decisions.md`.
 - No change to `/openapi.json`: that document describes the OpenAI surface.
   The Anthropic surface is documented by this spec and the README.
 
@@ -372,17 +380,19 @@ audit row like the other admin resources.
   personal alias by its owner or an administrator for that owner; NOCASE
   uniqueness per scope; a global name that shadows a callable id is 409, a
   personal one is allowed; invalid targets are 400, including a target the
-  owner cannot see; a disabled personal alias falls through to the global; a
-  broken target gives the explicit 404; a model resolvable only through an
-  alias works on both surfaces.
+  owner's account cannot see; a disabled personal alias falls through to the
+  global; a broken target gives the explicit 404; a model resolvable only
+  through an alias works on both surfaces.
 - `/v1/models`: per caller, own aliases then globals; a personal alias wins a
-  name and removes the real entry it shadows for that caller; an alias is
-  hidden when the caller cannot see its target; `alias_of` names the target.
+  name and removes the real entry it shadows for that caller, even when that
+  target later becomes invisible or broken; an alias is hidden when the caller
+  cannot see its target; `alias_of` names the target.
 - Console: `/aliases` is available to every session; a user sees own rows
   editable and globals read-only; an administrator sees every row with the
   owner's email and can create for an account; suggestions prefill;
-  light/dark/390px verified in the browser; component tests cover both roles
-  and the dialog.
+  a globally mapped suggestion offers a **Personal** override to a user;
+  light/dark/390px verified in the browser; component tests cover both roles,
+  the suggestion scopes and the dialog.
 - `just check` passes.
 
 ## Risks
@@ -392,7 +402,7 @@ audit row like the other admin resources.
 | SSE parse/re-encode per chunk | latency and CPU on long streams | adapter works on borrowed frames; the existing 200-stream load test is extended with an Anthropic case |
 | Providers ignore `stream_options.include_usage` | `message_delta` usage is an estimate | estimate is labelled as such; usage rows keep the existing estimator fallback |
 | One PR for five layers | review burden | separate commits per layer; the spec is the review map |
-| A personal alias shadows a name | one name means different targets per caller | owner-scoped resolution; globals keep write-time rejection; the listing removes the real id for that caller |
+| A personal alias shadows a name | one name means different targets per caller | owner-scoped resolution; globals keep write-time rejection; the listing removes the real id for that caller even when the target is unavailable |
 | A personal alias hides a real model id from its owner | the owner loses that id in `/v1/models` and requests | D80 records it; rename or delete the alias to restore it |
 | `finish_reason` arrives before the usage chunk | `message_delta` must wait | translator holds the terminal events until the stream ends |
 | A silent reasoning pause on the OpenAI upstream | Claude Code aborts on its idle timeout | translator emits `ping` after 15 s without output |
