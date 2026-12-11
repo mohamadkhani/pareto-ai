@@ -1,6 +1,17 @@
 .state-note
   color: var(--text-muted)
   font-size: var(--text-small)
+/*
+ * The only filter that needs a sentence keeps it on its own line under the
+ * row. A `ui-field` hint is a line under the control, so the toolbar — which
+ * centres its items — would push every other control down by half that line
+ * and the row would no longer share one baseline.
+ */
+.toolbar-note
+  flex: 0 0 100%
+  margin: 0
+  color: var(--text-muted)
+  font-size: var(--text-small)
 .more
   margin-top: var(--space-4)
 .col-time

@@ -30,10 +30,19 @@
   font-size: var(--text-h2)
 /*
  * Row of controls above a table; `.spacer` pushes the right-hand group over.
+ *
+ * Items align on their bottom edge, which is the bottom of the controls: the
+ * labels rise above the row, and a trailing button sits on the same line as
+ * the filters instead of floating at the centre of the taller field boxes.
+ *
+ * A `ui-field` hint is a line under its control, so it would take the bottom
+ * edge this row aligns on and lift that control above its neighbours. Put an
+ * explanation that belongs to one filter on its own full-width line inside the
+ * row instead (see `.toolbar-note` in `usage/logs.sass`), not on the field.
  */
 .toolbar
   display: flex
-  align-items: center
+  align-items: flex-end
   gap: var(--space-3)
   margin-bottom: var(--space-4)
   flex-wrap: wrap

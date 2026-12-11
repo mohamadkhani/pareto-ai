@@ -35,11 +35,7 @@
           (valueChange)="onProviderFilterChange($event)"
         />
       </ui-field>
-      <ui-field
-        label="Upstream provider"
-        [controlId]="'logs-route'"
-        hint="The company an intermediary provider bought the model from."
-      >
+      <ui-field label="Upstream provider" [controlId]="'logs-route'">
         <ui-combobox
           [value]="routeFilter()"
           placeholder="All upstream providers"
@@ -72,6 +68,9 @@
       </ui-field>
       <span class="spacer"></span>
       <ui-button [disabled]="loading()" (clicked)="reload()">Refresh</ui-button>
+      <p class="toolbar-note">
+        Upstream provider names the company an intermediary provider bought the model from.
+      </p>
     </div>
 
     @if (loadError()) {
