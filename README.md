@@ -1,203 +1,97 @@
 # pareto-ai
 
-Self-hosted AI gateway for an internal team. One OpenAI-compatible endpoint in
-front of several providers, with price/speed/quality-driven model selection,
-fallback, per-user budgets, and admin oversight. The goals are speed, low
-resource use, and stability — not feature breadth.
+A self-hosted gateway in front of several model providers. It keeps one catalog
+of what those providers charge and how good their models are, and it answers a
+request by choosing a model with rules you wrote.
 
-- Backend: Rust (axum + SQLite/WAL), one Cargo workspace.
-- Frontend: Angular, built to static assets and served by the gateway.
-- Plan: [`PLAN.md`](PLAN.md).
-- Research log: [`docs/research/`](docs/research/README.md).
+Add a provider with its key and the gateway discovers its models and stores their
+prices. Your clients keep their own SDKs and point at the gateway instead of at a
+provider: it speaks `/v1/chat/completions` and `/v1/messages`. A console inside
+the same binary shows the catalog, the routing decisions and what every request
+cost.
 
-## What it does for a small team
+## What it does
 
-Most gateways assume a platform team behind them. This one is built for the case
-where one or two people run models for everyone else, so the default is "works
-after one command" and every number the operators need is on screen.
+- **One price to compare.** Every model gets a single blended per-million price
+  for the token mix you actually use: input, output, cache and reasoning folded
+  into one number. The separate rates stay one click away when you need them.
+- **Benchmark scores beside the price.** Benchmark sources are synced on a
+  schedule and attached to the models they match, so the model list sorts and
+  filters on quality and price in the same place.
+- **A router you can explain.** A combo keeps only the models that pass your
+  rules — blended-price ceiling, minimum quality, context window, reasoning
+  support — ranks what is left by your weights, and records why every other
+  candidate lost.
+- **Spending that stops.** User and API-key budgets and token caps are held
+  before the request and booked after it, so one runaway client cannot spend a
+  month's budget in an afternoon.
+- **HTTPS without a second service.** No compose file, no reverse proxy, no
+  certbot: the one process serves the console and the API, and with a public
+  domain it obtains and renews its own certificate.
+- **Any provider, added as configuration.** A provider is a base URL, a key and,
+  when its API differs, a small JSON mapping that says where prices, balance and
+  health live. Any upstream that speaks the OpenAI wire protocol joins the
+  catalog without a new release.
+- **Linux and Windows, server or desktop.** The same gateway ships as a desktop
+  app with a tray icon for the machine you also work on.
+- **Small.** Rust and SQLite: a 10.4 MiB binary, about 27 MiB of memory when
+  idle, and no JVM, container or Redis next to it.
+- **Clients unchanged.** The gateway serves the OpenAI and Anthropic API shapes
+  over one catalog, one set of budgets and one log; an SDK, a script or Claude
+  Code switches by changing a base URL and a key.
+- **Every member has their own view.** Accounts sign in to the same console and
+  see their own usage, budget and keys, and can define personal aliases for their
+  own clients — a Claude-style name included — without an administrator.
+- **Working after one command.** The first start opens a setup wizard and a
+  usable console. Nothing else has to be assembled first, which is what lets one
+  person run the gateway for a whole team.
 
-- **One endpoint for every client.** OpenAI-compatible
-  `/v1/chat/completions` plus Anthropic-compatible `/v1/messages`, so existing
-  SDKs, scripts and coding agents switch by pointing a base URL and a key at it.
-- **Cost and quality in the same table.** Benchmark sources are synced on a
-  schedule and attached to the models they match, so the Models page sorts and
-  filters by quality next to price — no spreadsheet, no second tool.
-- **One blended price instead of a row of rates.** Input, output, cached-input,
-  cache-write and reasoning rates fold into a single per-million figure for the
-  token mix you actually use; the component rates stay one click away, so the
-  number you compare is the number you pay.
-- **Routing that reads like a policy.** A combo filters the catalog by blended
-  price, minimum quality, context window and reasoning support, then picks a
-  winner from your weights, with fallbacks and a recorded reason for every
-  candidate that lost.
-- **Budgets that stop, not warn.** Per-user and per-key budgets and token caps
-  reserve before the request and settle after it, so one runaway client cannot
-  spend a month of budget in an afternoon.
-- **No stack to operate.** No compose file, no reverse proxy and no certbot: the
-  binary serves the API and the console from one port, keeps its state in
-  SQLite (WAL), and given a public domain obtains and renews its own TLS
-  certificate.
-- **Any provider, not only the known ones.** A provider is a base URL, a
-  credential and an optional connector: a small JSON mapping says where prices,
-  balance and health live, so a provider with its own response shape still lands
-  in the catalog with its prices and balance.
-- **Small enough to ignore.** Rust and SQLite/WAL: the single release binary is
-  10.4 MiB, an idle gateway holds about 27 MiB of RSS, and there is no JVM, no
-  sidecar container and no Redis process to run next to it.
-- **Runs where the team is.** Linux and Windows builds, including a desktop
-  shell that keeps the gateway in the system tray for machines that are not
-  servers.
+## Install
 
-## Workspace
+Every [release](https://github.com/mohamadkhani/pareto-ai/releases) carries the
+server binaries and the desktop installers.
 
-```text
-crates/pareto-core/      # engine: catalog, routing, upstream, chat, usage, pricing, events
-crates/pareto-gateway/   # HTTP host: routes, auth, access, admin, TLS, startup
-```
-
-`pareto-core` owns the SQLite schema. The gateway applies `0001`–`0032`,
-`1001`+ and `5001`+; liria applies `1001`+ and its own `2001`+ range. The full
-gate applies with `just check`.
-
-## Requirements
-
-- Rust 1.99+ (stable), `just`
-- Node 24+ and `pnpm`
-
-## Run
-
-With no configuration at all:
-
-```bash
-just dev            # backend + Angular dev server; needs `just setup` once
-```
-
-That starts two processes:
-
-| Process | Address | Notes |
+| Platform | Take | Then |
 | --- | --- | --- |
-| gateway | `127.0.0.1:8081` | database in `./data`, migrations applied, credential master key generated; serves the UI embedded from the last `just ui-build` |
-| Angular dev server | `http://localhost:4200` | hot reload; proxies `/api`, `/v1`, `/health` to the gateway |
+| Linux x86_64 | `pareto-ai-<version>-linux-x86_64.tar.gz` | `tar xzf … && cd pareto-ai-<version>-linux-x86_64 && ./pareto-gateway` |
+| Windows x64 | `pareto-ai-<version>-windows-x64.zip` | run `pareto-gateway.exe` |
+| Arch Linux | `pareto-ai-bin` from the AUR | `yay -S pareto-ai-bin`, then `systemctl enable --now pareto-gateway` |
+| Desktop (Linux, Windows) | `.deb`, `.rpm`, `.AppImage`, `.msi`, `.exe` | [docs/desktop.md](docs/desktop.md) |
 
-Use `http://localhost:4200` while working on the console. Ctrl-C stops both
-processes. `just dev --release` and other arguments go to `cargo run`. For a
-backend-only run use `cargo run -p pareto-gateway`.
+The Linux tarball also carries the api-only binary (same routes, no console), a
+systemd unit, its configuration file and the sysusers definition.
 
-On the first visit the console opens the **setup wizard**: create the first
-administrator, or choose "Skip for now — local only" to run without a password
-on this machine. The choice is remembered; Settings can set a password later.
-
-Serving the production binary is the same:
+## First run
 
 ```bash
-just build
-./target/release/gateway
-curl http://127.0.0.1:8081/health
+./pareto-gateway        # console on http://127.0.0.1:8081, data in ./data
 ```
 
-### Start with no configuration
+The first visit opens a setup wizard: create the administrator, or choose to run
+without a password on this machine. Then, in the console:
 
-| What | Where it comes from |
-| --- | --- |
-| Listen address | `127.0.0.1:8081` (`GATEWAY_LISTEN` overrides) |
-| Data | `./data/gateway.db`, created with migrations (`GATEWAY_DATA_DIR` overrides) |
-| Credential master key | `GATEWAY_MASTER_KEY` when set; otherwise generated on first start into `./data/master.key` (mode `0600`) and reused. Only the path is logged. |
-| First account | The setup wizard when no user exists (`GATEWAY_ADMIN_EMAIL` + `GATEWAY_ADMIN_PASSWORD` still create it non-interactively at startup) |
-| TLS | Off on the loopback default. A public bind with `GATEWAY_PUBLIC_DOMAIN` obtains a certificate automatically (*HTTPS on a domain* below) |
+1. **Providers → New provider** takes a preset, or a base URL and a credential.
+   **Load models** imports the catalog and prefills the price mapping from the
+   provider's connector.
+2. **Models** shows what was imported — price, blended price, quality, context —
+   and lets you enable what the team may use.
+3. **Users** creates accounts; the user drawer holds keys, budgets, token caps
+   and grants. Each account then signs in to the same console and sees its own
+   usage and keys.
+4. **Combos** puts a group of models behind one name with the routing rules
+   described above.
 
-Authentication modes:
-
-| Mode | Meaning | How it ends |
-| --- | --- | --- |
-| `setup` | No account exists; only the wizard and login routes answer. | Create the first admin. |
-| `unprotected` | Setup was explicitly skipped. `/api/*` and `/v1/*` act as a trusted local operator; sessions stay off. Account creation is blocked in this mode. | Set a password (wizard or Settings) — creates the first admin. |
-| `protected` | At least one account exists; session auth and CSRF apply as usual. | — |
-
-Exposure rule: binding a **non-loopback** address while in `setup` or
-`unprotected` refuses to start, because every route would be reachable without
-a password. Set `GATEWAY_ALLOW_PUBLIC_NO_AUTH=1` to start anyway (not
-recommended); the console then shows a red banner until a password is set.
-Loopback peers and desktop-wrapper origins (`tauri://localhost`,
-`https://tauri.localhost`, `wails://...`) count as local for the wizard and the
-banner. With the override, setup still has to be finished **locally** (or with
-the `GATEWAY_ADMIN_*` shortcut): the wizard's writes are loopback-only, and a
-cross-site `Origin` is refused so a random web page cannot claim the first
-account.
-
-### Locked out as the only admin
-
-Password resets are an admin action (D2), so there is no email flow. If the last
-admin has forgotten the password, reset it on the host that holds the database:
+Send the first request:
 
 ```bash
-./target/release/gateway reset-password --email admin@example.com
-# when the database has exactly one real account, the email can be omitted
-# (the local-operator placeholder does not count):
-./target/release/gateway reset-password --data-dir /srv/pareto/data
+curl http://127.0.0.1:8081/v1/chat/completions \
+  -H 'authorization: Bearer pk_live_…' \
+  -H 'content-type: application/json' \
+  -d '{"model":"<id from GET /v1/models>",
+       "messages":[{"role":"user","content":"hello"}]}'
 ```
 
-The command prompts for the new password twice (`stdin` provides one line when
-it is not a terminal, for containers). It deletes the account's sessions,
-revokes its live API keys, and forces a new password at the next sign-in (D56).
-The password is never accepted as an argument, so the gateway's own command line
-cannot leak it through `ps` or shell history. When stdin is a pipe, read the
-value from a file or a secret mount: a literal such as `echo '…' | gateway
-reset-password` is recorded by the shell that runs it. Run the binary from the
-same release as the server, because opening the database applies migrations. The
-desktop build keeps its data under the OS application-data directory listed in
-[`docs/desktop.md`](docs/desktop.md); point `--data-dir` there to reset the
-sidecar's database. Published Arch packages install the binary as
-`pareto-gateway`; use that name in place of the local build path above.
-
-#### When no administrator exists
-
-A database can contain accounts but no administrator (for example, an older
-install that created a non-admin account before setting a password). On startup
-it counts as `protected`, so the setup wizard is closed. Reset one account's
-password, then promote that account directly:
-
-```bash
-systemctl stop pareto-gateway   # or stop the local process
-pareto-gateway reset-password --email you@example.com --data-dir /srv/pareto/data
-sqlite3 /srv/pareto/data/gateway.db \
-  "UPDATE users SET role = 'admin', is_active = 1 WHERE email = 'you@example.com';"
-systemctl start pareto-gateway
-```
-
-Stop the gateway first so this write does not race the server's own connection.
-The account then signs in with the password from the reset; forced rotation is
-still set, so it chooses a new password at sign-in. Packaged Arch installs keep
-the database under `/var/lib/pareto-gateway` (the unit sets
-`GATEWAY_DATA_DIR`), so use that directory instead of `/srv/pareto/data`.
-
-### Model identity registry
-
-Providers publish the same model under different ids. The gateway joins them by
-an external registry before falling back to spelling normalization (D60):
-
-```bash
-pareto-gateway sync-model-registry --data-dir /srv/pareto/data
-# or one source only:
-pareto-gateway sync-model-registry --source models_dev
-```
-
-`models_dev` reads `https://models.dev/api.json` (`canonical_model_id`);
-`openrouter` reads `https://openrouter.ai/api/v1/models` (`hugging_face_id`,
-plus the OpenRouter id itself). The OpenRouter layer is also refreshed by
-**Sync prices**, so a normal price sync keeps it current. The command opens the
-database, so it applies pending migrations and may run the one-time duplicate
-repair on first use; otherwise it only writes the `model_registry` table and
-leaves prices and routing alone. Run it after adding a provider or when one
-model appears twice, then reload the Models page.
-The server never fetches this registry at startup, and a malformed payload is
-rejected before any delete, so the previous rows survive a bad response.
-A registry join changes how **current and future** writes attach an offering to
-a model; existing rows whose spellings do not normalize alike are not merged
-retroactively, because the one-time repair only uses spelling identity. Check
-the upstream license before redistributing the data; see
-[`docs/research/03-data-sources.md`](docs/research/03-data-sources.md).
-
-### API surfaces
+## Connect your clients
 
 | Surface | Routes | Authentication |
 | --- | --- | --- |
@@ -205,49 +99,59 @@ the upstream license before redistributing the data; see
 | Anthropic-compatible | `POST /v1/messages`, `POST /v1/messages/count_tokens` | `x-api-key: pk_live_…` or `Authorization: Bearer pk_live_…` |
 
 Both surfaces share the same catalog, combos, aliases, budgets, breakers, usage
-rows and request logs. The Anthropic surface is documented in
-[`docs/specs/anthropic-compat.md`](docs/specs/anthropic-compat.md); it is not
-part of `/openapi.json`.
+rows and request logs. Point an OpenAI SDK at `http://127.0.0.1:8081/v1`.
 
-### Anthropic-compatible clients
+### Claude Code
 
-Point Claude Code at the gateway. `ANTHROPIC_AUTH_TOKEN` arrives as a Bearer
-token and `ANTHROPIC_API_KEY` as `x-api-key`; either one works.
+Claude Code speaks the Anthropic Messages API, so it connects to the gateway
+directly — no proxy and no Anthropic key on the machine. `ANTHROPIC_AUTH_TOKEN`
+arrives as a Bearer token and `ANTHROPIC_API_KEY` as `x-api-key`; either works.
 
 ```bash
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8081
 export ANTHROPIC_AUTH_TOKEN=pk_live_...
-export ANTHROPIC_MODEL=claude-sonnet-4-5   # an alias, a model id, or combo:<name>
+export ANTHROPIC_MODEL=claude-fast   # an alias, a model id, or combo:<name>
 claude
 ```
 
-The base URL is the gateway root; the client appends `/v1/messages` itself.
-`anthropic-version` and `anthropic-beta` are accepted and not enforced.
-Extended thinking, prompt caching (`cache_control`), documents, server tools and
-batches are not supported: the first two are accepted and ignored, the rest are
-rejected with a 400. `count_tokens` returns the gateway's reservation estimate,
-not an exact Anthropic tokenizer.
+The base URL is the gateway root; the client appends `/v1/messages` itself. An
+alias gives any model or combo a Claude-shaped name, which is how Claude Code
+keeps working with providers that never published one:
 
-Claude Code's gateway model discovery is opt-in
-(`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`). It reads the existing
-`GET /v1/models` and keeps only ids containing `claude` or `anthropic`. For an
-alias, set `modelOverrides` in the client settings to declare the real context
-window and capabilities; Claude Code otherwise assumes 1M tokens.
+1. On the console's **Aliases** page, create an alias — for example `claude-fast`
+   pointing at a combo, or at one catalog model. A global alias needs an
+   administrator and must not shadow an existing model or combo id; a personal
+   alias is yours to create, applies only to you, and may reuse a callable id.
+2. Set `ANTHROPIC_MODEL` to that alias. The alias resolves to whatever it points
+   at, so the model behind it can change without touching the client, and the
+   request is still routed, budgeted and logged like any other.
+3. To see the aliases in Claude Code's picker, enable gateway discovery with
+   `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`. It reads `GET /v1/models` and
+   keeps ids containing `claude` or `anthropic`, so Claude-named aliases appear
+   there; set `modelOverrides` in the client settings to declare an alias's real
+   context window and capabilities, since Claude Code otherwise assumes 1M
+   tokens.
+
+`anthropic-version` and `anthropic-beta` are accepted and not enforced. Extended
+thinking, prompt caching (`cache_control`), documents, server tools and batches
+are not supported: the first two are accepted and ignored, the rest are rejected
+with a 400. `count_tokens` returns the gateway's reservation estimate, not an
+exact Anthropic tokenizer.
 
 ### Model aliases
 
-An alias is an alternate public name for a catalog model or a combo. A
-**global** alias is managed by an administrator and applies to everyone; a
-**personal** alias belongs to one account and wins over a global alias with the
-same name for that account. Both work on the API surfaces and appear in
-`GET /v1/models` with `alias_of` naming the target. A personal alias may reuse
-a model id or a global name; a global alias may not shadow an existing model or
-combo id. Aliases carry no grants: access and budgets are evaluated on the
-target. A personal alias's target must be visible to its account when it is
-saved. A target that later becomes unroutable answers `404 model_not_found`
-instead of silently falling back. Manage them on the console's **Aliases**
-page: administrators see every alias and can create one for an account; users
-see their own plus the globals read-only.
+An alias is an alternate public name for a catalog model or a combo. A **global**
+alias is managed by an administrator and applies to everyone; a **personal**
+alias belongs to one account and wins over a global alias with the same name for
+that account. Both work on the API surfaces and appear in `GET /v1/models` with
+`alias_of` naming the target. A personal alias may reuse a model id or a global
+name; a global alias may not shadow an existing model or combo id. Aliases carry
+no grants: access and budgets are evaluated on the target. A personal alias's
+target must be visible to its account when it is saved. A target that later
+becomes unroutable answers `404 model_not_found` instead of silently falling
+back. Manage them on the console's **Aliases** page: administrators see every
+alias and can create one for an account; an account creates and edits its own
+personal aliases and sees the global ones read-only.
 
 ## HTTPS on a domain
 
@@ -259,7 +163,7 @@ own certificate (decision D54). Point the domain's DNS at the host, open ports
 GATEWAY_LISTEN=0.0.0.0:8081 \
 GATEWAY_PUBLIC_DOMAIN=gateway.example.com \
 GATEWAY_ACME_EMAIL=you@example.com \
-./target/release/gateway
+./pareto-gateway
 ```
 
 What happens, in order:
@@ -314,58 +218,20 @@ Requirements and limits:
 - The desktop build stays on plain HTTP over loopback; see
   [`docs/desktop.md`](docs/desktop.md).
 
-Frontend (development, proxying the API to `127.0.0.1:8081`):
+## Configuration
 
-```bash
-cd web
-pnpm install
-pnpm start
-```
+Every default below is what a bare `./pareto-gateway` picks; nothing has to be
+set to start on the machine you are sitting at.
 
-## Production build
-
-```bash
-just build             # one binary: target/release/gateway
-just build-api         # api-only binary (no embedded UI)
-```
-
-`just build` runs the Angular build first (pnpm), embeds it in the binary and
-compresses the result with `upx`, so production is a single artifact.
-`just build-api` skips both the UI and the compression. The task runner is
-`just` (see `Justfile`); `just check` is the full quality gate and `just` lists
-every recipe. Size (release, `lto = "thin"`, `strip`; measured 2026-12-11 at
-`9c19eee`):
-
-| Build | Command | Size |
-| --- | --- | --- |
-| with UI embedded, upx | `just build` | 10.39 MiB (10,896,004 B) |
-| api-only, no upx | `just build-api` | 27.55 MiB (28,891,112 B) |
-
-The console is about 0.9 MB of static assets; `upx` is what makes the shipped
-single binary smaller on disk than the uncompressed api-only one. CI does not
-run `upx`, so the prebuilt tarballs below carry uncompressed binaries.
-
-Serving rules: hashed assets (`main-<hash>.js`) are served with
-`Cache-Control: immutable`, `index.html` with `no-store`, and any path without a
-file extension falls back to `index.html` so Angular routes survive a reload.
-
-### Prebuilt server binaries
-
-CI (`.github/workflows/ci.yml`, the `gateway` job) builds and uploads both
-server binaries for Linux and Windows. The version in the names comes from
-`[workspace.package] version` in the root `Cargo.toml`:
-
-| Artifact | Contents |
+| What | Where it comes from |
 | --- | --- |
-| `pareto-gateway-<version>-linux-x86_64` (`.tar.gz`) | `pareto-gateway` (embedded UI), `pareto-gateway-api` (api-only), `LICENSE`, `README.md` |
-| `pareto-gateway-<version>-windows-x64` (`.zip`) | `pareto-gateway.exe` (embedded UI), `pareto-gateway-api.exe` (api-only), `LICENSE`, `README.md` |
+| Listen address | `127.0.0.1:8081` (`GATEWAY_LISTEN` overrides) |
+| Data | `./data/gateway.db`, created with migrations (`GATEWAY_DATA_DIR` overrides) |
+| Credential master key | `GATEWAY_MASTER_KEY` when set; otherwise generated on first start into `./data/master.key` (mode `0600`) and reused. Only the path is logged. |
+| First account | The setup wizard when no user exists (`GATEWAY_ADMIN_EMAIL` + `GATEWAY_ADMIN_PASSWORD` still create it non-interactively at startup) |
+| TLS | Off on the loopback default. A public bind with `GATEWAY_PUBLIC_DOMAIN` obtains a certificate automatically (*HTTPS on a domain* above) |
 
-Download them from the workflow run's **Artifacts** section, or from the GitHub
-Release when the commit is tagged `v*`. The embedded-UI binary is a single file:
-run it and open `http://127.0.0.1:8081/` (see *Run* above). See
-[`docs/desktop.md`](docs/desktop.md) for the desktop installers.
-
-## Environment
+### Environment variables
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -393,37 +259,110 @@ run it and open `http://127.0.0.1:8081/` (see *Run* above). See
 | `GATEWAY_BREAKER_COOLDOWN_MS` | `60000` | How long an open circuit breaker excludes the pair before a probe |
 | `RUST_LOG` | `gateway=info` | Log filter |
 
-## Checks
+### Authentication modes
+
+| Mode | Meaning | How it ends |
+| --- | --- | --- |
+| `setup` | No account exists; only the wizard and login routes answer. | Create the first admin. |
+| `unprotected` | Setup was explicitly skipped. `/api/*` and `/v1/*` act as a trusted local operator; sessions stay off. Account creation is blocked in this mode. | Set a password (wizard or Settings) — creates the first admin. |
+| `protected` | At least one account exists; session auth and CSRF apply as usual. | — |
+
+Exposure rule: binding a **non-loopback** address while in `setup` or
+`unprotected` refuses to start, because every route would be reachable without a
+password. Set `GATEWAY_ALLOW_PUBLIC_NO_AUTH=1` to start anyway (not
+recommended); the console then shows a red banner until a password is set.
+Loopback peers and desktop-wrapper origins (`tauri://localhost`,
+`https://tauri.localhost`, `wails://...`) count as local for the wizard and the
+banner. With the override, setup still has to be finished **locally** (or with
+the `GATEWAY_ADMIN_*` shortcut): the wizard's writes are loopback-only, and a
+cross-site `Origin` is refused so a random web page cannot claim the first
+account.
+
+## Reset a forgotten password
+
+Password resets are an admin action (D2), so there is no email flow. If the last
+admin has forgotten the password, reset it on the host that holds the database:
 
 ```bash
-just check     # Rust gate + api-only build + UI build/tests/formatting
-just verify    # just check, then the production binary
+./pareto-gateway reset-password --email admin@example.com
+# when the database has exactly one real account, the email can be omitted
+# (the local-operator placeholder does not count):
+./pareto-gateway reset-password --data-dir /srv/pareto/data
 ```
 
-`just` lists every recipe (`just build`, `just test`, `just dev`, `just dev-ui`,
-`just ui-test`, ...).
+The command prompts for the new password twice (`stdin` provides one line when
+it is not a terminal, for containers). It deletes the account's sessions,
+revokes its live API keys, and forces a new password at the next sign-in (D56).
+The password is never accepted as an argument, so the gateway's own command line
+cannot leak it through `ps` or shell history. When stdin is a pipe, read the
+value from a file or a secret mount: a literal such as `echo '…' | gateway
+reset-password` is recorded by the shell that runs it. Run the binary from the
+same release as the server, because opening the database applies migrations. The
+desktop build keeps its data under the OS application-data directory listed in
+[`docs/desktop.md`](docs/desktop.md); point `--data-dir` there to reset the
+sidecar's database. Published Arch packages install the binary as
+`pareto-gateway`; use that name in place of the local build path above.
 
-The console in `web/` is styled with indented Sass (`.sass`, D53): the global
-entry is `web/src/styles.sass` and every component has its own `.sass` file. No
-`.css` file may exist under `web/src` — a Vitest guardrail fails if one appears.
-Prettier cannot format the indented syntax and is not used for it; the Angular
-build is the syntax check. See [`web/README.md`](web/README.md).
+### When no administrator exists
 
-## Dependencies and the cargo cache
+A database can contain accounts but no administrator (for example, an older
+install that created a non-admin account before setting a password). On startup
+it counts as `protected`, so the setup wizard is closed. Reset one account's
+password, then promote that account directly:
 
-`crates.io` is reachable again (2026-11-17), so `cargo add` works normally.
-Every recipe still passes `--offline` because `Cargo.lock` plus the local
-cache is enough to build, which keeps the gate reproducible and network-free.
-Add a dependency with one online `cargo add`, commit the updated lockfile, and
-the offline gate keeps working.
+```bash
+systemctl stop pareto-gateway   # or stop the local process
+pareto-gateway reset-password --email you@example.com --data-dir /srv/pareto/data
+sqlite3 /srv/pareto/data/gateway.db \
+  "UPDATE users SET role = 'admin', is_active = 1 WHERE email = 'you@example.com';"
+systemctl start pareto-gateway
+```
 
-## Contributing
+Stop the gateway first so this write does not race the server's own connection.
+The account then signs in with the password from the reset; forced rotation is
+still set, so it chooses a new password at sign-in. Packaged Arch installs keep
+the database under `/var/lib/pareto-gateway` (the unit sets
+`GATEWAY_DATA_DIR`), so use that directory instead of `/srv/pareto/data`.
 
-`main` is always releasable and every change lands through a short-lived branch
-and a pull request that passes CI. The workflow, branch names, commit format and
-release process are in [`CONTRIBUTING.md`](CONTRIBUTING.md); the engineering
-rules are in [`AGENTS.md`](AGENTS.md). Current state, open items and the reading
-order for a new session are in [`docs/HANDOFF.md`](docs/HANDOFF.md).
+## Catalog maintenance
+
+Providers publish the same model under different ids. The gateway joins them by
+an external registry before falling back to spelling normalization (D60):
+
+```bash
+pareto-gateway sync-model-registry --data-dir /srv/pareto/data
+# or one source only:
+pareto-gateway sync-model-registry --source models_dev
+```
+
+`models_dev` reads `https://models.dev/api.json` (`canonical_model_id`);
+`openrouter` reads `https://openrouter.ai/api/v1/models` (`hugging_face_id`,
+plus the OpenRouter id itself). The OpenRouter layer is also refreshed by
+**Sync prices**, so a normal price sync keeps it current. The command opens the
+database, so it applies pending migrations and may run the one-time duplicate
+repair on first use; otherwise it only writes the `model_registry` table and
+leaves prices and routing alone. Run it after adding a provider or when one
+model appears twice, then reload the Models page.
+The server never fetches this registry at startup, and a malformed payload is
+rejected before any delete, so the previous rows survive a bad response.
+A registry join changes how **current and future** writes attach an offering to
+a model; existing rows whose spellings do not normalize alike are not merged
+retroactively, because the one-time repair only uses spelling identity. Check
+the upstream license before redistributing the data; see
+[`docs/research/03-data-sources.md`](docs/research/03-data-sources.md).
+
+## Docs
+
+| Document | For |
+| --- | --- |
+| [`docs/development.md`](docs/development.md) | building from source, `just` recipes, the quality gate, CI artifacts |
+| [`docs/desktop.md`](docs/desktop.md) | desktop installers, packaging, signing, AUR |
+| [`docs/live-verification.md`](docs/live-verification.md) | the networked check against a real provider |
+| [`PLAN.md`](PLAN.md) | milestones and their status |
+| [`docs/research/`](docs/research/README.md) | dated research notes and the numbered decisions (D1…) |
+| [`docs/release-notes/`](docs/release-notes) | per-release upgrade notes |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | branch, PR, commit and release workflow |
+| [`docs/HANDOFF.md`](docs/HANDOFF.md) | current state and open items |
 
 ## License
 
@@ -433,10 +372,7 @@ LMArena data under CC BY 4.0, dependency licenses) are in
 
 ## Status
 
-Milestones M0–M5 are implemented, and `v0.2.0` (2026-12-11) ships the work
-since `v0.1.3`: the `pareto-core`/`pareto-gateway` split, the
-Anthropic-compatible `/v1/messages`, model aliases, provider-reported cost and
-spend per serving credential. The per-stage table with closing commits lives in
-the [`PLAN.md` status table](PLAN.md#status); the upgrade actions this tag
-requires are in
+`v0.2.0` (2026-12-11) is the current release. The milestone table with closing
+commits is in the [`PLAN.md` status table](PLAN.md#status); the upgrade actions
+for this release are in
 [`docs/release-notes/v0.2.0.md`](docs/release-notes/v0.2.0.md).
