@@ -352,18 +352,15 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: pareto-ai-*
-          path: artifacts
-          merge-multiple: true
+      # Checkout runs before the download on purpose: it cleans untracked
+      # paths, so doing it afterwards would delete `artifacts/` and the
+      # release would attach nothing (v0.2.0 shipped that way).
+      - uses: actions/checkout@v4
 
       # The release body is the tagged file in docs/release-notes, so the
       # upgrade actions (a reset of grants, a new key rule) reach the release
       # page instead of living only in the repository. A tag without a note
       # still publishes, with one line naming itself.
-      - uses: actions/checkout@v4
-
       - name: Pick the release body
         run: |
           set -euo pipefail
@@ -375,11 +372,19 @@ jobs:
             echo "::warning::no $note; the release body is a placeholder"
           fi
 
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pareto-ai-*
+          path: artifacts
+          merge-multiple: true
+
       - uses: softprops/action-gh-release@v2
         with:
           body_path: release-body.md
           files: artifacts/**/*
-          fail_on_unmatched_files: false
+          # A tag without binaries is a broken release; fail instead of
+          # publishing an empty one (v0.2.0 did, silently).
+          fail_on_unmatched_files: true
           prerelease: ${{ contains(github.ref_name, '-') }}
 
   # Updates the server AUR packages (pareto-ai, pareto-ai-bin) on every v*
