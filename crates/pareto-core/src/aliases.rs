@@ -1,13 +1,18 @@
-//! Model aliases (D78): operator-chosen public names for a catalog model or a
-//! `combo:<name>`.
+//! Model aliases (D78, D80): operator-chosen public names for a catalog model
+//! or a `combo:<name>`.
 //!
 //! An enabled alias replaces the request's `model` before normal resolution on
-//! both data-plane surfaces, so access and spend stay keyed to the target. The
-//! module owns the table and its rules: case-insensitive uniqueness, no
-//! shadowing of a currently callable id, `combo:` names rejected, and a target
-//! that must resolve to at least one routable candidate at write time. A
-//! target that stops resolving is not repaired here; resolution reports it to
-//! the caller, which answers the explicit `404 model_not_found`.
+//! both data-plane surfaces, so access and spend stay keyed to the target. A
+//! global alias (`owner_subject IS NULL`) is managed by an administrator and
+//! applies to everyone; a personal alias belongs to one subject and wins over
+//! a global alias with the same name. A personal alias may reuse a callable id
+//! or a global name (D80); a global alias still may not shadow a callable id.
+//!
+//! The module owns the table and its rules: case-insensitive uniqueness per
+//! scope, `combo:` names rejected, and a target that must resolve to at least
+//! one routable candidate at write time. A target that stops resolving is not
+//! repaired here; resolution reports it to the caller, which answers the
+//! explicit `404 model_not_found`.
 //!
 //! Mutations write exactly one `audit_log` row in their own transaction.
 
@@ -21,12 +26,18 @@ const COMBO_PREFIX: &str = "combo:";
 /// The longest accepted alias name, in characters.
 const NAME_MAX_CHARS: usize = 200;
 
+/// The rows one subject may see: its own aliases plus the global ones. The
+/// caller binds its subject to the `?` placeholder.
+const OWNER_SCOPE: &str = "(owner_subject = ? OR owner_subject IS NULL)";
+
 /// The stored alias row.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct AliasRow {
     pub id: String,
     pub name: String,
     pub target: String,
+    /// The owner's opaque subject id; `None` is a global alias.
+    pub owner_subject: Option<String>,
     pub enabled: i64,
     pub created_at: String,
     pub updated_at: String,
@@ -41,13 +52,16 @@ pub struct AliasView {
     pub target: String,
     /// `combo` when the target is a `combo:<name>`, else `model`.
     pub target_kind: &'static str,
+    /// The owner's subject id; `None` is a global alias.
+    pub owner: Option<String>,
     pub enabled: bool,
     pub resolves: bool,
     pub created_at: String,
     pub updated_at: String,
 }
 
-/// `POST /api/aliases` body.
+/// `POST /api/aliases` body. The owner is separate from the body: the host
+/// decides it from the session and role.
 #[derive(Debug, Clone)]
 pub struct AliasInput {
     pub name: String,
@@ -55,7 +69,8 @@ pub struct AliasInput {
     pub enabled: Option<bool>,
 }
 
-/// `PATCH /api/aliases/{id}` body; every field is optional.
+/// `PATCH /api/aliases/{id}` body; every field is optional. The owner never
+/// changes here.
 #[derive(Debug, Clone, Default)]
 pub struct AliasPatch {
     pub name: Option<String>,
@@ -65,7 +80,8 @@ pub struct AliasPatch {
 
 /// Why an alias operation failed; maps to the uniform API shape at the
 /// boundary. `AliasError::NameTaken` is `409 alias_name_taken`, the two
-/// validation variants are `400`, and everything else is a logged `500`.
+/// validation variants are `400`, `Forbidden` is `403`, and everything else is
+/// a logged `500`.
 #[derive(Debug, thiserror::Error)]
 pub enum AliasError {
     #[error("database error: {0}")]
@@ -80,6 +96,8 @@ pub enum AliasError {
     InvalidTarget(String),
     #[error("{0}")]
     NameTaken(String),
+    #[error("this alias belongs to another subject")]
+    Forbidden,
     #[error("{0}")]
     Engine(String),
 }
@@ -106,6 +124,7 @@ impl AliasError {
                 message,
             )
             .with_request_id(rid),
+            AliasError::Forbidden => ApiError::forbidden().with_request_id(rid),
             other => ApiError::internal("model aliases", other).with_request_id(rid),
         }
     }
@@ -119,46 +138,79 @@ pub fn target_kind(target: &str) -> &'static str {
     }
 }
 
-/// The target of the enabled alias named `requested` (case-insensitive), when
-/// one exists. A disabled alias is treated as absent.
+/// The target of the enabled alias named `requested` for `subject`
+/// (case-insensitive), when one exists. A personal alias wins over a global
+/// one; a disabled alias is treated as absent.
 ///
 /// Failure mode: [`AliasError::Db`].
-pub async fn resolve(pool: &SqlitePool, requested: &str) -> Result<Option<String>, AliasError> {
-    let target = sqlx::query_scalar::<_, String>(
-        "SELECT target FROM model_aliases WHERE name = ? COLLATE NOCASE AND enabled = 1 LIMIT 1",
-    )
-    .bind(requested)
-    .fetch_optional(pool)
-    .await?;
+pub async fn resolve(
+    pool: &SqlitePool,
+    requested: &str,
+    subject: &str,
+) -> Result<Option<String>, AliasError> {
+    let sql = format!(
+        "SELECT target FROM model_aliases \
+         WHERE name = ? COLLATE NOCASE AND enabled = 1 \
+           AND {OWNER_SCOPE} \
+         ORDER BY owner_subject IS NULL LIMIT 1"
+    );
+    let target = sqlx::query_scalar::<_, String>(&sql)
+        .bind(requested)
+        .bind(subject)
+        .fetch_optional(pool)
+        .await?;
     Ok(target)
 }
 
-/// Every enabled alias, ordered by name (NOCASE). Used by `GET /v1/models`
-/// and the alias listing's visibility pass.
+/// Every alias `subject` can resolve: its own first, then the global ones,
+/// ordered by name (NOCASE). Used by `GET /v1/models`.
 ///
 /// Failure mode: [`AliasError::Db`].
-pub async fn list_enabled(pool: &SqlitePool) -> Result<Vec<AliasRow>, AliasError> {
-    let rows = sqlx::query_as::<_, AliasRow>(
-        "SELECT id, name, target, enabled, created_at, updated_at \
-         FROM model_aliases WHERE enabled = 1 ORDER BY name COLLATE NOCASE",
-    )
-    .fetch_all(pool)
-    .await?;
+pub async fn list_enabled_for(
+    pool: &SqlitePool,
+    subject: &str,
+) -> Result<Vec<AliasRow>, AliasError> {
+    let sql = format!(
+        "SELECT id, name, target, owner_subject, enabled, created_at, updated_at \
+         FROM model_aliases \
+         WHERE enabled = 1 AND {OWNER_SCOPE} \
+         ORDER BY owner_subject IS NULL, name COLLATE NOCASE"
+    );
+    let rows = sqlx::query_as::<_, AliasRow>(&sql)
+        .bind(subject)
+        .fetch_all(pool)
+        .await?;
     Ok(rows)
 }
 
-/// Every alias, ordered by name (NOCASE), with `resolves` computed against the
-/// request path's candidate resolution.
+/// Every alias the caller may see: all of them for an administrator
+/// (`scope = None`), otherwise the subject's own aliases plus the globals.
 ///
 /// Failure mode: [`AliasError::Db`], [`AliasError::Engine`] when a target
 /// check fails.
-pub async fn list(pool: &SqlitePool) -> Result<Vec<AliasView>, AliasError> {
-    let rows = sqlx::query_as::<_, AliasRow>(
-        "SELECT id, name, target, enabled, created_at, updated_at \
-         FROM model_aliases ORDER BY name COLLATE NOCASE",
-    )
-    .fetch_all(pool)
-    .await?;
+pub async fn list(pool: &SqlitePool, scope: Option<&str>) -> Result<Vec<AliasView>, AliasError> {
+    let rows = match scope {
+        None => {
+            sqlx::query_as::<_, AliasRow>(
+                "SELECT id, name, target, owner_subject, enabled, created_at, updated_at \
+                 FROM model_aliases ORDER BY owner_subject IS NULL, name COLLATE NOCASE",
+            )
+            .fetch_all(pool)
+            .await?
+        }
+        Some(subject) => {
+            let sql = format!(
+                "SELECT id, name, target, owner_subject, enabled, created_at, updated_at \
+                 FROM model_aliases \
+                 WHERE {OWNER_SCOPE} \
+                 ORDER BY owner_subject IS NULL, name COLLATE NOCASE"
+            );
+            sqlx::query_as::<_, AliasRow>(&sql)
+                .bind(subject)
+                .fetch_all(pool)
+                .await?
+        }
+    };
     let mut views = Vec::with_capacity(rows.len());
     for row in rows {
         let resolves = target_resolves(pool, &row.target).await?;
@@ -167,29 +219,50 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<AliasView>, AliasError> {
     Ok(views)
 }
 
-/// Creates an alias after validating its name and target and rejecting a name
-/// that shadows a callable id. Audited as `alias.create`.
+/// One alias row by id, without computing `resolves`. The caller decides what
+/// to do with the owner scope.
+///
+/// Failure mode: [`AliasError::Db`].
+pub async fn find(pool: &SqlitePool, id: &str) -> Result<Option<AliasRow>, AliasError> {
+    let row = sqlx::query_as::<_, AliasRow>(
+        "SELECT id, name, target, owner_subject, enabled, created_at, updated_at \
+         FROM model_aliases WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// Creates a global or personal alias after validating its name and target.
+/// A global name may not shadow a callable id; a personal name may (D80).
+/// Audited as `alias.create`.
 ///
 /// Failure mode: [`AliasError::InvalidName`], [`AliasError::InvalidTarget`],
-/// [`AliasError::NameTaken`], [`AliasError::Db`], [`AliasError::Audit`].
+/// [`AliasError::NameTaken`], [`AliasError::Db`], [`AliasError::Catalog`],
+/// [`AliasError::Engine`].
 pub async fn create(
     pool: &SqlitePool,
     actor: &Actor<'_>,
     input: &AliasInput,
+    owner: Option<&str>,
 ) -> Result<AliasView, AliasError> {
     let name = validate_name(&input.name)?;
     let target = validate_target(pool, &input.target).await?;
     let mut tx = pool.begin().await?;
-    reject_shadowing(&mut tx, &name, None).await?;
+    if owner.is_none() {
+        reject_global_shadowing(&mut tx, &name, None).await?;
+    }
     let id = crate::ulid::new_id();
     let now = catalog::now_ts();
     sqlx::query(
-        "INSERT INTO model_aliases (id, name, target, enabled, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO model_aliases (id, name, target, owner_subject, enabled, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&name)
     .bind(&target)
+    .bind(owner)
     .bind(i64::from(input.enabled.unwrap_or(true)))
     .bind(&now)
     .bind(&now)
@@ -202,7 +275,7 @@ pub async fn create(
         "alias.create",
         "alias",
         &id,
-        &serde_json::json!({ "name": name, "target": target }),
+        &serde_json::json!({ "name": name, "target": target, "owner": owner }),
     )
     .await?;
     tx.commit().await?;
@@ -211,6 +284,7 @@ pub async fn create(
         name,
         target_kind: target_kind(&target),
         target,
+        owner: owner.map(str::to_owned),
         enabled: input.enabled.unwrap_or(true),
         resolves: true,
         created_at: now.clone(),
@@ -218,19 +292,21 @@ pub async fn create(
     })
 }
 
-/// Applies a partial change to one alias, re-validating the name and target it
-/// leaves behind. Audited as `alias.update`.
+/// Applies a partial change to one alias, re-validating the name and the
+/// patched target. Audited as `alias.update`.
 ///
-/// Failure mode: [`AliasError::NotFound`] plus every [`create`] failure mode.
+/// Failure mode: [`AliasError::NotFound`], [`AliasError::Forbidden`] when the
+/// scope does not own the row, plus every [`create`] failure mode.
 pub async fn update(
     pool: &SqlitePool,
     actor: &Actor<'_>,
     id: &str,
     patch: &AliasPatch,
+    scope: Option<&str>,
 ) -> Result<AliasView, AliasError> {
     let mut tx = pool.begin().await?;
     let existing: Option<AliasRow> = sqlx::query_as::<_, AliasRow>(
-        "SELECT id, name, target, enabled, created_at, updated_at \
+        "SELECT id, name, target, owner_subject, enabled, created_at, updated_at \
          FROM model_aliases WHERE id = ?",
     )
     .bind(id)
@@ -239,6 +315,9 @@ pub async fn update(
     let Some(existing) = existing else {
         return Err(AliasError::NotFound);
     };
+    if scope.is_some_and(|subject| existing.owner_subject.as_deref() != Some(subject)) {
+        return Err(AliasError::Forbidden);
+    }
 
     let name = match &patch.name {
         Some(name) => validate_name(name)?,
@@ -248,8 +327,8 @@ pub async fn update(
         Some(target) => validate_target(pool, target).await?,
         None => existing.target.clone(),
     };
-    if patch.name.is_some() || patch.target.is_some() {
-        reject_shadowing(&mut tx, &name, Some(id)).await?;
+    if existing.owner_subject.is_none() && (patch.name.is_some() || patch.target.is_some()) {
+        reject_global_shadowing(&mut tx, &name, Some(id)).await?;
     }
     let enabled = patch.enabled.unwrap_or(existing.enabled == 1);
     let now = catalog::now_ts();
@@ -270,7 +349,12 @@ pub async fn update(
         "alias.update",
         "alias",
         id,
-        &serde_json::json!({ "name": name, "target": target, "enabled": enabled }),
+        &serde_json::json!({
+            "name": name,
+            "target": target,
+            "enabled": enabled,
+            "owner": existing.owner_subject,
+        }),
     )
     .await?;
     tx.commit().await?;
@@ -281,6 +365,7 @@ pub async fn update(
         name,
         target_kind: target_kind(&target),
         target,
+        owner: existing.owner_subject,
         enabled,
         resolves,
         created_at: existing.created_at,
@@ -290,17 +375,26 @@ pub async fn update(
 
 /// Deletes one alias. Audited as `alias.delete`.
 ///
-/// Failure mode: [`AliasError::NotFound`], [`AliasError::Db`],
-/// [`AliasError::Audit`].
-pub async fn delete(pool: &SqlitePool, actor: &Actor<'_>, id: &str) -> Result<(), AliasError> {
+/// Failure mode: [`AliasError::NotFound`], [`AliasError::Forbidden`] when the
+/// scope does not own the row, [`AliasError::Db`], [`AliasError::Catalog`].
+pub async fn delete(
+    pool: &SqlitePool,
+    actor: &Actor<'_>,
+    id: &str,
+    scope: Option<&str>,
+) -> Result<(), AliasError> {
     let mut tx = pool.begin().await?;
-    let name: Option<String> = sqlx::query_scalar("SELECT name FROM model_aliases WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    let Some(name) = name else {
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT name, owner_subject FROM model_aliases WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((name, owner_subject)) = row else {
         return Err(AliasError::NotFound);
     };
+    if scope.is_some_and(|subject| owner_subject.as_deref() != Some(subject)) {
+        return Err(AliasError::Forbidden);
+    }
     sqlx::query("DELETE FROM model_aliases WHERE id = ?")
         .bind(id)
         .execute(&mut *tx)
@@ -311,7 +405,7 @@ pub async fn delete(pool: &SqlitePool, actor: &Actor<'_>, id: &str) -> Result<()
         "alias.delete",
         "alias",
         id,
-        &serde_json::json!({ "name": name }),
+        &serde_json::json!({ "name": name, "owner": owner_subject }),
     )
     .await?;
     tx.commit().await?;
@@ -375,9 +469,11 @@ async fn validate_target(pool: &SqlitePool, raw: &str) -> Result<String, AliasEr
     Ok(target.to_string())
 }
 
-/// Rejects a name that is already a callable id (or another alias). Runs in the
-/// mutation's transaction so a concurrent create cannot pass both checks.
-async fn reject_shadowing(
+/// Rejects a **global** name that is already a callable id or another global
+/// alias. Personal aliases may shadow anything (D80) and skip this check. Runs
+/// in the mutation's transaction so a concurrent create cannot pass both
+/// checks.
+async fn reject_global_shadowing(
     conn: &mut SqliteConnection,
     name: &str,
     except_id: Option<&str>,
@@ -404,14 +500,15 @@ async fn reject_shadowing(
     // A combo is callable as `combo:<name>`, and `validate_name` already
     // rejects that prefix, so no combo row can be shadowed here.
     let alias: Option<String> = sqlx::query_scalar(
-        "SELECT name FROM model_aliases WHERE name = ? COLLATE NOCASE AND id != ? LIMIT 1",
+        "SELECT name FROM model_aliases \
+         WHERE name = ? COLLATE NOCASE AND owner_subject IS NULL AND id != ? LIMIT 1",
     )
     .bind(name)
     .bind(except_id.unwrap_or(""))
     .fetch_optional(&mut *conn)
     .await?;
     if alias.is_some() {
-        return Err(shadow_taken(name, "another alias"));
+        return Err(shadow_taken(name, "another global alias"));
     }
     Ok(())
 }
@@ -438,6 +535,7 @@ fn view(row: AliasRow, resolves: bool) -> AliasView {
         id: row.id,
         name: row.name,
         target: row.target,
+        owner: row.owner_subject,
         enabled: row.enabled == 1,
         resolves,
         created_at: row.created_at,

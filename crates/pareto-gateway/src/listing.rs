@@ -17,7 +17,7 @@
 //! `id`: limits take the widest value a route offers, modalities are united,
 //! and a price or reasoning claim is reported only when every route agrees.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::AppState;
 use crate::access;
@@ -134,44 +134,62 @@ pub(crate) async fn list_for(
         }
     }
 
-    // D78: one extra entry per enabled alias whose target the caller can
-    // reach. The target's own entry stays, and an alias whose target is
-    // invisible stays invisible.
-    let alias_entries = alias_entries(state, &candidates, &data).await?;
+    // D78/D80: one extra entry per alias the caller can resolve. A personal
+    // alias wins over a global one with the same name, and may shadow a real
+    // callable id; the global no-shadow rule still hides a global alias that a
+    // later discovery replaced.
+    let alias_entries = alias_entries(state, &candidates, &mut data, user_id).await?;
     data.extend(alias_entries);
     Ok(data)
 }
 
 /// Builds the alias entries for the listing: each mirrors the target's merged
 /// entry and carries `alias_of`. An alias whose target has no offering the
-/// caller can see is skipped.
+/// caller can see is skipped. A personal alias that wins a name removes the
+/// real entry with that id from `data`, so the list never repeats an id.
 async fn alias_entries(
     state: &AppState,
     candidates: &[access::AvailableCandidate],
-    data: &[V1Model],
+    data: &mut Vec<V1Model>,
+    user_id: &str,
 ) -> Result<Vec<V1Model>, ListingError> {
-    let aliases = pareto_core::aliases::list_enabled(&state.pool).await?;
+    let aliases = pareto_core::aliases::list_enabled_for(&state.pool, user_id).await?;
     if aliases.is_empty() {
         return Ok(Vec::new());
     }
-    let position: HashMap<&str, usize> = data
+    // The caller's own aliases come first from the query; the first name wins.
+    let mut selected: Vec<pareto_core::aliases::AliasRow> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for alias in aliases {
+        if seen.insert(alias.name.to_ascii_lowercase()) {
+            selected.push(alias);
+        }
+    }
+    let position: HashMap<String, usize> = data
         .iter()
         .enumerate()
-        .map(|(index, model)| (model.id.as_str(), index))
+        .map(|(index, model)| (model.id.clone(), index))
         .collect();
 
     let mut entries = Vec::new();
-    for alias in aliases {
-        // A model discovered after the alias was created can already own the
-        // alias name. Listing both would repeat one id and make `alias_of`
-        // point at itself (D78's no-shadowing rule checked only at write
-        // time).
-        if position.contains_key(alias.name.as_str()) {
+    let mut shadowed: Vec<String> = Vec::new();
+    for alias in selected {
+        let personal = alias.owner_subject.is_some();
+        let collides = data
+            .iter()
+            .any(|model| model.id.eq_ignore_ascii_case(&alias.name));
+        if collides && !personal {
             tracing::warn!(
                 alias = %alias.name,
-                "an alias is shadowed by a callable model id; hiding it from the listing"
+                "a global alias is shadowed by a callable model id; hiding it from the listing"
             );
             continue;
+        }
+        if collides {
+            // A personal alias owns the name even when its target later becomes
+            // invisible or broken: the request path still resolves the alias,
+            // so the real entry must not stay in the list.
+            shadowed.push(alias.name.clone());
         }
         // The callable id the alias mirrors, when the target is visible.
         let callable_id = match alias.target.strip_prefix(combos::NAMESPACE) {
@@ -193,12 +211,20 @@ async fn alias_entries(
         let Some(&index) = position.get(callable_id.as_str()) else {
             continue;
         };
+        let alias_name = alias.name.clone();
         let mut entry = data[index].clone();
-        entry.id = alias.name.clone();
-        entry.name = alias.name;
+        entry.id = alias_name.clone();
+        entry.name = alias_name;
         entry.alias_of = Some(callable_id);
         entries.push(entry);
     }
+    // A personal alias owns the name for this caller; the real id it shadows
+    // must not appear twice.
+    data.retain(|model| {
+        !shadowed
+            .iter()
+            .any(|name| model.id.eq_ignore_ascii_case(name))
+    });
     Ok(entries)
 }
 

@@ -11,7 +11,6 @@ import {
 import { UiBadge } from '../ui/badge';
 import { UiBanner } from '../ui/banner';
 import { UiButton } from '../ui/button';
-import { UiCard } from '../ui/card';
 import { type ComboboxOption, UiCombobox } from '../ui/combobox';
 import { UiDialog } from '../ui/dialog';
 import { UiEmpty } from '../ui/empty';
@@ -20,6 +19,7 @@ import { UiInput } from '../ui/input';
 import { UiSwitch } from '../ui/switch';
 import { UiTable } from '../ui/table';
 import type { AliasInput, ModelAlias, TargetSource } from './aliases.types';
+import type { UserView } from '../users/users.types';
 
 type FormState = { mode: 'create' } | { mode: 'edit'; alias: ModelAlias };
 
@@ -27,11 +27,13 @@ type FormState = { mode: 'create' } | { mode: 'edit'; alias: ModelAlias };
 interface AliasDraft {
   name: string;
   target: string;
+  /** Administrator only: empty means a global alias; otherwise a user id. */
+  ownerUserId: string;
   enabled: boolean;
 }
 
 function emptyDraft(name = ''): AliasDraft {
-  return { name, target: '', enabled: true };
+  return { name, target: '', ownerUserId: '', enabled: true };
 }
 
 /** True for a name the server rejects with `invalid_name` (rule 6 of D78). */
@@ -54,7 +56,6 @@ function hasComboPrefix(name: string): boolean {
     UiBadge,
     UiBanner,
     UiButton,
-    UiCard,
     UiCombobox,
     UiDialog,
     UiEmpty,
@@ -73,9 +74,12 @@ export class Aliases {
 
   protected readonly aliases = signal<ModelAlias[]>([]);
   protected readonly targets = signal<TargetSource[]>([]);
+  protected readonly users = signal<UserView[]>([]);
+  protected readonly usersLoaded = signal(false);
+  protected readonly usersLoading = signal(false);
+  protected readonly isAdmin = this.auth.isAdmin;
   protected readonly loading = signal(false);
   protected readonly loadError = signal<string | null>(null);
-  protected readonly forbidden = signal(false);
   protected readonly actionError = signal<string | null>(null);
   protected readonly notice = signal<string | null>(null);
 
@@ -96,10 +100,39 @@ export class Aliases {
   protected readonly suggestions = ANTHROPIC_MODEL_SUGGESTIONS;
   protected readonly formatCount = formatCount;
 
-  /** Aliases keyed by their NOCASE name, for the suggestion rows. */
-  private readonly aliasByName = computed(
-    () => new Map(this.aliases().map((alias) => [alias.name.toLowerCase(), alias])),
-  );
+  /**
+   * Aliases keyed by their NOCASE name for the suggestion rows. An
+   * administrator's suggestion is about a global name, so a personal alias of
+   * one account does not mark it mapped. A user's own alias wins over a global
+   * one with the same name.
+   */
+  private readonly aliasByName = computed(() => {
+    const map = new Map<string, ModelAlias>();
+    for (const alias of this.aliases()) {
+      const key = alias.name.toLowerCase();
+      if (this.isAdmin()) {
+        if (alias.owner === null) {
+          map.set(key, alias);
+        }
+        continue;
+      }
+      const existing = map.get(key);
+      if (existing === undefined || (!existing.editable && alias.editable)) {
+        map.set(key, alias);
+      }
+    }
+    return map;
+  });
+
+  /** Administrators may scope a new alias to an account; empty is global. */
+  protected readonly userOptions = computed<readonly ComboboxOption[]>(() => [
+    { value: '', label: 'Global (all users)', searchText: 'global' },
+    ...this.users().map((user) => ({
+      value: user.id,
+      label: user.email,
+      searchText: user.display_name,
+    })),
+  ]);
 
   /**
    * The target picker: every callable id from `GET /v1/models`, which already
@@ -108,11 +141,13 @@ export class Aliases {
    * its stored value.
    */
   protected readonly targetOptions = computed<readonly ComboboxOption[]>(() => {
-    const options: ComboboxOption[] = this.targets().map((target) => ({
-      value: target.id,
-      label: target.id,
-      searchText: target.name,
-    }));
+    const options: ComboboxOption[] = this.targets()
+      .filter((target) => !target.alias_of)
+      .map((target) => ({
+        value: target.id,
+        label: target.id,
+        searchText: target.name,
+      }));
     const current = this.draft().target.trim();
     if (current !== '' && !options.some((option) => option.value === current)) {
       options.push({ value: current, label: current });
@@ -127,6 +162,18 @@ export class Aliases {
   protected readonly deleteTitle = computed(() => {
     const alias = this.deleteTarget();
     return alias === null ? 'Delete alias' : `Delete alias: ${alias.name}`;
+  });
+
+  /** The name rule depends on the scope: a personal alias may shadow an id. */
+  protected readonly nameHint = computed(() => {
+    const state = this.formState();
+    const personal =
+      state?.mode === 'edit'
+        ? state.alias.owner !== null
+        : !this.isAdmin() || this.draft().ownerUserId.trim() !== '';
+    return personal
+      ? 'The public id clients send. A personal alias may reuse a model id; it cannot start with combo:.'
+      : 'The public id clients send. It cannot equal a callable model id or start with combo:.';
   });
 
   protected readonly nameError = computed(() => {
@@ -159,12 +206,39 @@ export class Aliases {
   });
 
   constructor() {
-    // Non-admins never call the API: it answers 403 and the read is audited.
-    if (this.auth.isAdmin()) {
-      void this.reload();
-    } else {
-      this.forbidden.set(true);
+    void this.reload();
+  }
+
+  /** The list loads for every session; the administrator's user list is lazy. */
+  protected async loadUsers(): Promise<void> {
+    if (!this.isAdmin() || this.usersLoaded() || this.usersLoading()) {
+      return;
     }
+    this.usersLoading.set(true);
+    try {
+      this.users.set(await this.aliasesService.users());
+      this.usersLoaded.set(true);
+    } catch (err) {
+      this.actionError.set(describeError(err, 'Loading the user list failed.'));
+    } finally {
+      this.usersLoading.set(false);
+    }
+  }
+
+  /** The owner picker is global plus accounts; opening it loads the accounts. */
+  protected openOwner(): void {
+    void this.loadUsers();
+  }
+
+  /** The scope label the table and the edit note show. */
+  protected scopeLabel(alias: ModelAlias): string {
+    if (alias.owner === null) {
+      return 'Global';
+    }
+    if (alias.editable && !this.isAdmin()) {
+      return 'You';
+    }
+    return alias.owner_email ?? 'Personal';
   }
 
   protected async reload(): Promise<void> {
@@ -203,7 +277,12 @@ export class Aliases {
   }
 
   protected openEdit(alias: ModelAlias): void {
-    this.resetForm({ name: alias.name, target: alias.target, enabled: alias.enabled });
+    this.resetForm({
+      name: alias.name,
+      target: alias.target,
+      ownerUserId: alias.owner ?? '',
+      enabled: alias.enabled,
+    });
     this.formState.set({ mode: 'edit', alias });
   }
 
@@ -228,6 +307,10 @@ export class Aliases {
     this.draft.update((draft) => ({ ...draft, enabled }));
   }
 
+  protected setOwner(value: string): void {
+    this.draft.update((draft) => ({ ...draft, ownerUserId: value }));
+  }
+
   protected onSubmit(event: Event): void {
     event.preventDefault();
     void this.save();
@@ -250,6 +333,14 @@ export class Aliases {
         target: this.draft().target.trim(),
         enabled: this.draft().enabled,
       };
+      // A global alias is the absence of an owner; the server forces a user's
+      // own id, so only an administrator creating for another account sends it.
+      if (this.isAdmin() && state.mode === 'create') {
+        const owner = this.draft().ownerUserId.trim();
+        if (owner !== '') {
+          input.owner_user_id = owner;
+        }
+      }
       if (state.mode === 'edit') {
         await this.aliasesService.update(state.alias.id, input);
       } else {
