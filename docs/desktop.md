@@ -146,12 +146,12 @@ a space.
 
 | OS | Bundles | File names |
 | --- | --- | --- |
-| Linux | deb | `Pareto AI_0.1.0_amd64.deb` |
-| Linux | rpm | `Pareto AI-0.1.0-1.x86_64.rpm` |
-| Linux | AppImage | `Pareto AI_0.1.0_amd64.AppImage` |
-| Windows | NSIS | `Pareto AI_0.1.0_x64-setup.exe` |
-| Windows | MSI | `Pareto AI_0.1.0_x64_en-US.msi` |
-| macOS | dmg | `Pareto AI_0.1.0_universal.dmg` |
+| Linux | deb | `Pareto AI_0.2.0_amd64.deb` |
+| Linux | rpm | `Pareto AI-0.2.0-1.x86_64.rpm` |
+| Linux | AppImage | `Pareto AI_0.2.0_amd64.AppImage` |
+| Windows | NSIS | `Pareto AI_0.2.0_x64-setup.exe` |
+| Windows | MSI | `Pareto AI_0.2.0_x64_en-US.msi` |
+| macOS | dmg | `Pareto AI_0.2.0_universal.dmg` |
 | macOS | app | `Pareto AI.app` (CI also uploads `Pareto AI-macos-universal.app.zip`) |
 
 The deb installs `pareto-desktop` and `pareto-gateway` side by side in
