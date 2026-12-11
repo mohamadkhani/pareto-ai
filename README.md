@@ -10,6 +10,44 @@ resource use, and stability — not feature breadth.
 - Plan: [`PLAN.md`](PLAN.md).
 - Research log: [`docs/research/`](docs/research/README.md).
 
+## What it does for a small team
+
+Most gateways assume a platform team behind them. This one is built for the case
+where one or two people run models for everyone else, so the default is "works
+after one command" and every number the operators need is on screen.
+
+- **One endpoint for every client.** OpenAI-compatible
+  `/v1/chat/completions` plus Anthropic-compatible `/v1/messages`, so existing
+  SDKs, scripts and coding agents switch by pointing a base URL and a key at it.
+- **Cost and quality in the same table.** Benchmark sources are synced on a
+  schedule and attached to the models they match, so the Models page sorts and
+  filters by quality next to price — no spreadsheet, no second tool.
+- **One blended price instead of a row of rates.** Input, output, cached-input,
+  cache-write and reasoning rates fold into a single per-million figure for the
+  token mix you actually use; the component rates stay one click away, so the
+  number you compare is the number you pay.
+- **Routing that reads like a policy.** A combo filters the catalog by blended
+  price, minimum quality, context window and reasoning support, then picks a
+  winner from your weights, with fallbacks and a recorded reason for every
+  candidate that lost.
+- **Budgets that stop, not warn.** Per-user and per-key budgets and token caps
+  reserve before the request and settle after it, so one runaway client cannot
+  spend a month of budget in an afternoon.
+- **No stack to operate.** No compose file, no reverse proxy and no certbot: the
+  binary serves the API and the console from one port, keeps its state in
+  SQLite (WAL), and given a public domain obtains and renews its own TLS
+  certificate.
+- **Any provider, not only the known ones.** A provider is a base URL, a
+  credential and an optional connector: a small JSON mapping says where prices,
+  balance and health live, so a provider with its own response shape still lands
+  in the catalog with its prices and balance.
+- **Small enough to ignore.** Rust and SQLite/WAL: the single release binary is
+  10.4 MiB, an idle gateway holds about 27 MiB of RSS, and there is no JVM, no
+  sidecar container and no Redis process to run next to it.
+- **Runs where the team is.** Linux and Windows builds, including a desktop
+  shell that keeps the gateway in the system tray for machines that are not
+  servers.
+
 ## Workspace
 
 ```text
@@ -291,21 +329,21 @@ just build             # one binary: target/release/gateway
 just build-api         # api-only binary (no embedded UI)
 ```
 
-`just build` runs the Angular build first (pnpm) and embeds it in the binary,
-so production is a single artifact. The task runner is `just` (see
-`Justfile`); `just check` is the full quality gate and `just` lists every
-recipe. Size (release, `lto = "thin"`, `strip`; measured 2026-11-16 at
-`d864224`):
+`just build` runs the Angular build first (pnpm), embeds it in the binary and
+compresses the result with `upx`, so production is a single artifact.
+`just build-api` skips both the UI and the compression. The task runner is
+`just` (see `Justfile`); `just check` is the full quality gate and `just` lists
+every recipe. Size (release, `lto = "thin"`, `strip`; measured 2026-12-11 at
+`9c19eee`):
 
 | Build | Command | Size |
 | --- | --- | --- |
-| with UI embedded | `just build` | 18.85 MiB (19,765,096 B) |
-| api-only | `just build-api` | 18.15 MiB (19,033,768 B) |
+| with UI embedded, upx | `just build` | 10.39 MiB (10,896,004 B) |
+| api-only, no upx | `just build-api` | 27.55 MiB (28,891,112 B) |
 
-The embedded UI adds 714 KiB (731,328 B); ship the single binary unless a
-target really cannot spare it. Superseded: the earlier numbers here (7.1 MB /
-6.7 MB / −455 KB) were true 2026-11-16 at `2b57725` (M0.1), before the M1–M5
-dependencies grew the binary about 3x.
+The console is about 0.9 MB of static assets; `upx` is what makes the shipped
+single binary smaller on disk than the uncompressed api-only one. CI does not
+run `upx`, so the prebuilt tarballs below carry uncompressed binaries.
 
 Serving rules: hashed assets (`main-<hash>.js`) are served with
 `Cache-Control: immutable`, `index.html` with `no-store`, and any path without a
@@ -315,7 +353,7 @@ file extension falls back to `index.html` so Angular routes survive a reload.
 
 CI (`.github/workflows/ci.yml`, the `gateway` job) builds and uploads both
 server binaries for Linux and Windows. The version in the names comes from
-`crates/pareto-gateway/Cargo.toml`:
+`[workspace.package] version` in the root `Cargo.toml`:
 
 | Artifact | Contents |
 | --- | --- |
