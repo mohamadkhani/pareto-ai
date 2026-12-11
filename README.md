@@ -395,10 +395,10 @@ LMArena data under CC BY 4.0, dependency licenses) are in
 
 ## Status
 
-Milestones M0–M5 of [`PLAN.md`](PLAN.md) are implemented and committed (10
-commits, `520b60c`..`d864224`, as of 2026-11-16): auth and audit, provider
-catalog with encrypted credentials and OpenRouter sync, the streaming
-`/v1/chat/completions` data plane with budgets and usage accounting, and
-weighted/combo routing — each with its admin UI. The per-milestone status
-table with closing commits and the open follow-ups live in the
-[`PLAN.md` status table](PLAN.md#status).
+Milestones M0–M5 are implemented, and `v0.2.0` (2026-12-11) ships the work
+since `v0.1.3`: the `pareto-core`/`pareto-gateway` split, the
+Anthropic-compatible `/v1/messages`, model aliases, provider-reported cost and
+spend per serving credential. The per-stage table with closing commits lives in
+the [`PLAN.md` status table](PLAN.md#status); the upgrade actions this tag
+requires are in
+[`docs/release-notes/v0.2.0.md`](docs/release-notes/v0.2.0.md).

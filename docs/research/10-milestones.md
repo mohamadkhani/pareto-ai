@@ -168,3 +168,15 @@ against a live backend and has 81 tests).
   [09-environment.md](09-environment.md).
 - (2026-11-15, own build) fallback handler with `Path<String>` returns 500 on
   unmatched routes.
+
+## 2026-12-11 — v0.2.0
+
+The per-run table above stops at 2026-11-19. From then on the commit list and
+the decision log are the record, grouped per tag in
+[`release-notes/v0.2.0.md`](../release-notes/v0.2.0.md).
+
+The `v0.1.3..v0.2.0` window is 82 commits: the `pareto-core`/`pareto-gateway`
+split ([ADR 0008](../adr/0008-core-gateway-split.md)), the
+Anthropic-compatible inbound surface (D77), global and personal aliases
+(D78/D80), provider-reported cost (D79), spend per serving credential (D76),
+and the `5001` grant reset that an upgrade has to handle.

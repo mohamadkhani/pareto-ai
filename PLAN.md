@@ -7,7 +7,9 @@ with fallback, per-user budgets, and admin oversight.
 
 - Stack: Rust (axum) backend, Angular frontend, SQLite (WAL) storage.
 - Research and decisions: [`docs/research/`](docs/research/README.md).
-- Decisions D1–D27 are locked; see [docs/research/05-decisions.md](docs/research/05-decisions.md).
+- Decisions D1–D27 are locked; D28–D80 are appended as the work lands, and an
+  entry may amend an earlier one (the entry says which). See
+  [docs/research/05-decisions.md](docs/research/05-decisions.md).
 - Budget enforcement is **hard stop** (decided 2026-11-15).
 - Execution: agent writes, human reviews each milestone.
 
@@ -35,6 +37,13 @@ with fallback, per-user budgets, and admin oversight.
 | Automatic benchmark sync (D33) | **Done**: Arena + BenchLM live, BenchmarkList implemented (fetch blocked from this host) | 2026-11-17 |
 | SQLite performance (D36) | **Done**: WAL + `synchronous=NORMAL`, 22 → 17 statements, ~1.9k req/s at c1 | 2026-11-17 |
 | Live provider verification | **Done**: OpenRouter discovery/prices/chat (`:free`), SailResearch discovery/chat, budgets/caps; findings fixed | 2026-11-17 |
+| First tagged releases | **Done**: `v0.1.0`–`v0.1.3`; CI publishes the server binaries, desktop installers and AUR packages on a `v*` tag | 2026-11-18 |
+| Operations surface (D50–D54, D56) | **Done**: breaker panel and upstream error details, provider presets with balance units, automatic TLS, password recovery, indented Sass | 2026-11-19 – 11-21 |
+| Access and catalog rules (D59–D62, D73) | **Done**: keys inherit their owner's grants, a model-level kill switch, one visibility rule for `/v1/models`, the 200-message cap dropped for 32 MiB bodies | 2026-11-21 – 12-06 |
+| Logs and combos (D64–D72) | **Done**: real target per row, ULIDs, lazy decision JSON, live SSE, capability and price-class filters, per-provider OpenRouter routes, connector expressions | 2026-11-27 – 12-04 |
+| Engine split ([ADR 0008](docs/adr/0008-core-gateway-split.md)) | **Done**: `pareto-core` engine plus `pareto-gateway` host, migration ranges `0001`–`0032` / `1001`+ / `5001`+ | 2026-12-07 |
+| Inbound surface and cost (D76–D80) | **Done**: Anthropic-compatible `/v1/messages`, global and personal aliases, provider-reported cost, spend per serving credential | 2026-12-09 – 12-11 |
+| `v0.2.0` release | **Tagged**: upgrade actions in [docs/release-notes/v0.2.0.md](docs/release-notes/v0.2.0.md) | 2026-12-11 |
 
 Environment note: this project's tests run offline by design (fixtures and a
 scripted upstream). Local network conditions are dated notes in
