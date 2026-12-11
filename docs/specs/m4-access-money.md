@@ -51,9 +51,10 @@ reservations(id TEXT PK, request_id TEXT NOT NULL, user_id TEXT NOT NULL,
           CHECK (status IN ('open','settled','released')))
 
 usage_daily(day TEXT NOT NULL, user_id TEXT NOT NULL, offering_id TEXT NOT NULL,
+          credential_id TEXT NOT NULL DEFAULT '',
           input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
           requests INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0,
-          PRIMARY KEY (day, user_id, offering_id))
+          PRIMARY KEY (day, user_id, offering_id, credential_id))
 ```
 
 - `api_keys.key_hash` = SHA-256 of the key; `prefix` (e.g. `pk_live_ab12`) is
@@ -116,9 +117,10 @@ usage_daily(day TEXT NOT NULL, user_id TEXT NOT NULL, offering_id TEXT NOT NULL,
 - Credential balance (D8): displayed in the UI with its `balance_source` and
   age; **warn only** in v1 — no gating.
 - Reports: user self-service (`GET /api/usage/me`), admin aggregate
-  (`GET /api/usage?user&from&to&group_by=day|user|offering`), backed by
-  `usage_daily` rollups rebuilt idempotently from `usage_events`; request log
-  viewer stays metadata-only (D11).
+  (`GET /api/usage?user&from&to&group_by=day|user|offering|credential`), backed
+  by `usage_daily` rollups rebuilt idempotently from `usage_events`; request log
+  viewer stays metadata-only (D11). Offering rows carry the model and provider,
+  credential rows the credential label and provider (D76).
 
 ### User management (M4 additions)
 

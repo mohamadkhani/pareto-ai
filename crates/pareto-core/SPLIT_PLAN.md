@@ -332,9 +332,9 @@ them and the later migrations that change them.
 | `offerings` | 0003 | 0028 (table rebuild) |
 | `prices` | 0003 | 0012, 0015 (table rebuild) |
 | `price_sync_runs` | 0003 | — |
-| `usage_events` | 0004 | 0005, 0006, 0031 (+ index 0019) |
+| `usage_events` | 0004 | 0005, 0006, 0031, 1006 (+ index 0019) |
 | `request_logs` | 0004 | 0017, 0021 (+ indexes 0025) |
-| `usage_daily` | 0005 | 0006 |
+| `usage_daily` | 0005 | 0006, 1004, 1006 |
 | `combo_models` | 0007 | 0011, 0022, 0026, 0029, 0030 |
 | `combo_sticky_choices` | 0011 | — |
 | `benchmarks` | 0007 | 0009 |
@@ -351,8 +351,8 @@ them and the later migrations that change them.
 | `provider_events` | 0032 | — |
 
 `usage_daily` is engine-owned because it is a rollup of `usage_events` keyed by
-`(day, subject, offering)` with no gateway column. Liria may leave it unused;
-`request_logs` and `usage_events` are what its panel reads.
+`(day, subject, offering, credential)` with no gateway column. Liria may leave
+it unused; `request_logs` and `usage_events` are what its panel reads.
 
 ### 3.2 Gateway auth/admin tables (8)
 

@@ -25,9 +25,11 @@ import type {
   MyUsageReport,
 } from './usage.types';
 
-/** One rendered row: its group key plus the flattened counters. */
+/** One rendered row: stable key, primary label, optional secondary detail. */
 interface RowView {
   key: string;
+  label: string;
+  detail: string | null;
   totals: UsageCounters;
   /** Admin aggregate only; `null` on the self report. */
   reported: ReportedCostCounters | null;
@@ -38,35 +40,76 @@ type Scope = 'me' | 'all' | string;
 
 /** Turns a self-report's day rows into display rows. */
 function dayRows(report: MyUsageReport): RowView[] {
-  return report.days.map((day: UsageDay) => ({ key: day.day, totals: day, reported: null }));
+  return report.days.map((day: UsageDay) => ({
+    key: day.day,
+    label: day.day,
+    detail: null,
+    totals: day,
+    reported: null,
+  }));
 }
 
 /** Turns an aggregate's group rows into display rows for the active grouping. */
 function groupRows(report: UsageReport, groupBy: UsageGroupBy): RowView[] {
-  return report.groups.map((group: UsageGroup) => ({
-    key: groupKey(group, groupBy),
-    totals: group,
-    reported: {
-      reported_cost_usd: group.reported_cost_usd,
-      reported_cost_requests: group.reported_cost_requests,
-    },
-  }));
+  return report.groups.map((group: UsageGroup) => groupRow(group, groupBy));
 }
 
-function groupKey(group: UsageGroup, groupBy: UsageGroupBy): string {
-  // `''` (not null) is what the rollup stores for a deleted user or offering;
-  // treat it like null so the row never renders an empty label.
+function groupRow(group: UsageGroup, groupBy: UsageGroupBy): RowView {
+  const reported = {
+    reported_cost_usd: group.reported_cost_usd,
+    reported_cost_requests: group.reported_cost_requests,
+  };
+  // `''` (not null) is what the rollup stores for a deleted user, offering,
+  // or credential; the joined display names are null in that case.
   switch (groupBy) {
     case 'day':
-      return group.day || '—';
+      return {
+        key: group.day || '—',
+        label: group.day || '—',
+        detail: null,
+        totals: group,
+        reported,
+      };
     case 'user':
-      return group.email || group.user_id || '—';
-    case 'offering':
-      return group.offering_id || '—';
+      return {
+        key: group.email || group.user_id || '—',
+        label: group.email || group.user_id || '—',
+        detail: null,
+        totals: group,
+        reported,
+      };
+    case 'offering': {
+      const detail = [group.provider_name, group.route].filter(
+        (part): part is string => part !== null && part !== '',
+      );
+      return {
+        key: group.offering_id || '—',
+        label: group.model_canonical_name || group.offering_id || '—',
+        detail: detail.length === 0 ? null : detail.join(' · '),
+        totals: group,
+        reported,
+      };
+    }
+    case 'credential':
+      return {
+        key: group.credential_id || '—',
+        label: group.credential_name || group.credential_id || '—',
+        detail: group.provider_name || null,
+        totals: group,
+        reported,
+      };
   }
 }
 
-/** Usage reports: what was spent, by day, user, or offering. */
+/** Column header for each admin grouping. */
+const GROUP_HEADERS: Record<UsageGroupBy, string> = {
+  day: 'Day',
+  user: 'User',
+  offering: 'Offering',
+  credential: 'Credential',
+};
+
+/** Usage reports: what was spent, by day, user, offering, or credential. */
 @Component({
   selector: 'app-usage',
   imports: [
@@ -114,17 +157,12 @@ export class Usage {
     { id: 'day', label: 'Day' },
     { id: 'user', label: 'User' },
     { id: 'offering', label: 'Offering' },
+    { id: 'credential', label: 'Credential' },
   ];
 
   /** The row-label column header follows the active report. */
   protected readonly keyHeader = computed(() =>
-    this.scope() === 'me'
-      ? 'Day'
-      : this.groupBy() === 'user'
-        ? 'User'
-        : this.groupBy() === 'offering'
-          ? 'Offering'
-          : 'Day',
+    this.scope() === 'me' ? 'Day' : GROUP_HEADERS[this.groupBy()],
   );
 
   constructor() {

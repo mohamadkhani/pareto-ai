@@ -1,8 +1,9 @@
 //! Reports (M4): the `usage_daily` rollup and the read queries behind
 //! `GET /api/usage`, `GET /api/usage/me`, and `GET /api/logs`.
 //!
-//! `usage_daily` is keyed by (local day in `GATEWAY_TIMEZONE`, user, offering)
-//! and is maintained in two ways that are guaranteed to agree:
+//! `usage_daily` is keyed by (local day in `GATEWAY_TIMEZONE`, user, offering,
+//! serving credential) and is maintained in two ways that are guaranteed to
+//! agree:
 //!
 //! * **incrementally**, one UPSERT inside every settlement transaction (so a
 //!   report is never stale — the acceptance curl sequence reads the spend
@@ -14,8 +15,9 @@
 //!
 //! Both use the same attribution: the day key comes from the request's
 //! `started_at` (the period it started in — `occurred_at` for pre-M4 rows),
-//! and `COALESCE` keeps rows of deleted users/offering visible as `''`
-//! instead of silently dropping spend from the totals.
+//! the serving credential from settlement (D76), and `COALESCE` keeps rows of
+//! deleted users/offering/credentials visible as `''` instead of silently
+//! dropping spend from the totals.
 //!
 //! Counter semantics (migration 0006): `requests` counts every `usage_events`
 //! row — including pre-send refusals (402 budget, 429 token cap, 403 access),
@@ -67,9 +69,10 @@ pub struct UsageTotals {
 /// The admin aggregate's counters: the shared [`UsageTotals`] plus the
 /// provider-reported cost, which only `GET /api/usage` exposes. The
 /// self-service report keeps the plain [`UsageTotals`].
-#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, ToSchema, sqlx::FromRow)]
 pub struct AdminUsageTotals {
     #[serde(flatten)]
+    #[sqlx(flatten)]
     pub usage: UsageTotals,
     /// Sum of `reported_cost_usd` over the rows that reported one; `None` when
     /// none did, so an unknown total is never shown as `$0.00`.
@@ -79,7 +82,10 @@ pub struct AdminUsageTotals {
 }
 
 /// One `usage_daily` group as `GET /api/usage` returns it. Which key fields
-/// are set depends on `group_by` (`day`/`user`/`offering`).
+/// are set depends on `group_by` (`day`/`user`/`offering`/`credential`). The
+/// display names are joined from the catalog so the console never has to
+/// resolve ids itself: offering rows carry model and provider, credential
+/// rows carry the credential label and its provider.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct UsageGroup {
     pub day: Option<String>,
@@ -88,6 +94,18 @@ pub struct UsageGroup {
     /// account table (the gateway) fills it for a `user` grouping.
     pub email: Option<String>,
     pub offering_id: Option<String>,
+    /// Canonical model name of the offering (`offering` grouping).
+    pub model_id: Option<String>,
+    pub model_canonical_name: Option<String>,
+    /// Provider that owns the offering or credential.
+    pub provider_id: Option<String>,
+    pub provider_name: Option<String>,
+    /// OpenRouter route slug of the offering; `''` when not route-specific
+    /// (D71). Kept so two offerings of one model+provider stay distinct.
+    pub route: Option<String>,
+    /// Credential that served the requests (`credential` grouping).
+    pub credential_id: Option<String>,
+    pub credential_name: Option<String>,
     #[serde(flatten)]
     pub totals: AdminUsageTotals,
 }
@@ -121,6 +139,7 @@ pub enum GroupBy {
     Day,
     User,
     Offering,
+    Credential,
 }
 
 impl GroupBy {
@@ -130,6 +149,7 @@ impl GroupBy {
             "day" => Some(Self::Day),
             "user" => Some(Self::User),
             "offering" => Some(Self::Offering),
+            "credential" => Some(Self::Credential),
             _ => None,
         }
     }
@@ -144,6 +164,9 @@ pub struct UsageRow<'a> {
     pub user_id: &'a str,
     /// `''` when the offering was deleted.
     pub offering_id: &'a str,
+    /// `''` when the request had no serving credential (a pre-send refusal)
+    /// or the credential was deleted.
+    pub credential_id: &'a str,
     pub input_tokens: i64,
     pub output_tokens: i64,
     /// `None` when unpriced.
@@ -166,11 +189,11 @@ pub async fn record_usage(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO usage_daily \
-           (day, user_id, offering_id, input_tokens, output_tokens, requests, cost_usd, \
-            unpriced_requests, priced_requests, partial_requests, refused_requests, \
+           (day, user_id, offering_id, credential_id, input_tokens, output_tokens, requests, \
+            cost_usd, unpriced_requests, priced_requests, partial_requests, refused_requests, \
             reported_cost_usd, reported_cost_requests) \
-         VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?) \
-         ON CONFLICT (day, user_id, offering_id) DO UPDATE SET \
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (day, user_id, offering_id, credential_id) DO UPDATE SET \
            input_tokens = input_tokens + excluded.input_tokens, \
            output_tokens = output_tokens + excluded.output_tokens, \
            requests = requests + excluded.requests, \
@@ -185,6 +208,7 @@ pub async fn record_usage(
     .bind(row.day)
     .bind(row.user_id)
     .bind(row.offering_id)
+    .bind(row.credential_id)
     .bind(row.input_tokens)
     .bind(row.output_tokens)
     .bind(row.cost_usd.unwrap_or(0.0))
@@ -235,6 +259,7 @@ pub async fn rebuild_rollups(pool: &SqlitePool, tz: Tz) -> Result<RebuildStats, 
     struct Event {
         user_id: Option<String>,
         offering_id: Option<String>,
+        credential_id: Option<String>,
         occurred_at: String,
         started_at: Option<String>,
         input_tokens: Option<i64>,
@@ -266,14 +291,14 @@ pub async fn rebuild_rollups(pool: &SqlitePool, tz: Tz) -> Result<RebuildStats, 
         .execute(&mut *tx)
         .await?;
     let events = sqlx::query_as::<_, Event>(
-        "SELECT user_id, offering_id, occurred_at, started_at, input_tokens, output_tokens, \
-                cost_usd, reported_cost_usd, priced, refused \
+        "SELECT user_id, offering_id, credential_id, occurred_at, started_at, input_tokens, \
+                output_tokens, cost_usd, reported_cost_usd, priced, refused \
          FROM usage_events",
     )
     .fetch_all(&mut *tx)
     .await?;
 
-    let mut rollup: HashMap<(String, String, String), Agg> = HashMap::new();
+    let mut rollup: HashMap<(String, String, String, String), Agg> = HashMap::new();
     for event in &events {
         let stamp = event.started_at.as_deref().unwrap_or(&event.occurred_at);
         let day = DateTime::parse_from_rfc3339(stamp)
@@ -285,6 +310,7 @@ pub async fn rebuild_rollups(pool: &SqlitePool, tz: Tz) -> Result<RebuildStats, 
             day,
             event.user_id.clone().unwrap_or_default(),
             event.offering_id.clone().unwrap_or_default(),
+            event.credential_id.clone().unwrap_or_default(),
         );
         let agg = rollup.entry(key).or_default();
         agg.input_tokens += event.input_tokens.unwrap_or(0);
@@ -307,17 +333,18 @@ pub async fn rebuild_rollups(pool: &SqlitePool, tz: Tz) -> Result<RebuildStats, 
         }
     }
 
-    for ((day, user_id, offering_id), agg) in &rollup {
+    for ((day, user_id, offering_id, credential_id), agg) in &rollup {
         sqlx::query(
             "INSERT INTO usage_daily \
-               (day, user_id, offering_id, input_tokens, output_tokens, requests, cost_usd, \
-                unpriced_requests, priced_requests, partial_requests, refused_requests, \
+               (day, user_id, offering_id, credential_id, input_tokens, output_tokens, requests, \
+                cost_usd, unpriced_requests, priced_requests, partial_requests, refused_requests, \
                 reported_cost_usd, reported_cost_requests) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(day)
         .bind(user_id)
         .bind(offering_id)
+        .bind(credential_id)
         .bind(agg.input_tokens)
         .bind(agg.output_tokens)
         .bind(agg.requests)
@@ -417,7 +444,7 @@ fn admin_totals_of(
     reported_cost_sum: f64,
     reported_cost_requests: i64,
 ) -> AdminUsageTotals {
-    AdminUsageTotals {
+    normalize_admin_totals(AdminUsageTotals {
         usage: totals_of(
             requests,
             input_tokens,
@@ -428,9 +455,9 @@ fn admin_totals_of(
             partial_requests,
             refused_requests,
         ),
-        reported_cost_usd: (reported_cost_requests > 0).then_some(reported_cost_sum),
+        reported_cost_usd: Some(reported_cost_sum),
         reported_cost_requests,
-    }
+    })
 }
 
 fn sum_totals(totals: &[UsageTotals]) -> UsageTotals {
@@ -459,6 +486,70 @@ fn sum_admin_totals(totals: &[AdminUsageTotals]) -> AdminUsageTotals {
         usage: sum_totals(&base),
         reported_cost_usd: (reported_cost_requests > 0).then_some(reported_cost_usd),
         reported_cost_requests,
+    }
+}
+
+/// [`ADMIN_GROUP_COLUMNS`] with the names [`UsageTotals`] and
+/// [`AdminUsageTotals`] decode, for the joined catalog queries that need named
+/// columns.
+const ADMIN_GROUP_COLUMNS_ALIASED: &str = "SUM(requests) AS requests, \
+     SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, \
+     SUM(cost_usd) AS cost_usd, SUM(priced_requests) AS priced_requests, \
+     SUM(unpriced_requests) AS unpriced_requests, SUM(partial_requests) AS partial_requests, \
+     SUM(refused_requests) AS refused_requests, \
+     SUM(reported_cost_usd) AS reported_cost_usd, \
+     SUM(reported_cost_requests) AS reported_cost_requests";
+
+/// One offering group with the catalog names joined from `offerings`,
+/// `providers`, and `models`.
+#[derive(sqlx::FromRow)]
+struct OfferingGroupRow {
+    offering_id: String,
+    provider_id: Option<String>,
+    provider_name: Option<String>,
+    model_id: Option<String>,
+    model_canonical_name: Option<String>,
+    route: Option<String>,
+    #[sqlx(flatten)]
+    totals: AdminUsageTotals,
+}
+
+/// One credential group with the credential label and its provider's name.
+#[derive(sqlx::FromRow)]
+struct CredentialGroupRow {
+    credential_id: String,
+    credential_name: Option<String>,
+    provider_id: Option<String>,
+    provider_name: Option<String>,
+    #[sqlx(flatten)]
+    totals: AdminUsageTotals,
+}
+
+/// A decoded [`AdminUsageTotals`] uses the same `None`-when-nobody-reported
+/// rule as [`admin_totals_of`]: `SUM` over the NOT NULL rollup column is
+/// `0.0`, so the denominator alone decides whether the sum is known.
+fn normalize_admin_totals(mut totals: AdminUsageTotals) -> AdminUsageTotals {
+    if totals.reported_cost_requests == 0 {
+        totals.reported_cost_usd = None;
+    }
+    totals
+}
+
+/// A group with no key fields: each arm sets only the ones its grouping uses.
+fn blank_group(totals: AdminUsageTotals) -> UsageGroup {
+    UsageGroup {
+        day: None,
+        user_id: None,
+        email: None,
+        offering_id: None,
+        model_id: None,
+        model_canonical_name: None,
+        provider_id: None,
+        provider_name: None,
+        route: None,
+        credential_id: None,
+        credential_name: None,
+        totals,
     }
 }
 
@@ -502,9 +593,9 @@ pub async fn usage_for_user(
     Ok(MyUsageReport { totals, days })
 }
 
-/// The admin aggregate, grouped by day, user, or offering (optionally
-/// narrowed to one user). `from`/`to` are inclusive `YYYY-MM-DD` day keys.
-/// Failure mode: [`sqlx::Error`].
+/// The admin aggregate, grouped by day, user, offering, or credential
+/// (optionally narrowed to one user). `from`/`to` are inclusive `YYYY-MM-DD`
+/// day keys. Failure mode: [`sqlx::Error`].
 pub async fn usage_admin(
     pool: &SqlitePool,
     user_id: Option<&str>,
@@ -541,10 +632,7 @@ pub async fn usage_admin(
                         reported_count,
                     )| UsageGroup {
                         day: Some(day.clone()),
-                        user_id: None,
-                        email: None,
-                        offering_id: None,
-                        totals: admin_totals_of(
+                        ..blank_group(admin_totals_of(
                             *requests,
                             *input,
                             *output,
@@ -555,7 +643,7 @@ pub async fn usage_admin(
                             *refused,
                             *reported,
                             *reported_count,
-                        ),
+                        ))
                     },
                 )
                 .collect()
@@ -591,11 +679,8 @@ pub async fn usage_admin(
                         reported,
                         reported_count,
                     )| UsageGroup {
-                        day: None,
                         user_id: Some(id.clone()),
-                        email: None,
-                        offering_id: None,
-                        totals: admin_totals_of(
+                        ..blank_group(admin_totals_of(
                             *requests,
                             *input,
                             *output,
@@ -606,56 +691,75 @@ pub async fn usage_admin(
                             *refused,
                             *reported,
                             *reported_count,
-                        ),
+                        ))
                     },
                 )
                 .collect()
         }
         GroupBy::Offering => {
-            let rows: Vec<AdminGroupRow> = sqlx::query_as(&format!(
-                "SELECT offering_id, {ADMIN_GROUP_COLUMNS} FROM usage_daily \
-                     WHERE (?1 IS NULL OR user_id = ?1) \
-                       AND (?2 IS NULL OR day >= ?2) AND (?3 IS NULL OR day <= ?3) \
-                     GROUP BY offering_id ORDER BY offering_id"
+            // Join the catalog so the console can render "model · provider"
+            // instead of an offering id (D76). A deleted offering does not
+            // join and keeps its `''` id with no names, exactly like the
+            // rollup keeps its spend visible.
+            let rows: Vec<OfferingGroupRow> = sqlx::query_as(&format!(
+                "SELECT d.offering_id, o.provider_id, p.name AS provider_name, \
+                        o.model_id, m.canonical_name AS model_canonical_name, o.route, \
+                        {ADMIN_GROUP_COLUMNS_ALIASED} \
+                 FROM usage_daily d \
+                 LEFT JOIN offerings o ON o.id = d.offering_id \
+                 LEFT JOIN providers p ON p.id = o.provider_id \
+                 LEFT JOIN models m ON m.id = o.model_id \
+                 WHERE (?1 IS NULL OR d.user_id = ?1) \
+                   AND (?2 IS NULL OR d.day >= ?2) AND (?3 IS NULL OR d.day <= ?3) \
+                 GROUP BY d.offering_id, o.provider_id, p.name, o.model_id, \
+                          m.canonical_name, o.route \
+                 ORDER BY m.canonical_name, p.name, o.route, d.offering_id"
             ))
             .bind(user_id)
             .bind(from)
             .bind(to)
             .fetch_all(pool)
             .await?;
-            rows.iter()
-                .map(
-                    |(
-                        offering_id,
-                        requests,
-                        input,
-                        output,
-                        cost,
-                        priced,
-                        unpriced,
-                        partial,
-                        refused,
-                        reported,
-                        reported_count,
-                    )| UsageGroup {
-                        day: None,
-                        user_id: None,
-                        email: None,
-                        offering_id: Some(offering_id.clone()),
-                        totals: admin_totals_of(
-                            *requests,
-                            *input,
-                            *output,
-                            *cost,
-                            *priced,
-                            *unpriced,
-                            *partial,
-                            *refused,
-                            *reported,
-                            *reported_count,
-                        ),
-                    },
-                )
+            rows.into_iter()
+                .map(|row| UsageGroup {
+                    offering_id: Some(row.offering_id),
+                    provider_id: row.provider_id,
+                    provider_name: row.provider_name,
+                    model_id: row.model_id,
+                    model_canonical_name: row.model_canonical_name,
+                    route: row.route,
+                    ..blank_group(normalize_admin_totals(row.totals))
+                })
+                .collect()
+        }
+        GroupBy::Credential => {
+            // The credential grouping lives in the rollup key, not in a join
+            // on `request_logs`: every settled request carries the credential
+            // that served it, and a pre-send refusal keeps the `''` bucket.
+            let rows: Vec<CredentialGroupRow> = sqlx::query_as(&format!(
+                "SELECT d.credential_id, c.label AS credential_name, c.provider_id, \
+                        p.name AS provider_name, {ADMIN_GROUP_COLUMNS_ALIASED} \
+                 FROM usage_daily d \
+                 LEFT JOIN provider_credentials c ON c.id = d.credential_id \
+                 LEFT JOIN providers p ON p.id = c.provider_id \
+                 WHERE (?1 IS NULL OR d.user_id = ?1) \
+                   AND (?2 IS NULL OR d.day >= ?2) AND (?3 IS NULL OR d.day <= ?3) \
+                 GROUP BY d.credential_id, c.label, c.provider_id, p.name \
+                 ORDER BY c.label, d.credential_id"
+            ))
+            .bind(user_id)
+            .bind(from)
+            .bind(to)
+            .fetch_all(pool)
+            .await?;
+            rows.into_iter()
+                .map(|row| UsageGroup {
+                    credential_id: Some(row.credential_id),
+                    credential_name: row.credential_name,
+                    provider_id: row.provider_id,
+                    provider_name: row.provider_name,
+                    ..blank_group(normalize_admin_totals(row.totals))
+                })
                 .collect()
         }
     };
@@ -1369,6 +1473,28 @@ mod tests {
         offering_id
     }
 
+    /// Creates one credential under the offering's provider and returns its id.
+    async fn seed_credential(pool: &SqlitePool, offering_id: &str, label: &str) -> String {
+        let provider_id: String =
+            sqlx::query_scalar("SELECT provider_id FROM offerings WHERE id = ?")
+                .bind(offering_id)
+                .fetch_one(pool)
+                .await
+                .expect("offering provider");
+        let id = crate::ulid::new_id();
+        sqlx::query(
+            "INSERT INTO provider_credentials (id, provider_id, label, secret_cipher) \
+             VALUES (?, ?, ?, 'x')",
+        )
+        .bind(&id)
+        .bind(&provider_id)
+        .bind(label)
+        .execute(pool)
+        .await
+        .expect("insert credential");
+        id
+    }
+
     /// Inserts one `usage_events` row the way settlement would.
     #[allow(clippy::too_many_arguments)]
     async fn seed_event(
@@ -1400,6 +1526,35 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert event");
+    }
+
+    /// Inserts one `usage_events` row with the credential that served it (D76).
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_credited_event(
+        pool: &SqlitePool,
+        request_id: &str,
+        user_id: &str,
+        offering_id: &str,
+        credential_id: &str,
+        started_at: &str,
+        cost: f64,
+    ) {
+        sqlx::query(
+            "INSERT INTO usage_events \
+               (request_id, user_id, offering_id, credential_id, model_id, input_tokens, \
+                output_tokens, tokens_estimated, cost_usd, priced, started_at, occurred_at) \
+             VALUES (?, ?, ?, ?, NULL, 10, 5, 0, ?, 1, ?, ?)",
+        )
+        .bind(request_id)
+        .bind(user_id)
+        .bind(offering_id)
+        .bind(credential_id)
+        .bind(cost)
+        .bind(started_at)
+        .bind(started_at)
+        .execute(pool)
+        .await
+        .expect("insert credited event");
     }
 
     /// Inserts one `usage_events` row the way settlement books a pre-send
@@ -1473,7 +1628,10 @@ mod tests {
 
         let first = rebuild_rollups(&pool, Tz::UTC).await.expect("rebuild");
         assert_eq!(first.events, 3);
-        assert_eq!(first.rows, 2, "two (day, user, offering) buckets");
+        assert_eq!(
+            first.rows, 2,
+            "two (day, user, offering, credential) buckets"
+        );
 
         let rows: Vec<RollupRow> = sqlx::query_as(
             "SELECT day, user_id, offering_id, input_tokens, output_tokens, requests, \
@@ -1632,6 +1790,115 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// D76: the offering grouping names its model and provider, and the
+    /// credential grouping splits one offering's spend by the credential that
+    /// served each request.
+    #[tokio::test]
+    async fn report_groups_name_the_offering_and_the_serving_credential() {
+        let (dir, pool) = pool().await;
+        let user = seed_user(&pool).await;
+        let off = seed_offering(&pool, "gpt").await;
+        let primary = seed_credential(&pool, &off, "primary").await;
+        let backup = seed_credential(&pool, &off, "backup").await;
+        seed_credited_event(
+            &pool,
+            "c1",
+            &user,
+            &off,
+            &primary,
+            "2026-11-16T10:00:00.000Z",
+            0.25,
+        )
+        .await;
+        seed_credited_event(
+            &pool,
+            "c2",
+            &user,
+            &off,
+            &backup,
+            "2026-11-16T10:00:01.000Z",
+            0.10,
+        )
+        .await;
+        // A pre-send refusal never picked a credential and must stay visible
+        // in the empty bucket instead of being dropped.
+        seed_refusal(
+            &pool,
+            "c3",
+            Some(&user),
+            Some(&off),
+            "2026-11-16T10:00:02.000Z",
+        )
+        .await;
+        rebuild_rollups(&pool, Tz::UTC).await.expect("rebuild");
+
+        let by_offering = usage_admin(&pool, None, None, None, GroupBy::Offering)
+            .await
+            .expect("offering report");
+        assert_eq!(by_offering.groups.len(), 1);
+        let group = &by_offering.groups[0];
+        assert_eq!(group.offering_id.as_deref(), Some(off.as_str()));
+        assert_eq!(group.model_canonical_name.as_deref(), Some("gpt-model"));
+        assert_eq!(group.provider_name.as_deref(), Some("gpt-provider"));
+        assert_eq!(
+            group.route.as_deref(),
+            Some(""),
+            "a non-route offering keeps its empty route, not NULL"
+        );
+        assert_eq!(group.totals.usage.requests, 3);
+
+        let by_credential = usage_admin(&pool, None, None, None, GroupBy::Credential)
+            .await
+            .expect("credential report");
+        assert_eq!(by_credential.groups.len(), 3);
+        assert_eq!(by_credential.totals.usage.requests, 3);
+        assert!((by_credential.totals.usage.cost_usd - 0.35).abs() < 1e-9);
+        let rows: Vec<(String, String, f64)> = by_credential
+            .groups
+            .iter()
+            .map(|group| {
+                (
+                    group.credential_name.clone().unwrap_or_default(),
+                    group.provider_name.clone().unwrap_or_default(),
+                    group.totals.usage.cost_usd,
+                )
+            })
+            .collect();
+        assert!(rows.contains(&("primary".to_string(), "gpt-provider".to_string(), 0.25)));
+        assert!(rows.contains(&("backup".to_string(), "gpt-provider".to_string(), 0.10)));
+        let refused = by_credential
+            .groups
+            .iter()
+            .find(|group| group.credential_id.as_deref() == Some(""))
+            .expect("the empty credential bucket");
+        assert_eq!(refused.credential_name, None);
+        assert_eq!(refused.totals.usage.refused_requests, 1);
+        assert!((refused.totals.usage.cost_usd - 0.0).abs() < 1e-9);
+
+        // A deleted credential keeps its spend in the `''` bucket instead of
+        // dropping it from the totals.
+        sqlx::query("DELETE FROM provider_credentials WHERE id = ?")
+            .bind(&backup)
+            .execute(&pool)
+            .await
+            .expect("delete credential");
+        // The next rebuild re-derives the rollup from the ledger, where the
+        // deleted credential's FK already turned the id into NULL.
+        rebuild_rollups(&pool, Tz::UTC).await.expect("rebuild");
+        let orphaned = usage_admin(&pool, None, None, None, GroupBy::Credential)
+            .await
+            .expect("credential report");
+        assert_eq!(orphaned.totals.usage.requests, 3);
+        let orphaned_empty = orphaned
+            .groups
+            .iter()
+            .find(|group| group.credential_id.as_deref() == Some(""))
+            .expect("the empty credential bucket");
+        assert_eq!(orphaned_empty.totals.usage.requests, 2);
+        assert_eq!(orphaned_empty.totals.usage.refused_requests, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[tokio::test]
     async fn incremental_updates_match_a_full_rebuild() {
         let (dir, pool) = pool().await;
@@ -1662,6 +1929,7 @@ mod tests {
                     day: "2026-11-16",
                     user_id: &user,
                     offering_id: &off_a,
+                    credential_id: "",
                     input_tokens: 10,
                     output_tokens: 5,
                     cost_usd: cost,
@@ -1851,6 +2119,7 @@ mod tests {
                     day: "2026-11-16",
                     user_id: &user,
                     offering_id: &off,
+                    credential_id: "",
                     input_tokens: 10,
                     output_tokens: 5,
                     cost_usd: cost,
@@ -1955,6 +2224,7 @@ mod tests {
                 day: "2026-11-16",
                 user_id: &user,
                 offering_id: &off,
+                credential_id: "",
                 input_tokens: 10,
                 output_tokens: 5,
                 cost_usd: Some(0.25),
@@ -1966,6 +2236,7 @@ mod tests {
                 day: "2026-11-16",
                 user_id: &user,
                 offering_id: &off,
+                credential_id: "",
                 input_tokens: 0,
                 output_tokens: 0,
                 cost_usd: Some(0.0),
@@ -2025,6 +2296,7 @@ mod tests {
                     day: "2026-11-16",
                     user_id: &user,
                     offering_id: &off,
+                    credential_id: "",
                     input_tokens: 10,
                     output_tokens: 5,
                     cost_usd: cost,

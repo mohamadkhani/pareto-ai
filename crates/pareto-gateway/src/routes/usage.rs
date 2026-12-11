@@ -1,7 +1,8 @@
 //! Usage reports and the request-log viewer (M4).
 //!
 //! `GET /api/usage/me` is self-service; `GET /api/usage` aggregates for
-//! admins (`group_by=day|user|offering`); both read the `usage_daily` rollup,
+//! admins (`group_by=day|user|offering|credential`); both read the `usage_daily`
+//! rollup,
 //! which settlement keeps current and the job/command rebuild from
 //! `usage_events`. `GET /api/logs` is the admin request-log viewer: metadata
 //! only (decision D11), paginated with monotonic ULID `before_request_id` and
@@ -44,7 +45,7 @@ pub struct AdminUsageQuery {
     pub user: Option<String>,
     pub from: Option<String>,
     pub to: Option<String>,
-    /// `day`, `user`, or `offering`. Defaults to `day`.
+    /// `day`, `user`, `offering`, or `credential`. Defaults to `day`.
     pub group_by: Option<String>,
 }
 
@@ -145,8 +146,8 @@ pub async fn usage_me(
     Ok(Json(report))
 }
 
-/// Aggregated usage across accounts, grouped by day, user, or offering.
-/// Admin only.
+/// Aggregated usage across accounts, grouped by day, user, offering, or
+/// credential. Admin only.
 #[utoipa::path(
     get,
     path = "/api/usage",
@@ -155,7 +156,7 @@ pub async fn usage_me(
         ("user" = Option<String>, Query, description = "narrow to one user id"),
         ("from" = Option<String>, Query, description = "inclusive start day (YYYY-MM-DD)"),
         ("to" = Option<String>, Query, description = "inclusive end day (YYYY-MM-DD)"),
-        ("group_by" = Option<String>, Query, description = "day, user, or offering (default day)")
+        ("group_by" = Option<String>, Query, description = "day, user, offering, or credential (default day)")
     ),
     responses(
         (status = 200, description = "the aggregate report", body = UsageReport),
@@ -178,7 +179,7 @@ pub async fn usage_admin(
     let group_by = match query.group_by.as_deref() {
         None => GroupBy::Day,
         Some(raw) => GroupBy::parse(raw).ok_or_else(|| {
-            ApiError::bad_request("group_by must be `day`, `user`, or `offering`")
+            ApiError::bad_request("group_by must be `day`, `user`, `offering`, or `credential`")
                 .with_request_id(rid.clone())
         })?,
     };
@@ -642,6 +643,28 @@ mod tests {
         );
         assert_eq!(ranged.body["totals"]["reported_cost_requests"], 0);
 
+        // The credential grouping is accepted; rows seeded before D76 carry
+        // the empty credential bucket instead of disappearing.
+        let by_credential = send(
+            router.clone(),
+            api_request(
+                Method::GET,
+                "/api/usage?group_by=credential",
+                None,
+                Some(&admin_cookie),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(
+            by_credential.status,
+            StatusCode::OK,
+            "{}",
+            by_credential.body
+        );
+        assert_eq!(by_credential.body["totals"]["requests"], 3);
+        assert_eq!(by_credential.body["groups"][0]["credential_id"], "");
+
         // RBAC: the plain user may not aggregate, read logs, or pass bad
         // query parameters.
         for uri in [
@@ -692,6 +715,106 @@ mod tests {
             logs.body
         );
         let _ = admin_id;
+    }
+
+    #[tokio::test]
+    async fn usage_groups_join_catalog_names_for_offering_and_credential() {
+        let app = TestApp::new().await;
+        let admin_id = app
+            .create_user("admin@example.com", Role::Admin, true)
+            .await;
+        let router = app.router();
+        let (admin_cookie, _) = test_support::login(&router, "admin@example.com").await;
+        let day = "2026-11-16T10:00:00.000Z";
+
+        for sql in [
+            "INSERT INTO providers (id, name, base_url) \
+             VALUES ('p1', 'OpenRouter', 'https://openrouter.ai/api/v1')",
+            "INSERT INTO models (id, canonical_name) VALUES ('m1', 'openai/gpt-5')",
+            "INSERT INTO offerings \
+               (id, provider_id, model_id, upstream_model_id, route) \
+             VALUES ('off1', 'p1', 'm1', 'openai/gpt-5', 'azure')",
+            "INSERT INTO provider_credentials (id, provider_id, label, secret_cipher) \
+             VALUES ('c1', 'p1', 'primary', 'x')",
+            "INSERT INTO provider_credentials (id, provider_id, label, secret_cipher) \
+             VALUES ('c2', 'p1', 'backup', 'x')",
+        ] {
+            sqlx::query(sql)
+                .execute(&app.state.pool)
+                .await
+                .expect("catalog row");
+        }
+        for (request_id, credential_id, cost) in
+            [("name-1", "c1", 0.30_f64), ("name-2", "c2", 0.05_f64)]
+        {
+            sqlx::query(
+                "INSERT INTO usage_events \
+                   (request_id, user_id, offering_id, model_id, credential_id, input_tokens, \
+                    output_tokens, tokens_estimated, cost_usd, priced, started_at, occurred_at) \
+                 VALUES (?, ?, 'off1', 'm1', ?, 10, 5, 0, ?, 1, ?, ?)",
+            )
+            .bind(request_id)
+            .bind(&admin_id)
+            .bind(credential_id)
+            .bind(cost)
+            .bind(day)
+            .bind(day)
+            .execute(&app.state.pool)
+            .await
+            .expect("usage event");
+        }
+        pareto_core::reports::rebuild_rollups(&app.state.pool, app.state.config.tz)
+            .await
+            .expect("rebuild");
+
+        let by_offering = send(
+            router.clone(),
+            api_request(
+                Method::GET,
+                "/api/usage?group_by=offering",
+                None,
+                Some(&admin_cookie),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(by_offering.status, StatusCode::OK, "{}", by_offering.body);
+        assert_eq!(
+            by_offering.body["groups"][0]["model_canonical_name"],
+            "openai/gpt-5"
+        );
+        assert_eq!(by_offering.body["groups"][0]["provider_name"], "OpenRouter");
+        assert_eq!(by_offering.body["groups"][0]["route"], "azure");
+
+        let by_credential = send(
+            router.clone(),
+            api_request(
+                Method::GET,
+                "/api/usage?group_by=credential",
+                None,
+                Some(&admin_cookie),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(
+            by_credential.status,
+            StatusCode::OK,
+            "{}",
+            by_credential.body
+        );
+        let groups = by_credential.body["groups"].as_array().expect("groups");
+        assert_eq!(groups.len(), 2);
+        assert!(
+            groups
+                .iter()
+                .all(|group| group["provider_name"].as_str() == Some("OpenRouter"))
+        );
+        let names: Vec<&str> = groups
+            .iter()
+            .filter_map(|group| group["credential_name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["backup", "primary"]);
     }
 
     #[tokio::test]

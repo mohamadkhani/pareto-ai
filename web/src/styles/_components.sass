@@ -18,6 +18,17 @@
   color: var(--text-muted)
   font-size: var(--text-body)
 /*
+ * Two-line table cell: a primary value with a muted secondary identity below
+ * it. Used by the usage report to show an offering's model over its
+ * provider/route and a credential's label over its provider.
+ */
+.cell-primary
+  display: block
+.cell-secondary
+  display: block
+  color: var(--text-muted)
+  font-size: var(--text-small)
+/*
  * Plain surface for the "Forbidden" state on admin pages.
  */
 .card

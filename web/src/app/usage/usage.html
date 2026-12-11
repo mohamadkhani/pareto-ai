@@ -136,7 +136,10 @@
               @for (row of rows(); track row.key) {
                 <tr>
                   <td>
-                    <code>{{ row.key }}</code>
+                    <code class="cell-primary">{{ row.label }}</code>
+                    @if (row.detail !== null) {
+                      <span class="cell-secondary">{{ row.detail }}</span>
+                    }
                   </td>
                   <td>{{ row.totals.requests }}</td>
                   <td>{{ formatTokens(row.totals.input_tokens) }}</td>

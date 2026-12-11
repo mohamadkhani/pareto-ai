@@ -294,6 +294,9 @@ struct UsageRow {
     user_id: Option<String>,
     offering_id: Option<String>,
     model_id: Option<String>,
+    /// The credential that served the request, also written to the ledger
+    /// (D76) so usage can be reported per credential.
+    credential_id: Option<String>,
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
     cache_read_tokens: Option<i64>,
@@ -329,9 +332,10 @@ struct LogRow {
 
 async fn usage_rows(app: &TestApp) -> Vec<UsageRow> {
     sqlx::query_as::<_, UsageRow>(
-        "SELECT request_id, user_id, offering_id, model_id, input_tokens, output_tokens, \
-             cache_read_tokens, cache_write_tokens, reasoning_tokens, tokens_estimated, \
-             cost_usd, reported_cost_usd, priced, latency_ms, ttft_ms, status, error_class \
+        "SELECT request_id, user_id, offering_id, model_id, credential_id, input_tokens, \
+             output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, \
+             tokens_estimated, cost_usd, reported_cost_usd, priced, latency_ms, ttft_ms, \
+             status, error_class \
              FROM usage_events ORDER BY id",
     )
     .fetch_all(&app.state.pool)
@@ -1384,6 +1388,11 @@ async fn upstream_500_fails_over_to_the_next_candidate() {
     // The durable credential belongs to the offering that served (the
     // second attempt), and a request that succeeded carries no origin error.
     assert_eq!(log.credential_id.as_deref(), Some(cred2.as_str()));
+    assert_eq!(
+        rows[0].credential_id.as_deref(),
+        Some(cred2.as_str()),
+        "the ledger attributes usage to the serving credential (D76)"
+    );
     assert!(log.upstream_status.is_none());
     assert!(log.provider_error_code.is_none());
     let decision = decision_of(log);

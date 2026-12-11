@@ -4633,17 +4633,18 @@ pub async fn settle(
 
     let usage_result = sqlx::query(
         "INSERT INTO usage_events \
-         (request_id, user_id, api_key_id, offering_id, model_id, input_tokens, output_tokens, \
-          cache_read_tokens, cache_write_tokens, reasoning_tokens, tokens_estimated, \
-          request_fee_usd, reported_cost_usd, cost_usd, priced, refused, started_at, latency_ms, \
-          ttft_ms, status, error_class, occurred_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         (request_id, user_id, api_key_id, offering_id, model_id, credential_id, \
+          input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, \
+          tokens_estimated, request_fee_usd, reported_cost_usd, cost_usd, priced, refused, \
+          started_at, latency_ms, ttft_ms, status, error_class, occurred_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&settlement.meta.request_id)
     .bind(&settlement.meta.subject_id)
     .bind(&api_key_id)
     .bind(&settlement.offering_id)
     .bind(&settlement.model_id)
+    .bind(&served_credential_id)
     .bind(usage.as_ref().and_then(|usage| usage.input_tokens))
     .bind(usage.as_ref().and_then(|usage| usage.output_tokens))
     .bind(usage.as_ref().and_then(|usage| usage.cache_read_tokens))
@@ -4727,6 +4728,7 @@ pub async fn settle(
             day: &day,
             user_id: &settlement.meta.subject_id,
             offering_id: settlement.offering_id.as_deref().unwrap_or(""),
+            credential_id: served_credential_id.as_deref().unwrap_or(""),
             input_tokens: usage
                 .as_ref()
                 .and_then(|usage| usage.input_tokens)
