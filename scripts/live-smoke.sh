@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
 # Live smoke test against real providers.
 #
-# This host cannot reach openrouter.ai or api.sailresearch.com (blocked
-# network), so this script is meant to be run from a machine that can.
+# This host cannot reach openrouter.ai (blocked network), so this script
+# is meant to be run from a machine that can.
 #
-#   OPENROUTER_API_KEY=... SAIL_API_KEY=... scripts/live-smoke.sh
+#   OPENROUTER_API_KEY=... scripts/live-smoke.sh
 #
 # Optional: GATEWAY_URL (default http://127.0.0.1:8081),
 #           ADMIN_EMAIL (default admin@example.com),
 #           ADMIN_PASSWORD (required from env or prompt),
 #           OPENROUTER_BASE (default https://openrouter.ai/api/v1),
-#           SAIL_BASE (default https://api.sailresearch.com/v1),
-#           SAIL_MODEL (a model id; discovery prints candidates).
+#           OR_MODEL (a model id; discovery prints candidates).
 #
 # The keys are read from the environment only; nothing is written to disk.
 set -euo pipefail
@@ -20,7 +19,6 @@ GATEWAY_URL="${GATEWAY_URL:-http://127.0.0.1:8081}"
 ADMIN_EMAIL="${ADMIN_EMAIL:-admin@example.com}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
 OPENROUTER_BASE="${OPENROUTER_BASE:-https://openrouter.ai/api/v1}"
-SAIL_BASE="${SAIL_BASE:-https://api.sailresearch.com/v1}"
 
 die() { echo "error: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || die "missing dependency: $1"; }
@@ -29,7 +27,6 @@ need jq
 
 [[ -n "${ADMIN_PASSWORD}" ]] || die "set ADMIN_PASSWORD"
 [[ -n "${OPENROUTER_API_KEY:-}" ]] || die "set OPENROUTER_API_KEY"
-[[ -n "${SAIL_API_KEY:-}" ]] || die "set SAIL_API_KEY"
 
 jar="$(mktemp)"
 trap 'rm -f "$jar"' EXIT
@@ -94,7 +91,6 @@ check_provider() { # name base key
 }
 
 read -r OR_PID OR_CID < <(check_provider openrouter "$OPENROUTER_BASE" "$OPENROUTER_API_KEY")
-read -r SAIL_PID SAIL_CID < <(check_provider sailresearch "$SAIL_BASE" "$SAIL_API_KEY")
 
 step "pick models"
 model_of() { # provider_id
@@ -102,12 +98,9 @@ model_of() { # provider_id
     | jq -r '.rows[] | select(.enabled==true) | .canonical_name' | head -3
 }
 echo "openrouter candidates:"; model_of "$OR_PID" | sed 's/^/  - /'
-echo "sailresearch candidates:"; model_of "$SAIL_PID" | sed 's/^/  - /'
 
 OR_MODEL="${OR_MODEL:-$(model_of "$OR_PID" | head -1)}"
-SAIL_MODEL="${SAIL_MODEL:-$(model_of "$SAIL_PID" | head -1)}"
 [[ -n "$OR_MODEL" ]] || die "no openrouter model discovered"
-[[ -n "$SAIL_MODEL" ]] || die "no sailresearch model discovered (set SAIL_MODEL)"
 
 chat() { # provider-id model stream(1|0)
   local pid="$1" model="$2" stream="$3" body
@@ -125,8 +118,8 @@ chat() { # provider-id model stream(1|0)
 
 step "chat: $OR_MODEL (non-streaming)"
 chat "$OR_PID" "$OR_MODEL" 0
-step "chat: $SAIL_MODEL (streaming)"
-chat "$SAIL_PID" "$SAIL_MODEL" 1
+step "chat: $OR_MODEL (streaming)"
+chat "$OR_PID" "$OR_MODEL" 1
 
 step "usage rows (last 5)"
 curl -sf -b "$jar" "$GATEWAY_URL/api/logs?limit=5" \

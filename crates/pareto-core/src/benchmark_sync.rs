@@ -1836,7 +1836,7 @@ mod tests {
 
     #[test]
     fn live_shaped_ids_and_benchmark_names_match_the_same_models() {
-        // Catalog shapes observed live (OpenRouter ids + SailResearch/Sail
+        // Catalog shapes observed live (OpenRouter ids + another upstream
         // canonical names) against the benchmark names Arena/BenchLM publish.
         #[derive(serde::Deserialize)]
         struct Shapes {
@@ -1921,7 +1921,7 @@ mod tests {
         let index = ModelIndex::new(vec![
             (
                 "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
-                "sail".to_string(),
+                "alt".to_string(),
             ),
             (
                 "deepseek/deepseek-v4.1-flash".to_string(),
@@ -1944,14 +1944,14 @@ mod tests {
         assert_eq!(counts.skipped_unknown, 1);
         assert_eq!(counts.ambiguous, 0);
         let ids: Vec<&str> = picked.iter().map(|(id, _)| id.as_str()).collect();
-        assert_eq!(ids, ["gpt", "openrouter", "sail"]);
+        assert_eq!(ids, ["alt", "gpt", "openrouter"]);
         assert!(picked.iter().all(|(_, entry)| entry.score != 60.0));
 
         // A hint written as one provider's full id reaches the other
         // provider of the same model too.
         assert_eq!(
             index.lookup("deepseek/deepseek-v4.1-flash"),
-            matched(&["openrouter", "sail"])
+            matched(&["alt", "openrouter"])
         );
     }
 
@@ -2622,7 +2622,7 @@ mod tests {
     async fn one_benchmark_row_attaches_to_every_model_of_its_identity() {
         let app = TestApp::new().await;
         let uid = admin(&app).await;
-        let sail = seed_model(&app, &uid, "deepseek-ai/DeepSeek-V4.1-Flash-1017").await;
+        let alt = seed_model(&app, &uid, "deepseek-ai/DeepSeek-V4.1-Flash-1017").await;
         let openrouter = seed_model(&app, &uid, "deepseek/deepseek-v4.1-flash").await;
         let fetcher = FixtureFetcher::new(vec![(
             "directory-data/models.json",
@@ -2657,7 +2657,7 @@ mod tests {
         assert_eq!(rows.len(), 2);
         let ids: Vec<&str> = rows.iter().map(|(id, _, _)| id.as_str()).collect();
         assert!(ids.contains(&openrouter.as_str()), "{ids:?}");
-        assert!(ids.contains(&sail.as_str()), "{ids:?}");
+        assert!(ids.contains(&alt.as_str()), "{ids:?}");
         assert!(
             rows.iter()
                 .all(|(_, score, scale)| *score == 88.0 && scale == "capability")

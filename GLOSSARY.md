@@ -8,7 +8,7 @@ vocabulary the operator, the API and the admin console share.
 
 **Provider**:
 A company whose HTTP API serves chat completions and whose account holds the
-money, such as OpenRouter or SailResearch. It is one row in `providers` and owns
+money, such as OpenRouter. It is one row in `providers` and owns
 the base URL and the credentials.
 _Avoid_: Upstream, vendor, backend
 

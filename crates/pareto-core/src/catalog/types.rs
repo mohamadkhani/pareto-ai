@@ -45,7 +45,7 @@ pub struct ProviderRow {
     pub created_at: String,
     pub updated_at: String,
     /// The preset id this provider was created (or later configured) with
-    /// (`openrouter`, `sailresearch`, `generic`), or `None` (D52).
+    /// (`openrouter`, `generic`), or `None` (D52).
     pub preset: Option<String>,
     /// When the last **applied** discovery finished; `None` before the first.
     pub last_discovery_at: Option<String>,
@@ -325,7 +325,7 @@ pub struct ProviderInput {
     pub kind: Option<String>,
     /// Defaults to enabled.
     pub enabled: Option<bool>,
-    /// `openrouter`, `sailresearch`, or `generic` (D52). The preset prefills
+    /// `openrouter` or `generic` (D52). The preset prefills
     /// the base URL and seeds its connectors unless they are supplied here.
     pub preset: Option<String>,
     /// Explicit connector documents; each one wins over the preset's default

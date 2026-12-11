@@ -686,8 +686,7 @@ fn validate_numeric(pointer: &str, field: &str) -> Result<(), ConnectorError> {
 
 /// One selectable connector template: plain configuration, fully editable.
 /// A template carries one config per kind because the catalog and balance
-/// endpoints usually differ (SailResearch: `/v1/models` vs
-/// `/v2/usage/summary?range=30d`).
+/// endpoints usually differ (OpenRouter: `/models` vs `/api/v1/credits`).
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ConnectorTemplate {
     pub id: &'static str,
@@ -707,12 +706,6 @@ pub struct ConnectorTemplateConfigs {
     pub health: Option<ConnectorConfig>,
 }
 
-/// The authorization header every shipped template uses. The value is a
-/// template, never a secret: `{{secret}}` is substituted at fetch time.
-fn bearer_headers() -> BTreeMap<String, String> {
-    BTreeMap::from([("authorization".to_string(), "Bearer {{secret}}".to_string())])
-}
-
 fn catalog_only(config: ConnectorConfig) -> ConnectorTemplateConfigs {
     ConnectorTemplateConfigs {
         catalog: Some(config),
@@ -723,76 +716,6 @@ fn catalog_only(config: ConnectorConfig) -> ConnectorTemplateConfigs {
 
 /// The shipped templates. They are configuration documents, never code.
 pub fn templates() -> Vec<ConnectorTemplate> {
-    let sail_catalog = ConnectorConfig {
-        url: "https://api.sailresearch.com/v1/models".to_string(),
-        headers: bearer_headers(),
-        allow_private: false,
-        catalog: Some(CatalogConfig {
-            entries: "$.data".to_string(),
-            model_id: "$.id".to_string(),
-            input: Some("$.pricing_usd_per_million_tokens.balanced.input".to_string()),
-            output: Some("$.pricing_usd_per_million_tokens.balanced.output".to_string()),
-            cache_read: Some("$.pricing_usd_per_million_tokens.balanced.cached_input".to_string()),
-            cache_write: None,
-            reasoning: None,
-            unit: PriceUnit {
-                source: UnitSource::Custom,
-                multiplier: 0.01,
-                currency: "USD".to_string(),
-                fx_to_usd: None,
-                display: PriceDisplay {
-                    symbol: "$".to_string(),
-                    decimals: 4,
-                },
-                note: Some("quoted in cents — verify against an invoice".to_string()),
-            },
-            modalities_input: Some("$.input_modalities".to_string()),
-            modalities_output: Some("$.output_modalities".to_string()),
-            context_length: Some("$.context_length".to_string()),
-            max_output: Some("$.max_output_tokens".to_string()),
-            supported_parameters: None,
-            apply_on_discovery: true,
-            refresh_seconds: None,
-        }),
-        balance: None,
-        health: None,
-    };
-    let sail_balance = ConnectorConfig {
-        url: "/v2/usage/summary?range=30d".to_string(),
-        headers: bearer_headers(),
-        allow_private: false,
-        catalog: None,
-        balance: Some(BalanceConfig {
-            balance: "$.balance".to_string(),
-            available: Some("$.available".to_string()),
-            currency: Some("$.currency".to_string()),
-            period_spend: Some("$.period_spend".to_string()),
-            burn_rate: Some("$.burn_rate".to_string()),
-            days_remaining: Some("$.days_remaining".to_string()),
-            unit: BalanceUnit {
-                // Same treatment as the prices: the usage payload is quoted in
-                // cents, so one multiplier turns every money field into USD.
-                multiplier: 0.01,
-                currency: "USD".to_string(),
-                fx_to_usd: None,
-                display: PriceDisplay {
-                    symbol: "$".to_string(),
-                    decimals: 2,
-                },
-                note: Some("quoted in cents — verify against an invoice".to_string()),
-            },
-            refresh_seconds: Some(DEFAULT_REFRESH_SECONDS),
-        }),
-        health: None,
-    };
-    let sail_health = ConnectorConfig {
-        url: "/models".to_string(),
-        headers: bearer_headers(),
-        allow_private: false,
-        catalog: None,
-        balance: None,
-        health: Some(HealthConfig { ok_pointer: None }),
-    };
     let openrouter = ConnectorConfig {
         url: "https://openrouter.ai/api/v1/models".to_string(),
         headers: BTreeMap::new(),
@@ -871,16 +794,6 @@ pub fn templates() -> Vec<ConnectorTemplate> {
         health: None,
     };
     vec![
-        ConnectorTemplate {
-            id: "sailresearch",
-            label: "SailResearch",
-            description: "Catalog prices under the balanced tier (cents, custom ×0.01), plus the /v2 usage balance.",
-            configs: ConnectorTemplateConfigs {
-                catalog: Some(sail_catalog),
-                balance: Some(sail_balance),
-                health: Some(sail_health),
-            },
-        },
         ConnectorTemplate {
             id: "openrouter_per_token",
             label: "OpenRouter (per token)",
@@ -3694,28 +3607,88 @@ pub async fn run_balance_sweep(
 mod tests {
     use super::*;
 
-    const SAIL_MODELS: &str = include_str!("../tests/fixtures/sailresearch_models.json");
-    const SAIL_USAGE: &str = include_str!("../tests/fixtures/sailresearch_usage.json");
-    const OPENROUTER_MODELS: &str = include_str!("../tests/fixtures/openrouter_models.json");
-
-    fn sail_template() -> ConnectorConfig {
-        templates()
-            .into_iter()
-            .find(|template| template.id == "sailresearch")
-            .expect("sailresearch template")
-            .configs
-            .catalog
-            .expect("catalog config")
+    /// The authorization header a bearer upstream needs. The value is a
+    /// template, never a secret: `{{secret}}` is substituted at fetch time.
+    fn bearer_headers() -> BTreeMap<String, String> {
+        BTreeMap::from([("authorization".to_string(), "Bearer {{secret}}".to_string())])
     }
 
-    fn sail_balance_template() -> ConnectorConfig {
-        templates()
-            .into_iter()
-            .find(|template| template.id == "sailresearch")
-            .expect("sailresearch template")
-            .configs
-            .balance
-            .expect("balance config")
+    const CENTS_MODELS: &str = include_str!("../tests/fixtures/cents_models.json");
+    const CENTS_USAGE: &str = include_str!("../tests/fixtures/cents_usage.json");
+    const OPENROUTER_MODELS: &str = include_str!("../tests/fixtures/openrouter_models.json");
+
+    /// A cents-quoted catalog mapping: nested tier pointers, a `custom` unit
+    /// with `multiplier: 0.01`, and discovery metadata. It is an operator
+    /// configuration now, not a shipped template, but the extraction rules it
+    /// exercises (D44) are the same.
+    fn cents_catalog_config() -> ConnectorConfig {
+        ConnectorConfig {
+            url: "/models".to_string(),
+            headers: bearer_headers(),
+            allow_private: false,
+            catalog: Some(CatalogConfig {
+                entries: "$.data".to_string(),
+                model_id: "$.id".to_string(),
+                input: Some("$.pricing_usd_per_million_tokens.balanced.input".to_string()),
+                output: Some("$.pricing_usd_per_million_tokens.balanced.output".to_string()),
+                cache_read: Some(
+                    "$.pricing_usd_per_million_tokens.balanced.cached_input".to_string(),
+                ),
+                cache_write: None,
+                reasoning: None,
+                unit: PriceUnit {
+                    source: UnitSource::Custom,
+                    multiplier: 0.01,
+                    currency: "USD".to_string(),
+                    fx_to_usd: None,
+                    display: PriceDisplay {
+                        symbol: "$".to_string(),
+                        decimals: 4,
+                    },
+                    note: Some("quoted in cents — verify against an invoice".to_string()),
+                },
+                modalities_input: Some("$.input_modalities".to_string()),
+                modalities_output: Some("$.output_modalities".to_string()),
+                context_length: Some("$.context_length".to_string()),
+                max_output: Some("$.max_output_tokens".to_string()),
+                supported_parameters: None,
+                apply_on_discovery: true,
+                refresh_seconds: None,
+            }),
+            balance: None,
+            health: None,
+        }
+    }
+
+    /// The balance half of the same convention: one 0.01 multiplier turns
+    /// every money field in the usage payload into USD (D52).
+    fn cents_balance_config() -> ConnectorConfig {
+        ConnectorConfig {
+            url: "/v2/usage/summary?range=30d".to_string(),
+            headers: bearer_headers(),
+            allow_private: false,
+            catalog: None,
+            balance: Some(BalanceConfig {
+                balance: "$.balance".to_string(),
+                available: Some("$.available".to_string()),
+                currency: Some("$.currency".to_string()),
+                period_spend: Some("$.period_spend".to_string()),
+                burn_rate: Some("$.burn_rate".to_string()),
+                days_remaining: Some("$.days_remaining".to_string()),
+                unit: BalanceUnit {
+                    multiplier: 0.01,
+                    currency: "USD".to_string(),
+                    fx_to_usd: None,
+                    display: PriceDisplay {
+                        symbol: "$".to_string(),
+                        decimals: 2,
+                    },
+                    note: Some("quoted in cents — verify against an invoice".to_string()),
+                },
+                refresh_seconds: Some(DEFAULT_REFRESH_SECONDS),
+            }),
+            health: None,
+        }
     }
 
     #[test]
@@ -3771,9 +3744,9 @@ mod tests {
     }
 
     #[test]
-    fn sail_template_resolves_every_fixture_model_at_the_balanced_tier() {
-        let document: Value = serde_json::from_str(SAIL_MODELS).expect("fixture parses");
-        let config = sail_template();
+    fn the_cents_mapping_resolves_every_fixture_model_at_the_balanced_tier() {
+        let document: Value = serde_json::from_str(CENTS_MODELS).expect("fixture parses");
+        let config = cents_catalog_config();
         let catalog = config.catalog.expect("catalog section");
         let extraction = extract_catalog(&document, &catalog).expect("mapping applies");
 
@@ -3787,8 +3760,8 @@ mod tests {
             .iter()
             .find(|entry| entry.model_id == "deepseek-ai/DeepSeek-V4.1-Flash-1017")
             .expect("deepseek entry");
-        // The Sail template declares `multiplier: 0.01` (prices quoted in
-        // cents, D44): each raw number is scaled once, with no provider branch.
+        // The mapping declares `multiplier: 0.01` (prices quoted in cents,
+        // D44): each raw number is scaled once, with no provider branch.
         assert!(close(deepseek.input_per_m, 0.0035));
         assert!(close(deepseek.cache_read_per_m, 0.0007));
         assert!(close(deepseek.output_per_m, 0.0105));
@@ -3997,7 +3970,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_multiplier_uses_the_shipped_sail_value_without_a_provider_branch() {
+    fn custom_multiplier_scales_without_a_provider_branch() {
         let extraction = extract_catalog(
             &three_prices(),
             &price_config(PriceUnit {
@@ -4112,11 +4085,11 @@ mod tests {
     }
 
     #[test]
-    fn sail_fixture_raw_seven_hundredths_becomes_00007_with_the_warning() {
-        let document: Value = serde_json::from_str(SAIL_MODELS).expect("fixture parses");
+    fn cents_fixture_raw_seven_hundredths_becomes_00007_with_the_warning() {
+        let document: Value = serde_json::from_str(CENTS_MODELS).expect("fixture parses");
         let extraction = extract_catalog(
             &document,
-            sail_template().catalog.as_ref().expect("catalog"),
+            cents_catalog_config().catalog.as_ref().expect("catalog"),
         )
         .expect("mapping");
         let mistral = extraction
@@ -4144,27 +4117,27 @@ mod tests {
 
     #[test]
     fn config_validation_names_the_failing_field() {
-        let mut config = sail_template();
+        let mut config = cents_catalog_config();
         config.url.clear();
         assert!(config.validate(ConnectorKind::Catalog).is_err());
 
-        let mut config = sail_template();
+        let mut config = cents_catalog_config();
         config.catalog.as_mut().unwrap().entries = "data".to_string();
         let error = config
             .validate(ConnectorKind::Catalog)
             .expect_err("bad pointer");
         assert!(error.to_string().contains("catalog.entries"), "{error}");
 
-        let mut config = sail_template();
+        let mut config = cents_catalog_config();
         config.catalog.as_mut().unwrap().input = None;
         config.catalog.as_mut().unwrap().output = None;
         assert!(config.validate(ConnectorKind::Catalog).is_err());
 
-        let mut config = sail_balance_template();
+        let mut config = cents_balance_config();
         config.balance.as_mut().unwrap().refresh_seconds = Some(5);
         assert!(config.validate(ConnectorKind::Balance).is_err());
 
-        let mut config = sail_template();
+        let mut config = cents_catalog_config();
         config
             .headers
             .insert("host".to_string(), "evil".to_string());
@@ -4172,9 +4145,9 @@ mod tests {
     }
 
     #[test]
-    fn sail_balance_fixture_resolves_with_the_cents_multiplier() {
-        let document: Value = serde_json::from_str(SAIL_USAGE).expect("fixture parses");
-        let config = sail_balance_template().balance.expect("balance section");
+    fn cents_balance_fixture_resolves_with_the_multiplier() {
+        let document: Value = serde_json::from_str(CENTS_USAGE).expect("fixture parses");
+        let config = cents_balance_config().balance.expect("balance section");
         let balance = extract_balance(&document, &config).expect("balance resolves");
         // D52: the usage payload is quoted in cents like the prices, so the
         // same 0.01 multiplier turns every money field into USD.
@@ -4500,12 +4473,8 @@ mod tests {
     #[test]
     fn urls_resolve_relative_paths_against_the_provider_origin() {
         assert_eq!(
-            resolve_url(
-                "https://api.sailresearch.com/v1",
-                "/v2/usage/summary?range=30d"
-            )
-            .unwrap(),
-            "https://api.sailresearch.com/v2/usage/summary?range=30d"
+            resolve_url("https://api.example.com/v1", "/v2/usage/summary?range=30d").unwrap(),
+            "https://api.example.com/v2/usage/summary?range=30d"
         );
         assert_eq!(
             resolve_url("http://127.0.0.1:9000/v1", "/models").unwrap(),
@@ -4562,7 +4531,7 @@ mod tests {
     #[test]
     fn templates_are_valid_json_documents() {
         let shipped = templates();
-        assert_eq!(shipped.len(), 3);
+        assert_eq!(shipped.len(), 2);
         for template in shipped {
             for (kind, config) in [
                 (ConnectorKind::Catalog, template.configs.catalog.as_ref()),
@@ -4744,7 +4713,7 @@ mod tests {
 
     #[test]
     fn connector_config_round_trips_through_storage_shape() {
-        let config = sail_template();
+        let config = cents_catalog_config();
         let raw = serde_json::to_string(&config).expect("serialize");
         let parsed: ConnectorConfig = serde_json::from_str(&raw).expect("parse");
         assert_eq!(parsed, config);

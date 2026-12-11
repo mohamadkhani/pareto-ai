@@ -296,7 +296,7 @@ pub fn parse_models_dev(raw: &str) -> Result<Vec<(String, String)>, RegistryErro
 /// base id: tagged variants (see [`is_tagged_variant`]) are distinct offerings
 /// and must not collapse onto the base. Both the OpenRouter id and the repository
 /// id become aliases of one canonical key, so a provider that publishes the
-/// repository id (SailResearch does) joins the OpenRouter row.
+/// repository id (another upstream does) joins the OpenRouter row.
 /// Failure mode: [`RegistryError::Malformed`] for invalid JSON, a missing
 /// `data` array, or a document with no `hugging_face_id` at all.
 pub fn parse_openrouter(raw: &str) -> Result<Vec<(String, String)>, RegistryError> {

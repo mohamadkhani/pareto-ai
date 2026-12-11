@@ -767,12 +767,12 @@ describe('Providers', () => {
   });
 
   it('shows the preset badge for a provider created with a preset', async () => {
-    queueLoad([providerFixture({ preset: 'sailresearch' })]);
+    queueLoad([providerFixture({ preset: 'openrouter' })]);
     const fixture = await create();
     const root = fixture.nativeElement as HTMLElement;
 
-    expect(root.textContent).toContain('sailresearch');
-    expect(root.querySelector('ui-badge[title*="sailresearch preset"]')).not.toBeNull();
+    expect(root.textContent).toContain('openrouter');
+    expect(root.querySelector('ui-badge[title*="openrouter preset"]')).not.toBeNull();
     expect(root.textContent).toContain('Apply preset defaults');
   });
 

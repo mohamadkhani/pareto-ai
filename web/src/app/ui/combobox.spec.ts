@@ -7,7 +7,7 @@ import { UiField } from './field';
 const OPTIONS: readonly ComboboxOption[] = [
   { value: 'm1', label: 'openai/gpt-5', searchText: 'openrouter' },
   { value: 'm2', label: 'anthropic/claude', searchText: 'openrouter' },
-  { value: 'm3', label: 'qwen/qwen3', searchText: 'sailresearch' },
+  { value: 'm3', label: 'qwen/qwen3', searchText: 'azure' },
 ];
 
 @Component({

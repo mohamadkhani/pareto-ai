@@ -1,7 +1,7 @@
 //! Model identity: how the gateway decides that two provider spellings name
 //! the same model.
 //!
-//! Providers publish the same weights under different ids: SailResearch sends
+//! Providers publish the same weights under different ids: one upstream sends
 //! `deepseek-ai/DeepSeek-V4.1-Flash-1017` while OpenRouter sends
 //! `deepseek/deepseek-v4.1-flash-1017`. Exact, case-insensitive string equality
 //! therefore cannot join them, and a bespoke mapping per model would rot.
@@ -673,7 +673,7 @@ mod tests {
         let mut index = CatalogIndex::with_registry(
             vec![
                 (
-                    "model-sail".to_string(),
+                    "model-alt".to_string(),
                     "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
                 ),
                 (
@@ -685,7 +685,7 @@ mod tests {
         );
         assert_eq!(
             index.resolve("deepseek-ai/deepseek-v4.1-flash-1017"),
-            IdentityMatch::Exact("model-sail".to_string()),
+            IdentityMatch::Exact("model-alt".to_string()),
             "case-only difference still reuses the row"
         );
         assert_eq!(
@@ -698,7 +698,7 @@ mod tests {
         index.insert("model-duplicate", "vendor/deepseek-v4.1-flash");
         assert_eq!(
             index.resolve("deepseek-ai/DeepSeek-V4.1-Flash-1017"),
-            IdentityMatch::Exact("model-sail".to_string()),
+            IdentityMatch::Exact("model-alt".to_string()),
             "the exact name still wins over an ambiguous identity"
         );
         assert_eq!(
@@ -806,10 +806,10 @@ mod tests {
         // existing model's canonical name; both publish the same key.
         let registry = Registry::new(
             vec![("incoming/new-id".to_string(), "shared-key".to_string())],
-            vec![("sail/old-spelling".to_string(), "shared-key".to_string())],
+            vec![("alt/old-spelling".to_string(), "shared-key".to_string())],
         );
         let index = CatalogIndex::with_registry(
-            vec![("model-a".to_string(), "sail/old-spelling".to_string())],
+            vec![("model-a".to_string(), "alt/old-spelling".to_string())],
             registry,
         );
         assert_eq!(
@@ -824,11 +824,11 @@ mod tests {
             vec![("incoming/new-id".to_string(), "k-dev".to_string())],
             vec![
                 ("incoming/new-id".to_string(), "k-or".to_string()),
-                ("sail/old-spelling".to_string(), "k-or".to_string()),
+                ("alt/old-spelling".to_string(), "k-or".to_string()),
             ],
         );
         let index = CatalogIndex::with_registry(
-            vec![("model-a".to_string(), "sail/old-spelling".to_string())],
+            vec![("model-a".to_string(), "alt/old-spelling".to_string())],
             registry,
         );
         assert_eq!(

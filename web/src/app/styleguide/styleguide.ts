@@ -137,8 +137,8 @@ export class Styleguide {
   protected readonly comboboxOptions: readonly ComboboxOption[] = [
     { value: 'm1', label: 'openai/gpt-5', searchText: 'openrouter' },
     { value: 'm2', label: 'anthropic/claude-opus', searchText: 'openrouter' },
-    { value: 'm3', label: 'qwen/qwen3-235b', searchText: 'sailresearch' },
-    { value: 'm4', label: 'meta/llama-3.1-405b', searchText: 'sailresearch' },
+    { value: 'm3', label: 'qwen/qwen3-235b', searchText: 'openrouter' },
+    { value: 'm4', label: 'meta/llama-3.1-405b', searchText: 'azure' },
     { value: 'm5', label: 'mistral/large', searchText: 'openrouter' },
   ];
   protected readonly switchOn = signal(true);

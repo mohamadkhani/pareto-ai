@@ -12,7 +12,6 @@ shape:
 | Provider | Shape (observed) |
 | --- | --- |
 | OpenRouter | `pricing.prompt` / `pricing.completion`, USD **per token**, strings |
-| SailResearch | `pricing_usd_per_million_tokens.{asap,balanced,flex}.{input,cached_input,output}` |
 | Together / DeepInfra / Fireworks | their own `pricing` objects, mixed units |
 
 Hard-coding each one does not scale and silently misprices every provider we
@@ -117,7 +116,7 @@ arithmetic exists for the shapes a bare path cannot express.
   jitter. Catalog refresh stays **on demand** unless the connector sets
   `catalog.refresh_seconds`, in which case the same job cadence applies — no
   provider is polled by default.
-- Templates: `sailresearch`, `openrouter_per_token`, `generic_pricing_object`
+- Templates: `openrouter_per_token`, `generic_pricing_object`
   (best-effort defaults) — selecting a template prefills the mapping; it is
   still fully editable.
 - Validation: every field must parse as an expression (and as a lone path where
@@ -131,8 +130,8 @@ Load-models result: “Prices were not mapped — map them now”):
 
 1. **Sample** — one “Fetch sample” button shows the first model’s JSON as a
    collapsible tree.
-2. **Template** — a select (`Detect automatically`, `SailResearch`,
-   `OpenRouter (per token)`, `Generic pricing object`, `Custom`). Detection
+2. **Template** — a select (`Detect automatically`, `OpenRouter (per token)`,
+   `Generic pricing object`, `Custom`). Detection
    tries the templates against the sample and preselects the best match.
 3. **Fields** — one row per target field (input, output, cached input, cache
    write, reasoning, currency, units, modalities, context, max output): each has
@@ -155,8 +154,8 @@ Load-models result: “Prices were not mapped — map them now”):
 
 ## Acceptance
 
-1. SailResearch with the `sailresearch` template resolves all 10 models at the
-   chosen tier and refresh writes `source='provider_api'` rows.
+1. A cents-quoted catalog (`custom` unit, ×0.01) resolves all 10 fixture
+   models at the chosen tier and refresh writes `source='provider_api'` rows.
 2. A manual price is never overwritten (test).
 3. Missing expression → that model stays unpriced and is counted (test).
 4. No mapping → refresh refuses with a clear message; discovery leaves prices

@@ -28,10 +28,10 @@ function authStub(): object {
 
 const provider: Provider = {
   id: 'p1',
-  name: 'sail',
+  name: 'acme',
   kind: 'openai_compatible',
   preset: null,
-  base_url: 'https://api.sailresearch.com/v1',
+  base_url: 'https://api.example.com/v1',
   enabled: true,
   created_at: '2026-01-01T00:00:00.000Z',
   updated_at: '2026-01-01T00:00:00.000Z',
@@ -153,7 +153,7 @@ function emptyView(kind: 'balance' | 'health'): ConnectorView {
 
 const sample: SampleView = {
   kind: 'catalog',
-  url: 'https://api.sailresearch.com/v1/models',
+  url: 'https://api.example.com/v1/models',
   status: 200,
   bytes: 120,
   truncated: false,
@@ -176,7 +176,7 @@ function testView(overrides: Partial<ConnectorTestView> = {}): ConnectorTestView
   return {
     kind: 'catalog',
     ok: true,
-    url: 'https://api.sailresearch.com/v1/models',
+    url: 'https://api.example.com/v1/models',
     entries_seen: 1,
     matched: 1,
     skipped: 0,
@@ -217,7 +217,7 @@ function refreshView(overrides: Partial<PriceRefreshView> = {}): PriceRefreshVie
     unchanged: 0,
     skipped_manual: 0,
     skipped_unresolved: 0,
-    source_url: 'https://api.sailresearch.com/v1/models',
+    source_url: 'https://api.example.com/v1/models',
     fetched_at: '2026-01-01T00:00:00.000Z',
     error: null,
     ...overrides,
@@ -317,7 +317,7 @@ describe('Connectors', () => {
     const fixture = await create();
     const root = fixture.nativeElement as HTMLElement;
 
-    expect(root.textContent).toContain('Provider setup — sail');
+    expect(root.textContent).toContain('Provider setup — acme');
     expect(root.textContent).toContain('Cents-quoted prices');
     expect(tabByText(root, 'Prices').getAttribute('aria-selected')).toBe('true');
     expect(fetchMock.requests.map((call) => call.url)).toEqual([
