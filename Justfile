@@ -201,8 +201,8 @@ load-test:
 # what a release would run: the full gate, then the production binary
 verify: check build
 
-# live smoke test against real providers (needs OPENROUTER_API_KEY,
-# SAIL_API_KEY, ADMIN_PASSWORD; see docs/live-verification.md)
+# live smoke test against a real provider (needs OPENROUTER_API_KEY
+# and ADMIN_PASSWORD; see docs/live-verification.md)
 live-smoke:
     scripts/live-smoke.sh
 

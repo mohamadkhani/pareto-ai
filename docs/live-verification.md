@@ -1,9 +1,8 @@
 # Live provider verification
 
-The build network cannot reach `openrouter.ai` or `api.sailresearch.com`
-(checked 2026-11-16/17: `curl` returns `000` / timeout). Everything about these
-providers is therefore proven against fixtures and a scripted upstream, and the
-live path is an explicit pending item.
+The build network cannot reach `openrouter.ai` (checked 2026-11-16/17: `curl`
+returns `000` / timeout). Provider behaviour is therefore proven against
+fixtures and a scripted upstream, and the live path is an explicit pending item.
 
 This page describes how to close it on a machine with network access.
 
@@ -21,9 +20,8 @@ This page describes how to close it on a machine with network access.
 ## What needs network
 
 1. OpenRouter: discovery (`GET /api/v1/models`), price sync, and a real chat
-   completion.
-2. SailResearch: discovery and a real chat completion.
-3. Cost accuracy against a real provider's reported usage.
+   completion (streaming and non-streaming).
+2. Cost accuracy against a real provider's reported usage.
 
 ## How to run it
 
@@ -42,7 +40,6 @@ cargo run --release
 # 3. Run the smoke test with keys from the environment only
 export ADMIN_PASSWORD='<the password you set>'
 export OPENROUTER_API_KEY='...'
-export SAIL_API_KEY='...'
 just live-smoke
 ```
 
@@ -52,8 +49,7 @@ prints the discovered model candidates, sends one non-streaming and one
 streaming `POST /v1/chat/completions`, and finally prints the last request-log
 rows so you can compare `cost_usd`, tokens and `error_class`.
 
-Useful overrides: `GATEWAY_URL`, `OPENROUTER_BASE`, `SAIL_BASE`,
-`OR_MODEL`, `SAIL_MODEL`.
+Useful overrides: `GATEWAY_URL`, `OPENROUTER_BASE`, `OR_MODEL`.
 
 ## Anthropic-compatible surface (Claude Code)
 
@@ -133,7 +129,7 @@ Check:
   `gateway sync-model-registry --data-dir <dir>` after adding a provider; a
   price sync also refreshes the OpenRouter layer. Check
   `SELECT source, alias, canonical FROM model_registry` and then the Models
-  page: `deepseek-ai/DeepSeek-V4.1-Flash-1017` (Sail) and
+  page: `deepseek-ai/DeepSeek-V4.1-Flash-1017` and
   `deepseek/deepseek-v4.1-flash-1017` (OpenRouter) should be one row with two
   provider chips. The registry affects current and future writes only. A
   one-time repair at startup merges pre-existing rows when their spellings

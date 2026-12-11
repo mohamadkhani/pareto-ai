@@ -337,8 +337,8 @@ mod tests {
     use axum::http::{Method, StatusCode};
     use serde_json::json;
 
-    const SAIL_MODELS: &str = include_str!("../../tests/fixtures/sailresearch_models.json");
-    const SAIL_USAGE: &str = include_str!("../../tests/fixtures/sailresearch_usage.json");
+    const CENTS_MODELS: &str = include_str!("../../tests/fixtures/cents_models.json");
+    const CENTS_USAGE: &str = include_str!("../../tests/fixtures/cents_usage.json");
 
     struct Seeded {
         app: TestApp,
@@ -360,7 +360,7 @@ mod tests {
             api_request(
                 Method::POST,
                 "/api/providers",
-                Some(json!({ "name": "sail", "base_url": base_url })),
+                Some(json!({ "name": "acme", "base_url": base_url })),
                 Some(&cookie),
                 Some(&csrf),
             ),
@@ -552,7 +552,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn templates_are_plain_json_and_include_the_three_names() {
+    async fn templates_are_plain_json_and_name_the_shipped_ones() {
         let s = seeded("https://api.example.com/v1").await;
         let response = send(
             s.router.clone(),
@@ -573,52 +573,35 @@ mod tests {
             .iter()
             .map(|template| template["id"].as_str().expect("id"))
             .collect();
-        assert_eq!(
-            ids,
-            [
-                "sailresearch",
-                "openrouter_per_token",
-                "generic_pricing_object"
-            ]
-        );
+        assert_eq!(ids, ["openrouter_per_token", "generic_pricing_object"]);
         assert_eq!(
             response.body[0]["configs"]["catalog"]["catalog"]["unit"]["source"],
-            "custom"
-        );
-        assert_eq!(
-            response.body[0]["configs"]["catalog"]["catalog"]["unit"]["multiplier"],
-            0.01
-        );
-        assert_eq!(
-            response.body[0]["configs"]["catalog"]["catalog"]["unit"]["note"],
-            "quoted in cents — verify against an invoice"
-        );
-        assert_eq!(
-            response.body[0]["configs"]["balance"]["url"],
-            "/v2/usage/summary?range=30d"
-        );
-        assert_eq!(
-            response.body[0]["configs"]["balance"]["balance"]["balance"],
-            "$.balance"
+            "per_token"
         );
         // OpenRouter's balance is best effort and documented as such.
         assert_eq!(
-            response.body[1]["configs"]["balance"]["url"],
+            response.body[0]["configs"]["balance"]["url"],
             "/api/v1/credits"
         );
         assert_eq!(
-            response.body[1]["configs"]["balance"]["balance"]["balance"],
+            response.body[0]["configs"]["balance"]["balance"]["balance"],
             "$.data.total_credits - $.data.total_usage"
         );
         assert_eq!(
-            response.body[1]["configs"]["balance"]["balance"]["period_spend"],
+            response.body[0]["configs"]["balance"]["balance"]["period_spend"],
             "$.data.total_usage"
+        );
+        // The generic template seeds a catalog only.
+        assert_eq!(response.body[1]["configs"]["catalog"]["url"], "/models");
+        assert!(
+            response.body[1]["configs"]["balance"].is_null(),
+            "generic has no balance connector"
         );
     }
 
     #[tokio::test]
     async fn sample_returns_truncated_raw_json_and_test_extracts_values() {
-        let (addr, _) = spawn_static_server("200 OK", SAIL_MODELS).await;
+        let (addr, _) = spawn_static_server("200 OK", CENTS_MODELS).await;
         let base = format!("http://{addr}/v1");
         let s = seeded(&base).await;
         put_connector(&s, "catalog", catalog_config("/models", false)).await;
@@ -687,7 +670,7 @@ mod tests {
 
     #[tokio::test]
     async fn sample_accepts_an_empty_mapping_and_test_reports_missing_pointers() {
-        let (addr, _) = spawn_static_server("200 OK", SAIL_MODELS).await;
+        let (addr, _) = spawn_static_server("200 OK", CENTS_MODELS).await;
         let base = format!("http://{addr}/v1");
         let s = seeded(&base).await;
 
@@ -795,7 +778,7 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_fills_metadata_on_create_only_and_refresh_is_idempotent() {
-        let (addr, _) = spawn_static_server("200 OK", SAIL_MODELS).await;
+        let (addr, _) = spawn_static_server("200 OK", CENTS_MODELS).await;
         let base = format!("http://{addr}/v1");
         let s = seeded(&base).await;
         put_connector(&s, "catalog", catalog_config("/models", false)).await;
@@ -893,7 +876,7 @@ mod tests {
 
     #[tokio::test]
     async fn manual_prices_are_never_overwritten_by_a_refresh() {
-        let (addr, _) = spawn_static_server("200 OK", SAIL_MODELS).await;
+        let (addr, _) = spawn_static_server("200 OK", CENTS_MODELS).await;
         let base = format!("http://{addr}/v1");
         let s = seeded(&base).await;
         put_connector(&s, "catalog", catalog_config("/models", false)).await;
@@ -1062,7 +1045,7 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_apply_merges_the_price_refresh() {
-        let (addr, _) = spawn_static_server("200 OK", SAIL_MODELS).await;
+        let (addr, _) = spawn_static_server("200 OK", CENTS_MODELS).await;
         let base = format!("http://{addr}/v1");
         let s = seeded(&base).await;
         put_connector(&s, "catalog", catalog_config("/models", true)).await;
@@ -1241,7 +1224,7 @@ mod tests {
 
     #[tokio::test]
     async fn balance_refresh_stores_provider_values_and_never_fabricates_zero() {
-        let (addr, _) = spawn_static_server("200 OK", SAIL_USAGE).await;
+        let (addr, _) = spawn_static_server("200 OK", CENTS_USAGE).await;
         let base = format!("http://{addr}/v1");
         let s = seeded(&base).await;
         put_connector(&s, "balance", balance_config("/v2/usage/summary?range=30d")).await;
@@ -1322,7 +1305,7 @@ mod tests {
 
     #[tokio::test]
     async fn balance_failure_records_the_error_and_keeps_the_last_value() {
-        let (addr, _) = spawn_static_server("200 OK", SAIL_USAGE).await;
+        let (addr, _) = spawn_static_server("200 OK", CENTS_USAGE).await;
         let base = format!("http://{addr}/v1");
         let s = seeded(&base).await;
         put_connector(&s, "balance", balance_config("/usage")).await;
@@ -1386,7 +1369,7 @@ mod tests {
 
     #[tokio::test]
     async fn provider_balance_refresh_visits_every_credential() {
-        let (addr, _) = spawn_static_server("200 OK", SAIL_USAGE).await;
+        let (addr, _) = spawn_static_server("200 OK", CENTS_USAGE).await;
         let base = format!("http://{addr}/v1");
         let s = seeded(&base).await;
         put_connector(&s, "balance", balance_config("/usage")).await;
@@ -1549,7 +1532,7 @@ mod tests {
 
     #[tokio::test]
     async fn balance_refresh_does_not_touch_prices_or_billing_rows() {
-        let (addr, _) = spawn_static_server("200 OK", SAIL_USAGE).await;
+        let (addr, _) = spawn_static_server("200 OK", CENTS_USAGE).await;
         let base = format!("http://{addr}/v1");
         let s = seeded(&base).await;
         let model_id = model(&s.app, "billable", None).await;

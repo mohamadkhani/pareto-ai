@@ -21,8 +21,9 @@ use crate::connectors::{
     self, ConnectorConfig, ConnectorError, ConnectorKind, ConnectorTemplateConfigs,
 };
 
-/// The shipped preset ids; the migration CHECK lists the same names.
-pub const PRESET_IDS: [&str; 3] = ["openrouter", "sailresearch", "generic"];
+/// The shipped preset ids. `0018_provider_presets.sql` still accepts a
+/// superset in its CHECK; a removed id is simply no longer offered.
+pub const PRESET_IDS: [&str; 2] = ["openrouter", "generic"];
 
 /// Behaviour switches a preset carries for discovery and price parsing.
 #[derive(Debug, Clone, Copy, Serialize, ToSchema)]
@@ -54,7 +55,7 @@ pub struct ProviderPreset {
 
 /// Every shipped preset, in picker order.
 pub fn all() -> Vec<ProviderPreset> {
-    vec![openrouter(), sailresearch(), generic()]
+    vec![openrouter(), generic()]
 }
 
 /// Looks one preset up by id (`None` for an unknown or absent id).
@@ -74,22 +75,6 @@ fn openrouter() -> ProviderPreset {
             skip_batch_variants: true,
             variable_price_sentinel: true,
             apply_on_discovery: false,
-        },
-    }
-}
-
-fn sailresearch() -> ProviderPreset {
-    ProviderPreset {
-        id: "sailresearch",
-        label: "SailResearch",
-        description: "Balanced-tier catalog prices and the /v2 usage balance, both quoted in cents (×0.01). Verify against an invoice.",
-        base_url: "https://api.sailresearch.com/v1",
-        auth: "bearer",
-        configs: template_configs("sailresearch"),
-        flags: PresetFlags {
-            skip_batch_variants: false,
-            variable_price_sentinel: true,
-            apply_on_discovery: true,
         },
     }
 }
@@ -212,7 +197,7 @@ pub async fn apply_preset(
         .or(provider.preset.as_deref())
         .ok_or_else(|| {
             ConnectorError::Invalid(
-                "this provider has no preset; send one in the body (openrouter, sailresearch, or generic)"
+                "this provider has no preset; send one in the body (openrouter or generic)"
                     .to_string(),
             )
         })?;
@@ -320,10 +305,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_registry_names_three_presets_and_their_defaults() {
+    fn the_registry_names_the_shipped_presets_and_their_defaults() {
         let presets = all();
         let ids: Vec<&str> = presets.iter().map(|preset| preset.id).collect();
-        assert_eq!(ids, ["openrouter", "sailresearch", "generic"]);
+        assert_eq!(ids, ["openrouter", "generic"]);
 
         let openrouter = get("openrouter").expect("openrouter");
         assert_eq!(openrouter.base_url, "https://openrouter.ai/api/v1");
@@ -336,31 +321,6 @@ mod tests {
             .expect("openrouter balance");
         assert_eq!(balance.balance, "$.data.total_credits - $.data.total_usage");
         assert_eq!(balance.unit.multiplier, 1.0);
-
-        let sail = get("sailresearch").expect("sailresearch");
-        assert_eq!(sail.base_url, "https://api.sailresearch.com/v1");
-        let sail_balance = sail
-            .configs
-            .as_ref()
-            .and_then(|configs| configs.balance.as_ref())
-            .and_then(|config| config.balance.as_ref())
-            .expect("sail balance");
-        assert_eq!(sail_balance.unit.multiplier, 0.01);
-        assert_eq!(
-            sail_balance.unit.note.as_deref(),
-            Some("quoted in cents — verify against an invoice")
-        );
-        assert_eq!(
-            sail_balance.balance, "$.balance",
-            "only the path syntax differs; the unit is the same"
-        );
-        let sail_catalog = sail
-            .configs
-            .as_ref()
-            .and_then(|configs| configs.catalog.as_ref())
-            .and_then(|config| config.catalog.as_ref())
-            .expect("sail catalog");
-        assert_eq!(sail_catalog.unit.multiplier, 0.01);
 
         let generic = get("generic").expect("generic");
         assert!(generic.configs.is_none(), "generic seeds no connectors");

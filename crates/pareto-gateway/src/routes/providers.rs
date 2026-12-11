@@ -1545,10 +1545,9 @@ mod tests {
             .iter()
             .map(|preset| preset["id"].as_str().expect("id"))
             .collect();
-        assert_eq!(ids, ["openrouter", "sailresearch", "generic"]);
+        assert_eq!(ids, ["openrouter", "generic"]);
         assert_eq!(presets[0]["base_url"], "https://openrouter.ai/api/v1");
-        assert_eq!(presets[1]["base_url"], "https://api.sailresearch.com/v1");
-        assert!(presets[2]["configs"].is_null(), "generic seeds nothing");
+        assert!(presets[1]["configs"].is_null(), "generic seeds nothing");
     }
 
     #[tokio::test]
@@ -1559,16 +1558,16 @@ mod tests {
             api_request(
                 Method::POST,
                 "/api/providers",
-                Some(json!({ "name": "sail", "preset": "sailresearch" })),
+                Some(json!({ "name": "router", "preset": "openrouter" })),
                 Some(&cookie),
                 Some(&csrf),
             ),
         )
         .await;
         assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
-        assert_eq!(created.body["preset"], "sailresearch");
+        assert_eq!(created.body["preset"], "openrouter");
         assert_eq!(
-            created.body["base_url"], "https://api.sailresearch.com/v1",
+            created.body["base_url"], "https://openrouter.ai/api/v1",
             "the preset's default base URL is applied"
         );
         assert_eq!(created.body["kind"], "openai_compatible");
@@ -1578,7 +1577,7 @@ mod tests {
             .iter()
             .map(|connector| connector["kind"].as_str().expect("kind"))
             .collect();
-        assert_eq!(kinds, ["balance", "catalog", "health"]);
+        assert_eq!(kinds, ["balance", "catalog"]);
         assert!(
             created.body["connectors"]
                 .as_array()
@@ -1594,14 +1593,14 @@ mod tests {
                 .fetch_one(&app.state.pool)
                 .await
                 .expect("connectors");
-        assert_eq!(stored, 3);
+        assert_eq!(stored, 2);
         let audit: String = sqlx::query_scalar(
             "SELECT detail_json FROM audit_log WHERE action = 'provider.create'",
         )
         .fetch_one(&app.state.pool)
         .await
         .expect("audit");
-        assert!(audit.contains("sailresearch"), "{audit}");
+        assert!(audit.contains("openrouter"), "{audit}");
     }
 
     #[tokio::test]
@@ -1614,7 +1613,7 @@ mod tests {
                 "/api/providers",
                 Some(json!({
                     "name": "mock",
-                    "preset": "sailresearch",
+                    "preset": "openrouter",
                     "base_url": "http://127.0.0.1:9/v1",
                     "connectors": {
                         "catalog": {
@@ -1635,7 +1634,7 @@ mod tests {
         )
         .await;
         assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
-        assert_eq!(created.body["preset"], "sailresearch");
+        assert_eq!(created.body["preset"], "openrouter");
         assert_eq!(
             created.body["base_url"], "http://127.0.0.1:9/v1",
             "the explicit override wins"
@@ -1649,10 +1648,7 @@ mod tests {
         .await
         .expect("catalog");
         assert!(catalog.contains("$.price.input"), "{catalog}");
-        assert!(
-            !catalog.contains("pricing_usd_per_million_tokens"),
-            "{catalog}"
-        );
+        assert!(!catalog.contains("$.pricing.prompt"), "{catalog}");
         // The other kinds still come from the preset.
         let balance: String = sqlx::query_scalar(
             "SELECT config_json FROM provider_connectors WHERE provider_id = ? AND kind = 'balance'",
@@ -1661,7 +1657,7 @@ mod tests {
         .fetch_one(&app.state.pool)
         .await
         .expect("balance");
-        assert!(balance.contains("/v2/usage/summary?range=30d"), "{balance}");
+        assert!(balance.contains("/api/v1/credits"), "{balance}");
     }
 
     #[tokio::test]
@@ -1672,7 +1668,7 @@ mod tests {
             api_request(
                 Method::POST,
                 "/api/providers",
-                Some(json!({ "name": "sail", "preset": "sailresearch" })),
+                Some(json!({ "name": "router", "preset": "openrouter" })),
                 Some(&cookie),
                 Some(&csrf),
             ),
@@ -1719,7 +1715,7 @@ mod tests {
         )
         .await;
         assert_eq!(applied.status, StatusCode::OK, "{}", applied.body);
-        assert_eq!(applied.body["preset"], "sailresearch");
+        assert_eq!(applied.body["preset"], "openrouter");
         let changes = applied.body["changes"].as_array().expect("changes");
         assert!(
             changes
@@ -1767,7 +1763,7 @@ mod tests {
         .await
         .expect("catalog");
         assert!(
-            catalog.contains("pricing_usd_per_million_tokens"),
+            catalog.contains("$.pricing.prompt"),
             "preset restored: {catalog}"
         );
 

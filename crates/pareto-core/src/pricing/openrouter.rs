@@ -998,7 +998,7 @@ async fn apply_success(
     let provider_id = ensure_provider(&mut tx).await?;
     // D60: the OpenRouter payload is also the `hugging_face_id` reference. Store
     // its aliases before building the index so this run already joins a
-    // provider that published the repository id (SailResearch does). An empty
+    // provider that published the repository id (another upstream does). An empty
     // alias list is left alone rather than wiping the layer.
     let registry_aliases = registry_aliases(&parsed.models);
     if !registry_aliases.is_empty()
@@ -2424,7 +2424,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_sail_spelling_joins_the_openrouter_model_by_catalog_identity() {
+    async fn another_providers_spelling_joins_the_openrouter_model_by_catalog_identity() {
         let app = TestApp::new().await;
         let user_id = admin_id(&app).await;
         let actor = Actor {
@@ -2433,17 +2433,17 @@ mod tests {
             audit: &crate::test_support::TestAudit,
         };
         let now = catalog::now_ts();
-        // The row provider discovery would have created from SailResearch's
+        // The row provider discovery would have created from another upstream's
         // `/models` answer: same weights, different vendor spelling.
         sqlx::query(
             "INSERT INTO models (id, canonical_name, created_at, updated_at) \
-             VALUES ('sail-deepseek', 'deepseek-ai/DeepSeek-V4.1-Flash-1017', ?, ?)",
+             VALUES ('alt-deepseek', 'deepseek-ai/DeepSeek-V4.1-Flash-1017', ?, ?)",
         )
         .bind(&now)
         .bind(&now)
         .execute(&app.state.pool)
         .await
-        .expect("sail model");
+        .expect("model");
 
         let body = r#"{"data":[{"id":"deepseek/deepseek-v4.1-flash-1017",
             "context_length":65536,
@@ -2461,7 +2461,7 @@ mod tests {
         .await
         .expect("offering");
         assert_eq!(rows.len(), 1, "one model and one offering: {rows:?}");
-        assert_eq!(rows[0].0, "sail-deepseek", "the existing row is reused");
+        assert_eq!(rows[0].0, "alt-deepseek", "the existing row is reused");
         assert_eq!(
             rows[0].1, "deepseek-ai/DeepSeek-V4.1-Flash-1017",
             "the stored spelling is never rewritten"
@@ -2575,13 +2575,13 @@ mod tests {
         let now = catalog::now_ts();
         sqlx::query(
             "INSERT INTO models (id, canonical_name, created_at, updated_at) \
-             VALUES ('sail-deepseek', 'deepseek-ai/DeepSeek-V4.1-Flash-1017', ?, ?)",
+             VALUES ('alt-deepseek', 'deepseek-ai/DeepSeek-V4.1-Flash-1017', ?, ?)",
         )
         .bind(&now)
         .bind(&now)
         .execute(&app.state.pool)
         .await
-        .expect("sail model");
+        .expect("model");
 
         // The OpenRouter id shares no normalized tail with the existing row;
         // only `hugging_face_id` can join them.
@@ -2599,7 +2599,7 @@ mod tests {
         .fetch_one(&app.state.pool)
         .await
         .expect("offering");
-        assert_eq!(linked, "sail-deepseek");
+        assert_eq!(linked, "alt-deepseek");
         let models: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM models")
             .fetch_one(&app.state.pool)
             .await
@@ -2621,15 +2621,15 @@ mod tests {
             "INSERT INTO models \
                (id, canonical_name, modalities_input, modalities_output, context_length, \
                 max_output_tokens, capabilities_json, created_at, updated_at) \
-             VALUES ('sail-deepseek', 'deepseek-ai/DeepSeek-V4.1-Flash-1017', \
+             VALUES ('alt-deepseek', 'deepseek-ai/DeepSeek-V4.1-Flash-1017', \
                      '[\"text\",\"image\"]', '[]', 64000, 8192, \
-                     '{\"display_name\":\"Sail\"}', ?, ?)",
+                     '{\"display_name\":\"Alt\"}', ?, ?)",
         )
         .bind(&now)
         .bind(&now)
         .execute(&app.state.pool)
         .await
-        .expect("sail model");
+        .expect("model");
         // The registry joins the OpenRouter id (which shares no spelling) to the
         // existing row, so this is a `Unique` join.
         sqlx::query(
@@ -2655,7 +2655,7 @@ mod tests {
 
         let row: (String, Option<String>, Option<String>) = sqlx::query_as(
             "SELECT canonical_name, modalities_input, modalities_output \
-               FROM models WHERE id = 'sail-deepseek'",
+               FROM models WHERE id = 'alt-deepseek'",
         )
         .fetch_one(&app.state.pool)
         .await
@@ -2672,7 +2672,7 @@ mod tests {
         );
         let limits: (Option<i64>, Option<i64>, Option<String>) = sqlx::query_as(
             "SELECT context_length, max_output_tokens, capabilities_json \
-               FROM models WHERE id = 'sail-deepseek'",
+               FROM models WHERE id = 'alt-deepseek'",
         )
         .fetch_one(&app.state.pool)
         .await
@@ -2680,7 +2680,7 @@ mod tests {
         assert_eq!(limits.0, Some(64000), "the connector's context length wins");
         assert_eq!(limits.1, Some(8192), "the connector's output limit wins");
         assert!(
-            limits.2.as_deref().is_some_and(|raw| raw.contains("Sail")),
+            limits.2.as_deref().is_some_and(|raw| raw.contains("Alt")),
             "capabilities survive: {:?}",
             limits.2
         );

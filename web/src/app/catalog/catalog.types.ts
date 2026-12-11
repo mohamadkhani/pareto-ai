@@ -16,7 +16,7 @@ import type { ConnectorConfig, ConnectorKind, ConnectorSummary } from './connect
 export type ProviderKind = 'openai_compatible';
 
 /** The shipped preset ids (D52). */
-export type ProviderPresetId = 'openrouter' | 'sailresearch' | 'generic';
+export type ProviderPresetId = 'openrouter' | 'generic';
 
 /** One shipped provider preset: `GET /api/provider-presets`. */
 export interface ProviderPreset {

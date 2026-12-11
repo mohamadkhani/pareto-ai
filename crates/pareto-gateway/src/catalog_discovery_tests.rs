@@ -615,7 +615,7 @@ async fn the_external_registry_joins_spellings_that_do_not_normalize_alike() {
     // A model discovered earlier under a spelling with no shared tail.
     sqlx::query(
         "INSERT INTO models (id, canonical_name, created_at, updated_at) \
-             VALUES ('keeper', 'sail/old-spelling-7b', ?, ?)",
+             VALUES ('keeper', 'vendor/old-spelling-7b', ?, ?)",
     )
     .bind(now)
     .bind(now)
@@ -625,7 +625,7 @@ async fn the_external_registry_joins_spellings_that_do_not_normalize_alike() {
     // The registry says both spellings are one model.
     sqlx::query(
         "INSERT INTO model_registry (source, alias, canonical, fetched_at) VALUES \
-             ('models_dev', 'sail/old-spelling-7b', 'canonical-key', ?), \
+             ('models_dev', 'vendor/old-spelling-7b', 'canonical-key', ?), \
              ('models_dev', 'vendor/new-id-9x', 'canonical-key', ?)",
     )
     .bind(now)
