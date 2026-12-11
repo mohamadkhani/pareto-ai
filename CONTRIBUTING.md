@@ -22,7 +22,16 @@ change lands through a short-lived branch and a pull request.
 4. Squash-merge and delete the branch. `main` is protected: no force-push, CI
    required.
 5. Releases are tags on `main` (`vX.Y.Z`). The release workflows publish the
-   server binaries, desktop installers and AUR packages.
+   server binaries, desktop installers and AUR packages. Two files belong in a
+   `chore(release): vX.Y.Z` commit before the tag:
+
+   - `[workspace.package] version` in `Cargo.toml`, plus `desktop/Cargo.toml`
+     and `desktop/tauri.conf.json` for the installers. Artifact names come from
+     the Cargo version, and the AUR `-bin` recipes download
+     `pareto-ai-<tag version>-linux-x86_64.tar.gz`, so a tag without the bump
+     publishes assets named after the old version and that recipe fails.
+   - `docs/release-notes/vX.Y.Z.md`. The `release` job uses it as the GitHub
+     Release body; upgrade actions that a deployment must take belong there.
 
 Hotfixes for an already released version: branch `fix/<version>-<slug>` from
 the tag, PR to `main`, then tag the patch release.

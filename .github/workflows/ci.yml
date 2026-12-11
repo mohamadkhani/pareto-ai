@@ -358,8 +358,26 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      # The release body is the tagged file in docs/release-notes, so the
+      # upgrade actions (a reset of grants, a new key rule) reach the release
+      # page instead of living only in the repository. A tag without a note
+      # still publishes, with one line naming itself.
+      - uses: actions/checkout@v4
+
+      - name: Pick the release body
+        run: |
+          set -euo pipefail
+          note="docs/release-notes/${GITHUB_REF_NAME}.md"
+          if [ -f "$note" ]; then
+            cp "$note" release-body.md
+          else
+            printf 'Release %s\n' "$GITHUB_REF_NAME" > release-body.md
+            echo "::warning::no $note; the release body is a placeholder"
+          fi
+
       - uses: softprops/action-gh-release@v2
         with:
+          body_path: release-body.md
           files: artifacts/**/*
           fail_on_unmatched_files: false
           prerelease: ${{ contains(github.ref_name, '-') }}
