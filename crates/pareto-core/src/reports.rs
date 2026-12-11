@@ -444,7 +444,7 @@ fn admin_totals_of(
     reported_cost_sum: f64,
     reported_cost_requests: i64,
 ) -> AdminUsageTotals {
-    AdminUsageTotals {
+    normalize_admin_totals(AdminUsageTotals {
         usage: totals_of(
             requests,
             input_tokens,
@@ -455,9 +455,9 @@ fn admin_totals_of(
             partial_requests,
             refused_requests,
         ),
-        reported_cost_usd: (reported_cost_requests > 0).then_some(reported_cost_sum),
+        reported_cost_usd: Some(reported_cost_sum),
         reported_cost_requests,
-    }
+    })
 }
 
 fn sum_totals(totals: &[UsageTotals]) -> UsageTotals {
@@ -711,7 +711,8 @@ pub async fn usage_admin(
                  LEFT JOIN models m ON m.id = o.model_id \
                  WHERE (?1 IS NULL OR d.user_id = ?1) \
                    AND (?2 IS NULL OR d.day >= ?2) AND (?3 IS NULL OR d.day <= ?3) \
-                 GROUP BY d.offering_id \
+                 GROUP BY d.offering_id, o.provider_id, p.name, o.model_id, \
+                          m.canonical_name, o.route \
                  ORDER BY m.canonical_name, p.name, o.route, d.offering_id"
             ))
             .bind(user_id)
@@ -743,7 +744,7 @@ pub async fn usage_admin(
                  LEFT JOIN providers p ON p.id = c.provider_id \
                  WHERE (?1 IS NULL OR d.user_id = ?1) \
                    AND (?2 IS NULL OR d.day >= ?2) AND (?3 IS NULL OR d.day <= ?3) \
-                 GROUP BY d.credential_id \
+                 GROUP BY d.credential_id, c.label, c.provider_id, p.name \
                  ORDER BY c.label, d.credential_id"
             ))
             .bind(user_id)
@@ -1819,6 +1820,16 @@ mod tests {
             0.10,
         )
         .await;
+        // A pre-send refusal never picked a credential and must stay visible
+        // in the empty bucket instead of being dropped.
+        seed_refusal(
+            &pool,
+            "c3",
+            Some(&user),
+            Some(&off),
+            "2026-11-16T10:00:02.000Z",
+        )
+        .await;
         rebuild_rollups(&pool, Tz::UTC).await.expect("rebuild");
 
         let by_offering = usage_admin(&pool, None, None, None, GroupBy::Offering)
@@ -1834,13 +1845,13 @@ mod tests {
             Some(""),
             "a non-route offering keeps its empty route, not NULL"
         );
-        assert_eq!(group.totals.usage.requests, 2);
+        assert_eq!(group.totals.usage.requests, 3);
 
         let by_credential = usage_admin(&pool, None, None, None, GroupBy::Credential)
             .await
             .expect("credential report");
-        assert_eq!(by_credential.groups.len(), 2);
-        assert_eq!(by_credential.totals.usage.requests, 2);
+        assert_eq!(by_credential.groups.len(), 3);
+        assert_eq!(by_credential.totals.usage.requests, 3);
         assert!((by_credential.totals.usage.cost_usd - 0.35).abs() < 1e-9);
         let rows: Vec<(String, String, f64)> = by_credential
             .groups
@@ -1855,6 +1866,14 @@ mod tests {
             .collect();
         assert!(rows.contains(&("primary".to_string(), "gpt-provider".to_string(), 0.25)));
         assert!(rows.contains(&("backup".to_string(), "gpt-provider".to_string(), 0.10)));
+        let refused = by_credential
+            .groups
+            .iter()
+            .find(|group| group.credential_id.as_deref() == Some(""))
+            .expect("the empty credential bucket");
+        assert_eq!(refused.credential_name, None);
+        assert_eq!(refused.totals.usage.refused_requests, 1);
+        assert!((refused.totals.usage.cost_usd - 0.0).abs() < 1e-9);
 
         // A deleted credential keeps its spend in the `''` bucket instead of
         // dropping it from the totals.
@@ -1869,13 +1888,14 @@ mod tests {
         let orphaned = usage_admin(&pool, None, None, None, GroupBy::Credential)
             .await
             .expect("credential report");
-        assert_eq!(orphaned.totals.usage.requests, 2);
-        assert!(
-            orphaned
-                .groups
-                .iter()
-                .any(|group| group.credential_id.as_deref() == Some(""))
-        );
+        assert_eq!(orphaned.totals.usage.requests, 3);
+        let orphaned_empty = orphaned
+            .groups
+            .iter()
+            .find(|group| group.credential_id.as_deref() == Some(""))
+            .expect("the empty credential bucket");
+        assert_eq!(orphaned_empty.totals.usage.requests, 2);
+        assert_eq!(orphaned_empty.totals.usage.refused_requests, 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 

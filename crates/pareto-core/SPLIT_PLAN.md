@@ -332,9 +332,9 @@ them and the later migrations that change them.
 | `offerings` | 0003 | 0028 (table rebuild) |
 | `prices` | 0003 | 0012, 0015 (table rebuild) |
 | `price_sync_runs` | 0003 | — |
-| `usage_events` | 0004 | 0005, 0006, 0031, 1005 (+ index 0019) |
+| `usage_events` | 0004 | 0005, 0006, 0031, 1006 (+ index 0019) |
 | `request_logs` | 0004 | 0017, 0021 (+ indexes 0025) |
-| `usage_daily` | 0005 | 0006, 1004, 1005 |
+| `usage_daily` | 0005 | 0006, 1004, 1006 |
 | `combo_models` | 0007 | 0011, 0022, 0026, 0029, 0030 |
 | `combo_sticky_choices` | 0011 | — |
 | `benchmarks` | 0007 | 0009 |

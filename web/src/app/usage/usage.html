@@ -136,9 +136,9 @@
               @for (row of rows(); track row.key) {
                 <tr>
                   <td>
-                    <code class="row-label">{{ row.label }}</code>
+                    <code class="cell-primary">{{ row.label }}</code>
                     @if (row.detail !== null) {
-                      <span class="row-detail">{{ row.detail }}</span>
+                      <span class="cell-secondary">{{ row.detail }}</span>
                     }
                   </td>
                   <td>{{ row.totals.requests }}</td>

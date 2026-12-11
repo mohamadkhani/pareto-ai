@@ -72,7 +72,7 @@ function groupRow(group: UsageGroup, groupBy: UsageGroupBy): RowView {
       };
     case 'user':
       return {
-        key: group.user_id || group.email || '—',
+        key: group.email || group.user_id || '—',
         label: group.email || group.user_id || '—',
         detail: null,
         totals: group,
@@ -100,6 +100,14 @@ function groupRow(group: UsageGroup, groupBy: UsageGroupBy): RowView {
       };
   }
 }
+
+/** Column header for each admin grouping. */
+const GROUP_HEADERS: Record<UsageGroupBy, string> = {
+  day: 'Day',
+  user: 'User',
+  offering: 'Offering',
+  credential: 'Credential',
+};
 
 /** Usage reports: what was spent, by day, user, offering, or credential. */
 @Component({
@@ -154,15 +162,7 @@ export class Usage {
 
   /** The row-label column header follows the active report. */
   protected readonly keyHeader = computed(() =>
-    this.scope() === 'me'
-      ? 'Day'
-      : this.groupBy() === 'user'
-        ? 'User'
-        : this.groupBy() === 'offering'
-          ? 'Offering'
-          : this.groupBy() === 'credential'
-            ? 'Credential'
-            : 'Day',
+    this.scope() === 'me' ? 'Day' : GROUP_HEADERS[this.groupBy()],
   );
 
   constructor() {

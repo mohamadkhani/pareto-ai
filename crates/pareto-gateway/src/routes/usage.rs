@@ -718,6 +718,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usage_groups_join_catalog_names_for_offering_and_credential() {
+        let app = TestApp::new().await;
+        let admin_id = app
+            .create_user("admin@example.com", Role::Admin, true)
+            .await;
+        let router = app.router();
+        let (admin_cookie, _) = test_support::login(&router, "admin@example.com").await;
+        let day = "2026-11-16T10:00:00.000Z";
+
+        for sql in [
+            "INSERT INTO providers (id, name, base_url) \
+             VALUES ('p1', 'OpenRouter', 'https://openrouter.ai/api/v1')",
+            "INSERT INTO models (id, canonical_name) VALUES ('m1', 'openai/gpt-5')",
+            "INSERT INTO offerings \
+               (id, provider_id, model_id, upstream_model_id, route) \
+             VALUES ('off1', 'p1', 'm1', 'openai/gpt-5', 'azure')",
+            "INSERT INTO provider_credentials (id, provider_id, label, secret_cipher) \
+             VALUES ('c1', 'p1', 'primary', 'x')",
+            "INSERT INTO provider_credentials (id, provider_id, label, secret_cipher) \
+             VALUES ('c2', 'p1', 'backup', 'x')",
+        ] {
+            sqlx::query(sql)
+                .execute(&app.state.pool)
+                .await
+                .expect("catalog row");
+        }
+        for (request_id, credential_id, cost) in
+            [("name-1", "c1", 0.30_f64), ("name-2", "c2", 0.05_f64)]
+        {
+            sqlx::query(
+                "INSERT INTO usage_events \
+                   (request_id, user_id, offering_id, model_id, credential_id, input_tokens, \
+                    output_tokens, tokens_estimated, cost_usd, priced, started_at, occurred_at) \
+                 VALUES (?, ?, 'off1', 'm1', ?, 10, 5, 0, ?, 1, ?, ?)",
+            )
+            .bind(request_id)
+            .bind(&admin_id)
+            .bind(credential_id)
+            .bind(cost)
+            .bind(day)
+            .bind(day)
+            .execute(&app.state.pool)
+            .await
+            .expect("usage event");
+        }
+        pareto_core::reports::rebuild_rollups(&app.state.pool, app.state.config.tz)
+            .await
+            .expect("rebuild");
+
+        let by_offering = send(
+            router.clone(),
+            api_request(
+                Method::GET,
+                "/api/usage?group_by=offering",
+                None,
+                Some(&admin_cookie),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(by_offering.status, StatusCode::OK, "{}", by_offering.body);
+        assert_eq!(
+            by_offering.body["groups"][0]["model_canonical_name"],
+            "openai/gpt-5"
+        );
+        assert_eq!(by_offering.body["groups"][0]["provider_name"], "OpenRouter");
+        assert_eq!(by_offering.body["groups"][0]["route"], "azure");
+
+        let by_credential = send(
+            router.clone(),
+            api_request(
+                Method::GET,
+                "/api/usage?group_by=credential",
+                None,
+                Some(&admin_cookie),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(
+            by_credential.status,
+            StatusCode::OK,
+            "{}",
+            by_credential.body
+        );
+        let groups = by_credential.body["groups"].as_array().expect("groups");
+        assert_eq!(groups.len(), 2);
+        assert!(
+            groups
+                .iter()
+                .all(|group| group["provider_name"].as_str() == Some("OpenRouter"))
+        );
+        let names: Vec<&str> = groups
+            .iter()
+            .filter_map(|group| group["credential_name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["backup", "primary"]);
+    }
+
+    #[tokio::test]
     async fn upstream_error_detail_is_queryable_per_request_and_provider() {
         let app = TestApp::new().await;
         app.create_user("admin@example.com", Role::Admin, true)

@@ -1970,14 +1970,16 @@ answer which key spent the money. Deriving the report from
 make day filtering disagree with `usage_daily`, because only the rebuild knows
 `GATEWAY_TIMEZONE`.
 
-**Consequences:** migration `1005` rebuilds `usage_daily`; existing rows keep
+**Consequences:** migration `1006` rebuilds `usage_daily`; existing rows keep
 `credential_id = ''` until a rebuild re-derives them, and history written
 before this decision stays in that bucket because the old `usage_events` rows
 have no credential. A credential delete sets the ledger id to NULL through the
 foreign key; the rollup keeps the old id until its next rebuild, and both
 states keep the spend in the totals. `usage_daily` deliberately has no foreign
 key on `credential_id`, since `ON DELETE SET NULL` cannot coexist with the `''`
-sentinel.
+sentinel. The admin group row stays one flat struct; each grouping sets only
+its own key fields, so the API and the console keep one row shape instead of a
+tagged union.
 
 ### D77. The gateway serves an Anthropic-compatible inbound surface, not a native Anthropic provider
 

@@ -1,4 +1,4 @@
--- 1005_usage_credential: attribute usage to the serving credential (D76).
+-- 1006_usage_credential: attribute usage to the serving credential (D76).
 --
 -- `usage_daily` could group spend by day, user, and offering, but the
 -- credential that actually served a request lived only on `request_logs`.
