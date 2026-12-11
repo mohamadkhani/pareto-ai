@@ -26,6 +26,10 @@ const COMBO_PREFIX: &str = "combo:";
 /// The longest accepted alias name, in characters.
 const NAME_MAX_CHARS: usize = 200;
 
+/// The rows one subject may see: its own aliases plus the global ones. The
+/// caller binds its subject to the `?` placeholder.
+const OWNER_SCOPE: &str = "(owner_subject = ? OR owner_subject IS NULL)";
+
 /// The stored alias row.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct AliasRow {
@@ -144,16 +148,17 @@ pub async fn resolve(
     requested: &str,
     subject: &str,
 ) -> Result<Option<String>, AliasError> {
-    let target = sqlx::query_scalar::<_, String>(
+    let sql = format!(
         "SELECT target FROM model_aliases \
          WHERE name = ? COLLATE NOCASE AND enabled = 1 \
-           AND (owner_subject = ? OR owner_subject IS NULL) \
-         ORDER BY owner_subject IS NULL LIMIT 1",
-    )
-    .bind(requested)
-    .bind(subject)
-    .fetch_optional(pool)
-    .await?;
+           AND {OWNER_SCOPE} \
+         ORDER BY owner_subject IS NULL LIMIT 1"
+    );
+    let target = sqlx::query_scalar::<_, String>(&sql)
+        .bind(requested)
+        .bind(subject)
+        .fetch_optional(pool)
+        .await?;
     Ok(target)
 }
 
@@ -165,15 +170,16 @@ pub async fn list_enabled_for(
     pool: &SqlitePool,
     subject: &str,
 ) -> Result<Vec<AliasRow>, AliasError> {
-    let rows = sqlx::query_as::<_, AliasRow>(
+    let sql = format!(
         "SELECT id, name, target, owner_subject, enabled, created_at, updated_at \
          FROM model_aliases \
-         WHERE enabled = 1 AND (owner_subject = ? OR owner_subject IS NULL) \
-         ORDER BY owner_subject IS NULL, name COLLATE NOCASE",
-    )
-    .bind(subject)
-    .fetch_all(pool)
-    .await?;
+         WHERE enabled = 1 AND {OWNER_SCOPE} \
+         ORDER BY owner_subject IS NULL, name COLLATE NOCASE"
+    );
+    let rows = sqlx::query_as::<_, AliasRow>(&sql)
+        .bind(subject)
+        .fetch_all(pool)
+        .await?;
     Ok(rows)
 }
 
@@ -193,15 +199,16 @@ pub async fn list(pool: &SqlitePool, scope: Option<&str>) -> Result<Vec<AliasVie
             .await?
         }
         Some(subject) => {
-            sqlx::query_as::<_, AliasRow>(
+            let sql = format!(
                 "SELECT id, name, target, owner_subject, enabled, created_at, updated_at \
                  FROM model_aliases \
-                 WHERE owner_subject = ? OR owner_subject IS NULL \
-                 ORDER BY owner_subject IS NULL, name COLLATE NOCASE",
-            )
-            .bind(subject)
-            .fetch_all(pool)
-            .await?
+                 WHERE {OWNER_SCOPE} \
+                 ORDER BY owner_subject IS NULL, name COLLATE NOCASE"
+            );
+            sqlx::query_as::<_, AliasRow>(&sql)
+                .bind(subject)
+                .fetch_all(pool)
+                .await?
         }
     };
     let mut views = Vec::with_capacity(rows.len());

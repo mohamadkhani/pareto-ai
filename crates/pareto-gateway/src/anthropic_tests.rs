@@ -1510,3 +1510,154 @@ async fn a_personal_alias_wins_over_a_global_alias_and_shadows_a_real_id() {
         Some("m".to_string())
     );
 }
+
+#[tokio::test]
+async fn a_personal_alias_needs_an_account_grant_not_a_key_grant() {
+    let stub = Stub::spawn(vec![]).await;
+    let s = seeded().await;
+    let (model_id, _offering_id, credential_id) = seeded_model(&s, &stub).await;
+    let router = s.app.router();
+    let user_id = s
+        .app
+        .create_user("user@example.test", Role::User, true)
+        .await;
+    let actor = Actor {
+        user_id: &s.uid,
+        ip: "127.0.0.1",
+        audit: &crate::test_support::TestAudit,
+    };
+    let key = crate::api_keys::create_key(
+        &s.app.state.pool,
+        &actor,
+        &user_id,
+        &crate::api_keys::ApiKeyInput {
+            name: "sdk".to_string(),
+            expires_at: None,
+            scopes: None,
+            rate_limit_rpm: None,
+            rate_limit_tpm: None,
+        },
+    )
+    .await
+    .expect("api key");
+    // The key may reach the model and the credential; the account has no
+    // grants at all. A personal alias is the account's to own, so the key's
+    // grants must not count.
+    for (resource_type, resource_id) in [("model", model_id), ("credential", credential_id)] {
+        crate::access::create_grant(
+            &s.app.state.pool,
+            &actor,
+            &crate::access::GrantInput {
+                subject_type: "api_key".to_string(),
+                subject_id: key.view.id.clone(),
+                resource_type: resource_type.to_string(),
+                resource_id,
+                mode: "allow".to_string(),
+            },
+        )
+        .await
+        .expect("grant");
+    }
+
+    let (cookie, csrf) = login(&router, "user@example.test").await;
+    let created = send(
+        router,
+        alias_request(
+            Method::POST,
+            "/api/aliases",
+            &cookie,
+            &csrf,
+            Some(json!({"name": "key-only", "target": "m"})),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::BAD_REQUEST, "{}", created.body);
+    assert_eq!(created.body["error"]["code"], "invalid_target");
+}
+
+#[tokio::test]
+async fn a_key_deny_blocks_a_personal_alias_request() {
+    let stub = Stub::spawn(vec![rendered_scenario()]).await;
+    let s = seeded().await;
+    let (model_id, _offering_id, credential_id) = seeded_model(&s, &stub).await;
+    let router = s.app.router();
+    let user_id = s
+        .app
+        .create_user("user@example.test", Role::User, true)
+        .await;
+    let actor = Actor {
+        user_id: &s.uid,
+        ip: "127.0.0.1",
+        audit: &crate::test_support::TestAudit,
+    };
+    for (resource_type, resource_id) in [("model", model_id.clone()), ("credential", credential_id)]
+    {
+        crate::access::create_grant(
+            &s.app.state.pool,
+            &actor,
+            &crate::access::GrantInput {
+                subject_type: "user".to_string(),
+                subject_id: user_id.clone(),
+                resource_type: resource_type.to_string(),
+                resource_id,
+                mode: "allow".to_string(),
+            },
+        )
+        .await
+        .expect("grant");
+    }
+    let created = send(
+        router.clone(),
+        alias_request(
+            Method::POST,
+            "/api/aliases",
+            &s.cookie,
+            &s.csrf,
+            Some(json!({"name": "personal", "target": "m", "owner_user_id": user_id})),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+    let key = crate::api_keys::create_key(
+        &s.app.state.pool,
+        &actor,
+        &user_id,
+        &crate::api_keys::ApiKeyInput {
+            name: "sdk".to_string(),
+            expires_at: None,
+            scopes: None,
+            rate_limit_rpm: None,
+            rate_limit_tpm: None,
+        },
+    )
+    .await
+    .expect("api key");
+    // The account allows the model; the key denies it. A deny narrows the
+    // owner's access, so the alias resolves but the request is refused.
+    crate::access::create_grant(
+        &s.app.state.pool,
+        &actor,
+        &crate::access::GrantInput {
+            subject_type: "api_key".to_string(),
+            subject_id: key.view.id.clone(),
+            resource_type: "model".to_string(),
+            resource_id: model_id,
+            mode: "deny".to_string(),
+        },
+    )
+    .await
+    .expect("key deny");
+
+    let request = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri("/v1/messages")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", key.key))
+        .body(Body::from(messages_body("personal", false).to_string()))
+        .expect("request");
+    let response = send(router, request).await;
+    assert_eq!(response.status, StatusCode::FORBIDDEN, "{}", response.body);
+    assert_eq!(response.body["type"], "error");
+    assert_eq!(response.body["error"]["type"], "permission_error");
+}
