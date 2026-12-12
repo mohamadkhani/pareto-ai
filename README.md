@@ -10,6 +10,16 @@ provider: it speaks `/v1/chat/completions` and `/v1/messages`. A console inside
 the same binary shows the catalog, the routing decisions and what every request
 cost.
 
+## Screenshots
+
+The console after a few days of demo traffic. The dashboard reports spend,
+requests and recent activity; the Models page puts the blended price, benchmark
+quality and context of every model in one sortable table.
+
+![Dashboard: spend, requests and recent activity](docs/screenshots/dashboard.png)
+
+![Models: blended price, benchmark quality and context in one table](docs/screenshots/models.png)
+
 ## What it does
 
 - **One price to compare.** Every model gets a single blended per-million price
