@@ -206,6 +206,7 @@ describe('template detection', () => {
         url: 'https://api.example.com/v1/models',
         headers: {},
         allow_private: false,
+        follow_redirects: false,
         catalog: {
           entries: '$.data',
           model_id: '$.id',

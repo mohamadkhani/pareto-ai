@@ -78,6 +78,7 @@ const sampleTemplate: ConnectorTemplate = {
       url: '/models',
       headers: { authorization: 'Bearer {{secret}}' },
       allow_private: false,
+      follow_redirects: false,
       catalog: {
         entries: '$.data',
         model_id: '$.id',
@@ -106,6 +107,7 @@ const sampleTemplate: ConnectorTemplate = {
       url: '/v2/usage/summary?range=30d',
       headers: {},
       allow_private: false,
+      follow_redirects: false,
       balance: {
         balance: '$.balance',
         available: '$.available',
@@ -511,6 +513,33 @@ describe('Connectors', () => {
     expect(body.config.url).toBe('/v1/models');
     expect(body.config.catalog.input).toBe('$.pricing.balanced.input');
     expect(root.textContent).toContain('Prices connector saved.');
+  });
+
+  it('follows redirects only when the opt-in switch is enabled', async () => {
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    const follow = root.querySelector<HTMLButtonElement>(
+      'ui-dialog button[role="switch"][aria-label="Follow redirects and keep cookies"]',
+    );
+    if (follow === null) {
+      throw new Error('no follow-redirects switch');
+    }
+    expect(follow.getAttribute('aria-checked')).toBe('false');
+    expect(root.textContent).toContain('Off by default');
+    follow.click();
+    fixture.detectChanges();
+    expect(follow.getAttribute('aria-checked')).toBe('true');
+
+    typeInto(root, '#connector-url-catalog', '/v1/models');
+    fetchMock.respond(jsonResponse(200, catalogView()));
+    buttonByText(root, 'Save prices connector').click();
+    await settle(fixture);
+
+    const call = fetchMock.requests[5];
+    expect(call.method).toBe('PUT');
+    const body = call.body as { config: { follow_redirects: boolean } };
+    expect(body.config.follow_redirects).toBe(true);
   });
 
   it('refreshes prices and shows the result counts', async () => {

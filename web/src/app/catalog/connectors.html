@@ -710,6 +710,17 @@
   }
 
   <ui-field
+    label="Follow redirects and keep cookies"
+    hint="For providers behind a redirect or cookie gate, such as a WAF. Off by default; only enable it when the provider needs it."
+  >
+    <ui-switch
+      label="Follow redirects and keep cookies"
+      [checked]="form.followRedirects"
+      (checkedChange)="setFollowRedirects(kind, $event)"
+    />
+  </ui-field>
+
+  <ui-field
     label="Connector enabled"
     hint="A disabled connector is kept but is not used for refresh or credential tests."
   >
