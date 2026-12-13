@@ -116,6 +116,7 @@ interface KindForm {
   url: string;
   headers: HeaderRow[];
   allowPrivate: boolean;
+  followRedirects: boolean;
   updatedAt: string | null;
   updatedBy: string | null;
   templateId: string;
@@ -212,6 +213,7 @@ function emptyKindForm(): KindForm {
     url: '',
     headers: [{ name: 'authorization', value: '' }],
     allowPrivate: false,
+    followRedirects: false,
     updatedAt: null,
     updatedBy: null,
     templateId: '',
@@ -572,6 +574,10 @@ export class Connectors implements OnInit {
 
   protected setAllowPrivate(kind: ConnectorKind, value: boolean): void {
     this.patchKind(kind, { allowPrivate: value });
+  }
+
+  protected setFollowRedirects(kind: ConnectorKind, value: boolean): void {
+    this.patchKind(kind, { followRedirects: value });
   }
 
   protected setEnabled(kind: ConnectorKind, value: boolean): void {
@@ -1008,6 +1014,7 @@ export class Connectors implements OnInit {
       url: form.url.trim(),
       headers: headerMapOf(form.headers.filter((row) => row.value !== '')) ?? {},
       allow_private: form.allowPrivate,
+      follow_redirects: form.followRedirects,
     };
     if (kind === 'catalog') {
       config.catalog = catalogConfigFromForm(form.catalog);
@@ -1149,6 +1156,7 @@ function kindFormFromConfig(config: ConnectorConfig, base: KindForm): KindForm {
     url: config.url,
     headers: Object.entries(config.headers).map(([name, value]) => ({ name, value })),
     allowPrivate: config.allow_private,
+    followRedirects: config.follow_redirects,
   };
   if (config.catalog !== undefined && config.catalog !== null) {
     next.catalog = catalogFormFromConfig(config.catalog);

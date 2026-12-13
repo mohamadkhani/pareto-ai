@@ -544,6 +544,7 @@ describe('Providers', () => {
           url: '/v2/usage',
           headers: {},
           allow_private: false,
+          follow_redirects: false,
           balance: {
             balance: '$.balance',
             available: null,
@@ -575,6 +576,7 @@ describe('Providers', () => {
           url: '/models',
           headers: {},
           allow_private: false,
+          follow_redirects: false,
           catalog: {
             entries: '$.data',
             model_id: '$.id',

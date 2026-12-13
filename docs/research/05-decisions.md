@@ -693,6 +693,23 @@ hard gating is an opt-in per credential, because a provider balance can include
 other products (SailResearch shares it with sailboxes) and can be stale.
 `balance_unavailable`/`available: false` shows "unavailable", never `0`.
 
+**Redirects and cookies (user, 2026-12-13):** a connector may opt in to
+following redirects and keeping their cookies (`follow_redirects`, off by
+default). With it on, at most five hops are followed by hand, every hop's
+target goes through the same address guard as the original URL, and one cookie
+jar per provider/kind/credential carries a gate cookie across the hops; a chain
+that reaches the cap while using a cached jar drops that jar and retries once.
+Credential headers are re-sent only to the original host and never across an
+HTTPS-to-HTTP downgrade. A JavaScript browser check (`513`/`517`) is its own
+failure, reports the page title, and is never retried: following the chain
+again cannot pass it.
+
+**Why:** providers behind a WAF (DiamWall on `spiderssense.com`, measured
+2026-12-13) answer the first `GET` with `307` plus a five-minute cookie and the
+payload only after that cookie returns. Refusing redirects makes such a
+connector unusable, while reqwest's built-in redirect policy would follow the
+target without running the address guard.
+
 **Balance policy (user, 2026-11-18):** warn by default — show the balance and a
 low-balance / “runs out in N days” warning, but keep routing unchanged. A hard
 gate is **opt-in per credential** (`balance_gate: warn|block`), for operators
