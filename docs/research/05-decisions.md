@@ -2071,6 +2071,14 @@ first until the operator renames or removes it.
 
 **Consequence:** issuance becomes an operator-scheduled command, so the timer and the reload hook are deployment concerns, and a failed run leaves the previous certificate in place for the next attempt. A host must not both serve the webroot and let the gateway bind port 80 for the same domain. The direct-serving path in D54/D75 stays the default for a gateway that owns its ports.
 
+### D82. A provider may name its reported cost `usage.cost_usd`
+
+**Decision (2026-12-15):** `usage_from_json` reads the reported cost from `usage.cost` (OpenRouter, D79) and, when that key is absent or invalid, from `usage.cost_usd` (martllm). `usage.cost` wins when both are present. Both pass the same non-negative, finite filter: a string, null or negative value leaves the value `NULL`.
+
+**Why:** martllm is an OpenAI-compatible upstream that returns `usage.cost_usd` in the completion body. The parser only knew OpenRouter's key, so every martllm request stored `NULL`: 423 events and 0 reported on the production host, while the same amount was present in the response. The value means the same thing and is already observational only.
+
+**Consequence:** new martllm requests gain a reported cost; existing rows stay `NULL` because response bodies are not stored, so there is no backfill. No schema change; `cost_usd` still drives budgets, token caps and routing.
+
 ## Open questions
 
 1. **Where does the money actually come from?** Team-paid central account, or

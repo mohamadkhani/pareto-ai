@@ -85,7 +85,10 @@ pub fn usage_from_json(value: &serde_json::Value) -> Option<Usage> {
             &["cache_creation_tokens", "cache_creation_input_tokens"],
         ),
         reasoning_tokens: details_int("completion_tokens_details", &["reasoning_tokens"]),
-        reported_cost_usd: non_negative_amount(usage, "cost"),
+        // OpenRouter reports `usage.cost`; a compatible upstream such as
+        // martllm reports the same amount as `usage.cost_usd` (D82).
+        reported_cost_usd: non_negative_amount(usage, "cost")
+            .or_else(|| non_negative_amount(usage, "cost_usd")),
     })
 }
 
@@ -387,6 +390,32 @@ mod tests {
         );
         assert_eq!(
             usage_of(r#"{"usage":{"cost":-1.0}}"#)
+                .unwrap()
+                .reported_cost_usd,
+            None
+        );
+        // martllm names the same amount `cost_usd`; `cost` wins when both exist
+        // (D82).
+        assert_eq!(
+            usage_of(r#"{"usage":{"cost_usd":0.00000375}}"#)
+                .unwrap()
+                .reported_cost_usd,
+            Some(0.00000375)
+        );
+        assert_eq!(
+            usage_of(r#"{"usage":{"cost":0.5,"cost_usd":0.7}}"#)
+                .unwrap()
+                .reported_cost_usd,
+            Some(0.5)
+        );
+        assert_eq!(
+            usage_of(r#"{"usage":{"cost_usd":-0.5}}"#)
+                .unwrap()
+                .reported_cost_usd,
+            None
+        );
+        assert_eq!(
+            usage_of(r#"{"usage":{"cost_usd":"0.5"}}"#)
                 .unwrap()
                 .reported_cost_usd,
             None
