@@ -14,15 +14,22 @@
 //! One JSON document is stored per `(provider, kind)` in
 //! `provider_connectors.config_json`. The top level carries `url`, `headers`
 //! (values may reference the credential secret as `{{secret}}`),
-//! `allow_private`, and the kind-specific section (`catalog`, `balance`, or
-//! `health`). Header *values* are configuration, not a secret store: the
+//! `allow_private`, `follow_redirects` (off by default), and the kind-specific
+//! section (`catalog`, `balance`, or `health`). Header *values* are
+//! configuration, not a secret store: the
 //! secret stays in `provider_credentials.secret_cipher`. The one exception is
 //! the literal `{{secret}}` placeholder, which is substituted at fetch time
 //! and never written anywhere else.
 //!
 //! # Safety rules (D42)
 //!
-//! * Only `http`/`https`; redirects are not followed.
+//! * Only `http`/`https`. A redirect is refused unless the connector sets
+//!   `follow_redirects: true`; then at most [`MAX_REDIRECT_HOPS`] hops are
+//!   followed by hand, every hop goes through the same address guard, and the
+//!   cookie jar carries the provider's gate cookie across the hops. Credential
+//!   headers are only re-sent to the original host. A JavaScript browser check
+//!   (`513`/`517`) is reported as `challenge` and ends the fetch; following the
+//!   redirect chain again cannot pass it.
 //! * Loopback (`127.0.0.0/8`, `::1`), private (`10/8`, `172.16/12`,
 //!   `192.168/16`, `fc00::/7`, CGNAT), and IPv4-mapped addresses are rejected
 //!   unless the connector sets `allow_private: true`.
@@ -32,8 +39,8 @@
 //! * 15 s timeout, 1 MiB response cap, `User-Agent: pareto-ai/<version>`,
 //!   `Accept-Encoding: identity`.
 //! * Response bodies are never logged or persisted. Errors are layer-named
-//!   (`url`, `ssrf`, `resolve`, `connect`, `status`, `body`) and never carry a
-//!   header value or the credential secret.
+//!   (`url`, `ssrf`, `resolve`, `connect`, `status`, `redirect`, `challenge`,
+//!   `body`) and never carry a header value or the credential secret.
 //! * A connector failure never changes prices or routing: catalog/balance work
 //!   runs in its own transaction and a failed fetch writes only a
 //!   `connector_runs` row.
@@ -52,8 +59,9 @@
 //! documents. Numeric strings are normalised (`"2$"` → `2`), and `null` or
 //! unparseable text is an error, never zero (D10).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -130,6 +138,13 @@ pub struct ConnectorConfig {
     /// Allow loopback and private destinations (local test providers only).
     #[serde(default)]
     pub allow_private: bool,
+    /// Opt in to following redirects, keeping cookies across the hops of one
+    /// fetch (D42). Off by default: redirects are refused, as before. This
+    /// carries the redirect-and-cookie handshake some WAFs require; it cannot
+    /// pass a JavaScript browser check (513/517), which is reported as its own
+    /// error and never retried.
+    #[serde(default)]
+    pub follow_redirects: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<CatalogConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -552,6 +567,36 @@ impl ConnectorConfig {
                             .to_string(),
                     );
                 }
+                // A price pointer that repeats the entries path was probably
+                // picked before `entries` was set. It is read inside one entry,
+                // so it can never resolve; name the relative form instead of
+                // letting every entry fail on its own.
+                for (value, field) in [
+                    (catalog.input.as_deref(), "catalog.input"),
+                    (catalog.output.as_deref(), "catalog.output"),
+                    (catalog.cache_read.as_deref(), "catalog.cache_read"),
+                    (catalog.cache_write.as_deref(), "catalog.cache_write"),
+                    (catalog.reasoning.as_deref(), "catalog.reasoning"),
+                    (
+                        catalog.modalities_input.as_deref(),
+                        "catalog.modalities_input",
+                    ),
+                    (
+                        catalog.modalities_output.as_deref(),
+                        "catalog.modalities_output",
+                    ),
+                    (catalog.context_length.as_deref(), "catalog.context_length"),
+                    (catalog.max_output.as_deref(), "catalog.max_output"),
+                ] {
+                    if let Some(pointer) = value
+                        && let Some(relative) = entry_relative_hint(&catalog.entries, pointer)
+                    {
+                        warnings.push(format!(
+                            "{field} repeats the entries path ({}); each entry is read on its own, so use {relative}",
+                            catalog.entries.trim()
+                        ));
+                    }
+                }
                 if !catalog.unit.currency.trim().is_empty()
                     && catalog.unit.display.symbol.trim().is_empty()
                 {
@@ -680,6 +725,28 @@ fn validate_numeric(pointer: &str, field: &str) -> Result<(), ConnectorError> {
     FieldExpr::numeric(pointer, field).map(|_| ())
 }
 
+/// The entry-relative form of a pointer that wrongly repeats the `entries`
+/// path: entries `$.models` and pointer `$.models[1].input` give `$.input`.
+/// `None` when the pointer does not repeat the prefix.
+fn entry_relative_hint(entries: &str, pointer: &str) -> Option<String> {
+    let entries = entries.trim();
+    let pointer = pointer.trim();
+    if entries.is_empty() || pointer == entries {
+        return None;
+    }
+    let rest = pointer.strip_prefix(entries)?;
+    let rest = if let Some(rest) = rest.strip_prefix('[') {
+        let close = rest.find(']')?;
+        &rest[close + 1..]
+    } else {
+        rest.strip_prefix('.')?
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    Some(format!("${rest}"))
+}
+
 // ---------------------------------------------------------------------------
 // Templates
 // ---------------------------------------------------------------------------
@@ -720,6 +787,7 @@ pub fn templates() -> Vec<ConnectorTemplate> {
         url: "https://openrouter.ai/api/v1/models".to_string(),
         headers: BTreeMap::new(),
         allow_private: false,
+        follow_redirects: false,
         catalog: Some(CatalogConfig {
             entries: "$.data".to_string(),
             model_id: "$.id".to_string(),
@@ -756,6 +824,7 @@ pub fn templates() -> Vec<ConnectorTemplate> {
         url: "/api/v1/credits".to_string(),
         headers: BTreeMap::new(),
         allow_private: false,
+        follow_redirects: false,
         catalog: None,
         balance: Some(BalanceConfig {
             balance: "$.data.total_credits - $.data.total_usage".to_string(),
@@ -773,6 +842,7 @@ pub fn templates() -> Vec<ConnectorTemplate> {
         url: "/models".to_string(),
         headers: BTreeMap::new(),
         allow_private: false,
+        follow_redirects: false,
         catalog: Some(CatalogConfig {
             entries: "$.data".to_string(),
             model_id: "$.id".to_string(),
@@ -863,12 +933,32 @@ pub enum FetchError {
     Timeout,
     #[error("status: the provider returned HTTP {0}")]
     Status(u16),
+    /// A WAF browser check (513/517). Distinct from [`Self::Status`] so the
+    /// operator sees what the page asked for, and never retried: following the
+    /// redirect chain again cannot pass a JavaScript challenge.
+    #[error(
+        "challenge: the provider returned HTTP {status}{}; it requires a JavaScript browser \
+         check the connector cannot pass",
+        title_note(.title)
+    )]
+    Challenge { status: u16, title: Option<String> },
+    #[error("redirect: the chain exceeds the {0}-hop cap or loops")]
+    RedirectLimit(usize),
     #[error("body: the response exceeds the 1 MiB cap")]
     TooLarge,
     #[error("body: the response could not be read")]
     Body,
     #[error("header: {0}")]
     Header(String),
+}
+
+/// Formats the optional HTML page title for [`FetchError::Challenge`], bounded
+/// by [`html_title`] so a message stays one line.
+fn title_note(title: &Option<String>) -> String {
+    match title {
+        Some(title) => format!(" (page title: {title})"),
+        None => String::new(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2081,40 +2171,53 @@ pub struct FetchedDocument {
     pub body: String,
 }
 
+/// Hard cap on the redirect hops one opted-in fetch may take (D42). Not a
+/// connector field: five covers the WAF-style "same URL, once" gate this
+/// exists for, and a bigger chain is almost certainly a loop.
+const MAX_REDIRECT_HOPS: usize = 5;
+
+/// Cookie jars kept per connector fetch key, so a provider gate that sets a
+/// short-lived cookie is not re-handshaked on every refresh (D42).
+static REDIRECT_JARS: OnceLock<Mutex<HashMap<String, Arc<reqwest::cookie::Jar>>>> = OnceLock::new();
+
 /// Fetches a connector URL with the merged credential headers, the configured
 /// header templates, and the credential secret.
 ///
-/// The response is capped at [`MAX_RESPONSE_BYTES`]; the body is returned to
-/// the caller but never logged. Failure mode: [`FetchError`] naming the
-/// failing layer.
+/// `jar_key` names the cached cookie jar when the connector opts in to
+/// redirects; `None` keeps no cookies. With `follow_redirects` off the first
+/// redirect is a `status` error, exactly as before. The response is capped at
+/// [`MAX_RESPONSE_BYTES`]; the body is returned to the caller but never logged.
+/// Failure mode: [`FetchError`] naming the failing layer.
 pub async fn fetch_document(
     base_url: &str,
     config: &ConnectorConfig,
     credential_headers: &BTreeMap<String, String>,
     secret: Option<&str>,
     timeout: Duration,
+    jar_key: Option<&str>,
 ) -> Result<FetchedDocument, FetchError> {
-    let url = resolve_url(base_url, &config.url)?;
-    let pinned = guard_url(&url, config.allow_private).await?;
-
-    let mut builder = reqwest::Client::builder()
-        .timeout(timeout)
-        .connect_timeout(CONNECT_TIMEOUT.min(timeout))
-        .user_agent(format!("pareto-ai/{}", env!("CARGO_PKG_VERSION")))
-        // A redirect could point at a blocked address after the guard ran.
-        .redirect(reqwest::redirect::Policy::none());
-    if let Some(address) = pinned {
-        let host = reqwest::Url::parse(&url)
-            .ok()
-            .and_then(|parsed| parsed.host_str().map(str::to_string))
-            .ok_or_else(|| FetchError::InvalidUrl("url has no host".to_string()))?;
-        builder = builder.resolve(&host, address);
+    let url = reqwest::Url::parse(&resolve_url(base_url, &config.url)?)
+        .map_err(|_| FetchError::InvalidUrl("url is not a valid URL".to_string()))?;
+    let headers = merged_headers(config, credential_headers, secret)?;
+    if config.follow_redirects {
+        return fetch_following(&url, config, &headers, timeout, jar_key).await;
     }
-    let client = builder.build().map_err(|_| FetchError::Connect)?;
 
-    let mut request = client
-        .get(&url)
-        .header(reqwest::header::ACCEPT_ENCODING, "identity");
+    let pinned = guard_url(url.as_str(), config.allow_private).await?;
+    let client = build_client(timeout, &url, pinned, None)?;
+    let response = send(&client, &reqwest::Method::GET, &url, &headers).await?;
+    let status = response.status();
+    read_document(response, status, &url).await
+}
+
+/// Collects the request headers once: credential headers, the connector's
+/// header templates with `{{secret}}` substituted, and the implicit bearer
+/// token. Every value here is sensitive and must not cross to another host.
+fn merged_headers(
+    config: &ConnectorConfig,
+    credential_headers: &BTreeMap<String, String>,
+    secret: Option<&str>,
+) -> Result<Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>, FetchError> {
     let mut merged = credential_headers.clone();
     for (name, value) in &config.headers {
         merged.insert(name.clone(), substitute_secret(value, secret)?);
@@ -2126,15 +2229,56 @@ pub async fn fetch_document(
     {
         merged.insert("authorization".to_string(), format!("Bearer {secret}"));
     }
+    let mut headers = Vec::with_capacity(merged.len());
     for (name, value) in &merged {
         let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| FetchError::Header(format!("header {name} is not a valid name")))?;
         let header_value = reqwest::header::HeaderValue::from_str(value)
             .map_err(|_| FetchError::Header(format!("header {name} has an invalid value")))?;
-        request = request.header(header_name, header_value);
+        headers.push((header_name, header_value));
     }
+    Ok(headers)
+}
 
-    let mut response = request.send().await.map_err(|error| {
+/// Builds one client for one hop, pinned to that hop's resolved address.
+fn build_client(
+    timeout: Duration,
+    url: &reqwest::Url,
+    pinned: Option<SocketAddr>,
+    jar: Option<&Arc<reqwest::cookie::Jar>>,
+) -> Result<reqwest::Client, FetchError> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(CONNECT_TIMEOUT.min(timeout))
+        .user_agent(format!("pareto-ai/{}", env!("CARGO_PKG_VERSION")))
+        // Redirects are followed by hand (when opted in), so each target runs
+        // through `guard_url` before a request is built for it.
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(jar) = jar {
+        builder = builder.cookie_provider(Arc::clone(jar));
+    }
+    if let Some(address) = pinned {
+        let host = url
+            .host_str()
+            .ok_or_else(|| FetchError::InvalidUrl("url has no host".to_string()))?;
+        builder = builder.resolve(host, address);
+    }
+    builder.build().map_err(|_| FetchError::Connect)
+}
+
+async fn send(
+    client: &reqwest::Client,
+    method: &reqwest::Method,
+    url: &reqwest::Url,
+    headers: &[(reqwest::header::HeaderName, reqwest::header::HeaderValue)],
+) -> Result<reqwest::Response, FetchError> {
+    let mut request = client
+        .request(method.clone(), url.as_str())
+        .header(reqwest::header::ACCEPT_ENCODING, "identity");
+    for (name, value) in headers {
+        request = request.header(name.clone(), value.clone());
+    }
+    request.send().await.map_err(|error| {
         if error.is_timeout() {
             FetchError::Timeout
         } else if error.is_connect() {
@@ -2142,11 +2286,44 @@ pub async fn fetch_document(
         } else {
             FetchError::Body
         }
-    })?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(FetchError::Status(status.as_u16()));
+    })
+}
+
+async fn read_document(
+    mut response: reqwest::Response,
+    status: reqwest::StatusCode,
+    url: &reqwest::Url,
+) -> Result<FetchedDocument, FetchError> {
+    if status.is_success() {
+        let body = read_capped(&mut response).await?;
+        return Ok(FetchedDocument {
+            url: url.to_string(),
+            status: status.as_u16(),
+            body: String::from_utf8_lossy(&body).into_owned(),
+        });
     }
+    // A browser check is its own failure, named by the page it served. Reading
+    // the body is best-effort: a challenge still has to be reported when the
+    // body is unreadable or oversized.
+    if is_browser_challenge(status) {
+        let title = match read_capped(&mut response).await {
+            Ok(body) => html_title(&String::from_utf8_lossy(&body)),
+            Err(_) => None,
+        };
+        return Err(FetchError::Challenge {
+            status: status.as_u16(),
+            title,
+        });
+    }
+    Err(FetchError::Status(status.as_u16()))
+}
+
+/// True for the two WAF statuses that ask for a JavaScript browser check.
+fn is_browser_challenge(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 513 | 517)
+}
+
+async fn read_capped(response: &mut reqwest::Response) -> Result<Vec<u8>, FetchError> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| FetchError::Body)? {
         if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
@@ -2154,11 +2331,167 @@ pub async fn fetch_document(
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(FetchedDocument {
-        url,
-        status: status.as_u16(),
-        body: String::from_utf8_lossy(&body).into_owned(),
-    })
+    Ok(body)
+}
+
+/// The first HTML `<title>` text, whitespace-collapsed and capped at 120
+/// characters. Purely diagnostic: the page is never executed or persisted.
+fn html_title(body: &str) -> Option<String> {
+    let lower = body.to_ascii_lowercase();
+    let open = lower.find("<title")?;
+    let text_start = open + lower[open..].find('>')? + 1;
+    let text_end = text_start + lower[text_start..].find("</title>")?;
+    let title = body[text_start..text_end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if title.is_empty() {
+        return None;
+    }
+    let mut end = title.len().min(120);
+    while end > 0 && !title.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(title[..end].to_string())
+}
+
+/// Follows a redirect chain by hand, one guarded hop at a time (D42).
+///
+/// Credential headers are re-sent only while the hop stays on the original
+/// URL's host and does not downgrade HTTPS to HTTP. A same-host redirect is
+/// what WAF gates use, and the operator's own headers are what those gates
+/// check; sending the bearer token to a host an open redirect points at would
+/// hand the provider secret to whoever controls that redirect. Cookies are
+/// scoped by the jar itself, so they follow the domain rules of `Set-Cookie`.
+async fn fetch_following(
+    start: &reqwest::Url,
+    config: &ConnectorConfig,
+    headers: &[(reqwest::header::HeaderName, reqwest::header::HeaderValue)],
+    timeout: Duration,
+    jar_key: Option<&str>,
+) -> Result<FetchedDocument, FetchError> {
+    let mut retried = false;
+    loop {
+        let (jar, cached) = match jar_key {
+            Some(key) => cached_jar(key),
+            None => (Arc::new(reqwest::cookie::Jar::default()), false),
+        };
+        match follow_chain(start, config, headers, timeout, &jar).await {
+            // A cached jar can hold a cookie the provider has already retired,
+            // which shows up as a chain that never terminates. Dropping it and
+            // retrying once means a stale jar costs a handshake, never a
+            // wedged refresh.
+            Err(FetchError::RedirectLimit(_)) if cached && !retried => {
+                retried = true;
+                if let Some(key) = jar_key {
+                    forget_jar(key);
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn follow_chain(
+    start: &reqwest::Url,
+    config: &ConnectorConfig,
+    headers: &[(reqwest::header::HeaderName, reqwest::header::HeaderValue)],
+    timeout: Duration,
+    jar: &Arc<reqwest::cookie::Jar>,
+) -> Result<FetchedDocument, FetchError> {
+    let mut url = start.clone();
+    let mut method = reqwest::Method::GET;
+    let mut hops = 0usize;
+    loop {
+        // Every hop is guarded: the pinned address belongs to this hop's host,
+        // so the request cannot land on a blocked address after a redirect.
+        let pinned = guard_url(url.as_str(), config.allow_private).await?;
+        let client = build_client(timeout, &url, pinned, Some(jar))?;
+        let kept = if may_carry_credentials(start, &url) {
+            headers
+        } else {
+            &[]
+        };
+        let response = send(&client, &method, &url, kept).await?;
+        let status = response.status();
+        if !status.is_redirection() {
+            return read_document(response, status, &url).await;
+        }
+        if hops >= MAX_REDIRECT_HOPS {
+            return Err(FetchError::RedirectLimit(MAX_REDIRECT_HOPS));
+        }
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .ok_or(FetchError::Status(status.as_u16()))?;
+        let location = location.to_str().map_err(|_| {
+            FetchError::InvalidUrl("redirect target is not valid ASCII".to_string())
+        })?;
+        let target = url.join(location).map_err(|_| {
+            FetchError::InvalidUrl("redirect target is not a valid URL".to_string())
+        })?;
+        hops += 1;
+        // 303 means "see other" and turns the follow-up into a GET; 307/308
+        // preserve the method (and body). This fetch only ever issues GET, so
+        // the 307/308 branch replays it unchanged.
+        if status == reqwest::StatusCode::SEE_OTHER
+            || (matches!(status.as_u16(), 301 | 302)
+                && method != reqwest::Method::GET
+                && method != reqwest::Method::HEAD)
+        {
+            method = reqwest::Method::GET;
+        }
+        url = target;
+    }
+}
+
+/// True when a hop may receive the connector's credential headers: same host,
+/// and either the same scheme or a plain-HTTP-to-HTTPS upgrade.
+fn may_carry_credentials(start: &reqwest::Url, hop: &reqwest::Url) -> bool {
+    let same_host = match (start.host_str(), hop.host_str()) {
+        (Some(start), Some(hop)) => start.eq_ignore_ascii_case(hop),
+        _ => false,
+    };
+    let safe_scheme =
+        start.scheme() == hop.scheme() || (start.scheme() == "http" && hop.scheme() == "https");
+    same_host && safe_scheme
+}
+
+fn redirect_jars() -> &'static Mutex<HashMap<String, Arc<reqwest::cookie::Jar>>> {
+    REDIRECT_JARS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns the jar cached for one connector fetch key and whether it already
+/// existed.
+fn cached_jar(key: &str) -> (Arc<reqwest::cookie::Jar>, bool) {
+    let mut jars = redirect_jars()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(jar) = jars.get(key) {
+        return (Arc::clone(jar), true);
+    }
+    let jar = Arc::new(reqwest::cookie::Jar::default());
+    jars.insert(key.to_string(), Arc::clone(&jar));
+    (jar, false)
+}
+
+fn forget_jar(key: &str) {
+    redirect_jars()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(key);
+}
+
+/// The cookie-jar cache key for one connector fetch: provider, kind, and
+/// credential. Cookies can be account-scoped, so two credentials on the same
+/// provider must not share a jar. Entries are bounded by the number of
+/// connector/credential pairs and only live for the process lifetime.
+pub fn jar_key(provider_id: &str, kind: ConnectorKind, credential_id: Option<&str>) -> String {
+    format!(
+        "{provider_id}:{}:{}",
+        kind.as_str(),
+        credential_id.unwrap_or("-")
+    )
 }
 
 fn substitute_secret(value: &str, secret: Option<&str>) -> Result<String, FetchError> {
@@ -2698,9 +3031,23 @@ pub async fn sample(
         Some(material) => (&material.headers, Some(material.secret.as_str())),
         None => (&empty, None),
     };
-    let fetched = fetch_document(&base_url, &config, headers, secret, FETCH_TIMEOUT)
-        .await
-        .map_err(|error| ConnectorError::Upstream(error.to_string()))?;
+    let jar = config.follow_redirects.then(|| {
+        jar_key(
+            provider_id,
+            kind,
+            material.as_ref().map(|m| m.credential.id.as_str()),
+        )
+    });
+    let fetched = fetch_document(
+        &base_url,
+        &config,
+        headers,
+        secret,
+        FETCH_TIMEOUT,
+        jar.as_deref(),
+    )
+    .await
+    .map_err(|error| ConnectorError::Upstream(error.to_string()))?;
     let (body, truncated) = truncate_sample(&fetched.body);
     Ok(SampleView {
         kind: kind.as_str().to_string(),
@@ -2742,9 +3089,23 @@ pub async fn test_connector(
         Some(material) => (&material.headers, Some(material.secret.as_str())),
         None => (&empty, None),
     };
-    let fetched = fetch_document(&base_url, &config, headers, secret, FETCH_TIMEOUT)
-        .await
-        .map_err(|error| ConnectorError::Upstream(error.to_string()))?;
+    let jar = config.follow_redirects.then(|| {
+        jar_key(
+            provider_id,
+            kind,
+            material.as_ref().map(|m| m.credential.id.as_str()),
+        )
+    });
+    let fetched = fetch_document(
+        &base_url,
+        &config,
+        headers,
+        secret,
+        FETCH_TIMEOUT,
+        jar.as_deref(),
+    )
+    .await
+    .map_err(|error| ConnectorError::Upstream(error.to_string()))?;
     let document: Value = serde_json::from_str(&fetched.body)
         .map_err(|_| ConnectorError::Invalid("the response is not valid JSON".to_string()))?;
 
@@ -2853,7 +3214,23 @@ pub async fn refresh_prices(
     };
 
     let started_at = catalog::now_ts();
-    let fetched = match fetch_document(&base_url, &config, headers, secret, FETCH_TIMEOUT).await {
+    let jar = config.follow_redirects.then(|| {
+        jar_key(
+            provider_id,
+            ConnectorKind::Catalog,
+            material.as_ref().map(|m| m.credential.id.as_str()),
+        )
+    });
+    let fetched = match fetch_document(
+        &base_url,
+        &config,
+        headers,
+        secret,
+        FETCH_TIMEOUT,
+        jar.as_deref(),
+    )
+    .await
+    {
         Ok(fetched) => fetched,
         Err(error) => {
             let finished_at = catalog::now_ts();
@@ -3072,12 +3449,20 @@ pub async fn refresh_balance(
         .ok_or(ConnectorError::NotFound("credential"))?;
 
     let started_at = catalog::now_ts();
+    let jar = config.follow_redirects.then(|| {
+        jar_key(
+            provider_id,
+            ConnectorKind::Balance,
+            Some(material.credential.id.as_str()),
+        )
+    });
     let fetched = fetch_document(
         &base_url,
         &config,
         &material.headers,
         Some(material.secret.as_str()),
         FETCH_TIMEOUT,
+        jar.as_deref(),
     )
     .await;
     let outcome = match fetched {
@@ -3371,12 +3756,20 @@ pub async fn health_probe(
         .await?
         .ok_or(ConnectorError::NotFound("credential"))?;
     let started = std::time::Instant::now();
+    let jar = config.follow_redirects.then(|| {
+        jar_key(
+            provider_id,
+            ConnectorKind::Health,
+            Some(material.credential.id.as_str()),
+        )
+    });
     let fetched = fetch_document(
         &base_url,
         &config,
         &material.headers,
         Some(material.secret.as_str()),
         FETCH_TIMEOUT,
+        jar.as_deref(),
     )
     .await;
     let latency_ms = started.elapsed().as_millis() as u64;
@@ -3391,6 +3784,11 @@ pub async fn health_probe(
             )
         }
         Err(FetchError::Status(status)) => (false, Some(i64::from(status)), None),
+        // A browser check keeps its HTTP status in the probe result, and the
+        // detail names the page the provider served.
+        Err(error @ FetchError::Challenge { status, .. }) => {
+            (false, Some(i64::from(status)), Some(error.to_string()))
+        }
         Err(error) => (false, None, Some(error.to_string())),
     };
     Ok(Some(crate::probe::ProbeResult {
@@ -3626,6 +4024,7 @@ mod tests {
             url: "/models".to_string(),
             headers: bearer_headers(),
             allow_private: false,
+            follow_redirects: false,
             catalog: Some(CatalogConfig {
                 entries: "$.data".to_string(),
                 model_id: "$.id".to_string(),
@@ -3667,6 +4066,7 @@ mod tests {
             url: "/v2/usage/summary?range=30d".to_string(),
             headers: bearer_headers(),
             allow_private: false,
+            follow_redirects: false,
             catalog: None,
             balance: Some(BalanceConfig {
                 balance: "$.balance".to_string(),
@@ -4142,6 +4542,34 @@ mod tests {
             .headers
             .insert("host".to_string(), "evil".to_string());
         assert!(config.validate(ConnectorKind::Catalog).is_err());
+    }
+
+    /// A price pointer that repeats the entries path is surfaced as a preview
+    /// warning with the entry-relative form, instead of failing every entry.
+    #[test]
+    fn a_pointer_that_repeats_the_entries_path_is_flagged_for_preview() {
+        let mut config = cents_catalog_config();
+        let catalog = config.catalog.as_mut().expect("catalog");
+        catalog.entries = "$.models".to_string();
+        catalog.model_id = "$.modelId".to_string();
+        catalog.input = Some("$.models[1].input".to_string());
+        catalog.output = Some("$.output".to_string());
+
+        let warnings = config
+            .validate_present(ConnectorKind::Catalog)
+            .expect("well-formed");
+        assert!(
+            warnings.iter().any(|warning| warning
+                .contains("catalog.input repeats the entries path")
+                && warning.contains("use $.input")),
+            "{warnings:?}"
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.contains("catalog.output repeats")),
+            "a relative pointer is left alone: {warnings:?}"
+        );
     }
 
     #[test]
@@ -4936,6 +5364,433 @@ mod tests {
             }
         });
         addr
+    }
+
+    /// One canned HTTP response for [`spawn_scripted_server`].
+    struct ScriptedResponse {
+        status: &'static str,
+        headers: Vec<(&'static str, String)>,
+        body: &'static str,
+    }
+
+    impl ScriptedResponse {
+        fn new(status: &'static str, body: &'static str) -> Self {
+            Self {
+                status,
+                headers: Vec::new(),
+                body,
+            }
+        }
+
+        fn header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+            self.headers.push((name, value.into()));
+            self
+        }
+    }
+
+    /// Serves one canned status/headers/body per connection, in order, and
+    /// records every raw request so a test can assert what each redirect hop
+    /// sent and that a refused hop was never requested.
+    async fn spawn_scripted_server(
+        responses: Vec<ScriptedResponse>,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind scripted listener");
+        let addr = listener.local_addr().expect("scripted listener address");
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&seen);
+        tokio::spawn(async move {
+            for response in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                captured
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(String::from_utf8_lossy(&buf).to_string());
+                let mut head = format!(
+                    "HTTP/1.1 {}\r\ncontent-length: {}\r\nconnection: close\r\n",
+                    response.status,
+                    response.body.len()
+                );
+                for (name, value) in &response.headers {
+                    head.push_str(&format!("{name}: {value}\r\n"));
+                }
+                head.push_str("\r\n");
+                head.push_str(response.body);
+                let _ = stream.write_all(head.as_bytes()).await;
+            }
+        });
+        (addr, seen)
+    }
+
+    fn redirect_config(url: String, follow_redirects: bool) -> ConnectorConfig {
+        ConnectorConfig {
+            url,
+            headers: BTreeMap::new(),
+            allow_private: true,
+            follow_redirects,
+            ..ConnectorConfig::default()
+        }
+    }
+
+    fn redirect_to(location: &str) -> ScriptedResponse {
+        ScriptedResponse::new("307 Temporary Redirect", "").header("location", location.to_string())
+    }
+
+    /// (a) With the flag off the first 3xx stays the same `status` error as
+    /// before and the target is never requested.
+    #[tokio::test]
+    async fn a_redirect_is_refused_when_follow_redirects_is_off() {
+        let (addr, seen) = spawn_scripted_server(vec![
+            redirect_to("/models"),
+            ScriptedResponse::new("200 OK", r#"{"data":[]}"#),
+        ])
+        .await;
+        let config = redirect_config(format!("http://{addr}/models"), false);
+        let error = fetch_document(
+            &format!("http://{addr}"),
+            &config,
+            &BTreeMap::new(),
+            None,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .expect_err("a redirect is refused");
+        assert_eq!(error, FetchError::Status(307));
+        assert_eq!(
+            seen.lock().unwrap_or_else(|p| p.into_inner()).len(),
+            1,
+            "the redirect target is never requested"
+        );
+    }
+
+    /// (b) A 307 that sets the gate cookie is followed to the 200, and the
+    /// second hop sends the cookie back.
+    #[tokio::test]
+    async fn a_followed_redirect_sends_the_cookie_back_on_the_next_hop() {
+        let (addr, seen) = spawn_scripted_server(vec![
+            redirect_to("/models").header("set-cookie", "__diamwall=abc123; Path=/"),
+            ScriptedResponse::new("200 OK", r#"{"data":[{"id":"m1"}]}"#),
+        ])
+        .await;
+        let config = redirect_config(format!("http://{addr}/models"), true);
+        let fetched = fetch_document(
+            &format!("http://{addr}/v1"),
+            &config,
+            &BTreeMap::new(),
+            None,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .expect("the redirect chain completes");
+        assert_eq!(fetched.status, 200);
+        assert_eq!(fetched.url, format!("http://{addr}/models"));
+        assert_eq!(fetched.body, r#"{"data":[{"id":"m1"}]}"#);
+
+        let requests = seen.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(requests.len(), 2);
+        assert!(
+            !requests[0].to_ascii_lowercase().contains("cookie:"),
+            "the first hop has no cookie yet"
+        );
+        assert!(
+            requests[1]
+                .to_ascii_lowercase()
+                .contains("cookie: __diamwall=abc123"),
+            "the second hop echoes the cookie"
+        );
+    }
+
+    /// (c) A chain that never ends stops at the hop cap instead of hanging.
+    #[tokio::test]
+    async fn a_redirect_loop_stops_at_the_hop_cap() {
+        let responses = (0..=MAX_REDIRECT_HOPS)
+            .map(|_| redirect_to("/loop"))
+            .collect();
+        let (addr, seen) = spawn_scripted_server(responses).await;
+        let config = redirect_config(format!("http://{addr}/loop"), true);
+        let error = fetch_document(
+            &format!("http://{addr}"),
+            &config,
+            &BTreeMap::new(),
+            None,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .expect_err("the chain is capped");
+        assert_eq!(error, FetchError::RedirectLimit(MAX_REDIRECT_HOPS));
+        assert_eq!(
+            seen.lock().unwrap_or_else(|p| p.into_inner()).len(),
+            MAX_REDIRECT_HOPS + 1
+        );
+    }
+
+    /// (d) Every hop is guarded, so a redirect aimed at a blocked address is
+    /// refused even though the origin is a permitted loopback provider, and
+    /// the blocked hop is never requested.
+    #[tokio::test]
+    async fn a_redirect_to_a_blocked_address_is_refused() {
+        let (addr, seen) = spawn_scripted_server(vec![redirect_to(
+            "http://169.254.169.254/latest/meta-data/",
+        )])
+        .await;
+        let config = redirect_config(format!("http://{addr}/models"), true);
+        let error = fetch_document(
+            &format!("http://{addr}"),
+            &config,
+            &BTreeMap::new(),
+            None,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .expect_err("the target is blocked");
+        assert!(matches!(error, FetchError::Blocked(_)), "{error}");
+        assert_eq!(
+            seen.lock().unwrap_or_else(|p| p.into_inner()).len(),
+            1,
+            "the blocked hop is never requested"
+        );
+    }
+
+    /// A JavaScript browser check is reported with the page title, ends the
+    /// chain on the spot, and does not trigger the cached-jar retry.
+    #[tokio::test]
+    async fn a_browser_challenge_ends_the_chain_without_a_retry() {
+        let key = "test:challenge:c1".to_string();
+        let _ = cached_jar(&key);
+        let (addr, seen) = spawn_scripted_server(vec![
+            ScriptedResponse::new(
+                "513 (Request Header Fields Too Large)",
+                "<html><head><title>Verifying your browser</title></head><body>…</body></html>",
+            ),
+            ScriptedResponse::new("200 OK", r#"{"ok":true}"#),
+        ])
+        .await;
+        let config = redirect_config(format!("http://{addr}/models"), true);
+        let error = fetch_document(
+            &format!("http://{addr}"),
+            &config,
+            &BTreeMap::new(),
+            None,
+            Duration::from_secs(5),
+            Some(&key),
+        )
+        .await
+        .expect_err("a browser check cannot be passed");
+        assert_eq!(
+            error,
+            FetchError::Challenge {
+                status: 513,
+                title: Some("Verifying your browser".to_string()),
+            }
+        );
+        let message = error.to_string();
+        assert!(message.contains("HTTP 513"), "{message}");
+        assert!(
+            message.contains("page title: Verifying your browser"),
+            "{message}"
+        );
+        assert_eq!(
+            seen.lock().unwrap_or_else(|p| p.into_inner()).len(),
+            1,
+            "the challenge ends the chain and is never retried"
+        );
+        assert!(
+            cached_jar(&key).1,
+            "the challenge keeps the cached jar instead of resetting it"
+        );
+    }
+
+    /// 517 is the same browser check, and a page without a title still reports
+    /// the status instead of falling back to a bare `status` error.
+    #[tokio::test]
+    async fn a_browser_challenge_without_a_title_is_still_a_challenge() {
+        let (addr, seen) = spawn_scripted_server(vec![ScriptedResponse::new(
+            "517 (Challenge)",
+            "Access Denied",
+        )])
+        .await;
+        let config = redirect_config(format!("http://{addr}/models"), false);
+        let error = fetch_document(
+            &format!("http://{addr}"),
+            &config,
+            &BTreeMap::new(),
+            None,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .expect_err("517 is a challenge");
+        assert_eq!(
+            error,
+            FetchError::Challenge {
+                status: 517,
+                title: None,
+            }
+        );
+        assert!(error.to_string().contains("517"), "{error}");
+        assert_eq!(
+            seen.lock().unwrap_or_else(|p| p.into_inner()).len(),
+            1,
+            "a challenge is requested once"
+        );
+    }
+
+    /// A cached jar that produces a chain at the cap is dropped and the fetch
+    /// retried once, so a stale cookie costs a handshake, not a refresh.
+    #[tokio::test]
+    async fn a_stale_cached_jar_is_dropped_and_the_fetch_retried_once() {
+        let key = "test:stale-jar:c1".to_string();
+        let _ = cached_jar(&key);
+        let mut responses: Vec<ScriptedResponse> = (0..=MAX_REDIRECT_HOPS)
+            .map(|_| redirect_to("/loop"))
+            .collect();
+        responses.push(ScriptedResponse::new("200 OK", r#"{"ok":true}"#));
+        let (addr, seen) = spawn_scripted_server(responses).await;
+        let config = redirect_config(format!("http://{addr}/loop"), true);
+        let fetched = fetch_document(
+            &format!("http://{addr}"),
+            &config,
+            &BTreeMap::new(),
+            None,
+            Duration::from_secs(5),
+            Some(&key),
+        )
+        .await
+        .expect("the retry succeeds");
+        assert_eq!(fetched.body, r#"{"ok":true}"#);
+        assert_eq!(
+            seen.lock().unwrap_or_else(|p| p.into_inner()).len(),
+            MAX_REDIRECT_HOPS + 2,
+            "one capped chain plus one request on the fresh jar"
+        );
+    }
+
+    /// The bearer token and the operator's headers stay on the original host;
+    /// only an HTTPS upgrade of that same host keeps them.
+    #[test]
+    fn credential_headers_stay_on_the_original_host() {
+        let url = |raw: &str| reqwest::Url::parse(raw).expect("url");
+        let https = url("https://api.provider.test/v1/models");
+        assert!(may_carry_credentials(
+            &https,
+            &url("https://api.provider.test/v1/other")
+        ));
+        assert!(may_carry_credentials(
+            &https,
+            &url("https://API.PROVIDER.TEST/v1/other")
+        ));
+        assert!(!may_carry_credentials(
+            &https,
+            &url("https://cdn.other.test/models")
+        ));
+        assert!(
+            !may_carry_credentials(&https, &url("http://api.provider.test/v1")),
+            "no HTTPS-to-HTTP downgrade"
+        );
+        assert!(may_carry_credentials(
+            &url("http://api.provider.test/v1"),
+            &url("https://api.provider.test/v1")
+        ));
+    }
+
+    /// The two operator actions after a sample — "Preview prices" and the price
+    /// refresh — take the same redirect-and-cookie gate the sample does.
+    #[tokio::test]
+    async fn a_price_preview_and_refresh_follow_the_redirect_gate() {
+        use crate::test_support::TestApp;
+
+        let (addr, seen) = spawn_scripted_server(vec![
+            redirect_to("/api/pricing").header("set-cookie", "__diamwall=abc123; Path=/"),
+            ScriptedResponse::new(
+                "200 OK",
+                r#"{"data":[{"id":"alpha","pricing":{"input":1.5,"output":2.5}}]}"#,
+            ),
+            ScriptedResponse::new(
+                "200 OK",
+                r#"{"data":[{"id":"alpha","pricing":{"input":2.0,"output":2.5}}]}"#,
+            ),
+        ])
+        .await;
+        let app = TestApp::new().await;
+        let pool = &app.state.pool;
+        insert_provider(pool, "gated", &format!("http://{addr}")).await;
+        let catalog = serde_json::json!({
+            "url": "/api/pricing",
+            "allow_private": true,
+            "follow_redirects": true,
+            "catalog": {
+                "entries": "$.data",
+                "model_id": "$.id",
+                "input": "$.pricing.input",
+                "output": "$.pricing.output",
+            }
+        });
+        sqlx::query(
+            "INSERT INTO provider_connectors (provider_id, kind, config_json, enabled) \
+             VALUES (?, 'catalog', ?, 1)",
+        )
+        .bind("gated")
+        .bind(catalog.to_string())
+        .execute(pool)
+        .await
+        .expect("connector");
+
+        let preview = test_connector(
+            pool,
+            &app.state.secrets,
+            "gated",
+            ConnectorKind::Catalog,
+            None,
+            None,
+        )
+        .await
+        .expect("preview");
+        assert!(preview.ok, "{:?}", preview.errors);
+        assert_eq!(preview.matched, Some(1));
+
+        insert_model_and_offering(pool, "gated", "alpha-model", "alpha").await;
+        let refresh = refresh_prices(pool, &app.state.secrets, None, "gated", None)
+            .await
+            .expect("refresh");
+        assert!(refresh.ok);
+        assert_eq!((refresh.created, refresh.updated), (1, 0));
+
+        let requests = seen.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(
+            requests.len(),
+            3,
+            "two hops for the preview, then the refresh reuses the cached jar"
+        );
+        for request in &requests[1..] {
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("cookie: __diamwall=abc123"),
+                "the gate cookie is sent on every later request"
+            );
+        }
     }
 
     /// Acceptance: one event per changed offering, with old and new components;

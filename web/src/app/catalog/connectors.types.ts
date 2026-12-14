@@ -17,6 +17,11 @@ export interface ConnectorConfig {
   headers: Record<string, string>;
   /** Allow loopback and private destinations (local test providers only). */
   allow_private: boolean;
+  /**
+   * Opt in to following redirects and keeping their cookies. Off by default:
+   * redirects are refused unless the provider is behind such a gate (D42).
+   */
+  follow_redirects: boolean;
   catalog?: CatalogConfig | null;
   balance?: BalanceConfig | null;
   health?: HealthConfig | null;
@@ -270,6 +275,7 @@ export function emptyConnectorConfig(kind: ConnectorKind): ConnectorConfig {
     url: '',
     headers: { authorization: 'Bearer {{secret}}' },
     allow_private: false,
+    follow_redirects: false,
     catalog:
       kind === 'catalog'
         ? {
