@@ -2046,6 +2046,14 @@ first until the operator renames or removes it.
 
 **Consequence:** the same name can resolve to different targets for different callers by design; a personal alias that shadows a callable id hides that id for its owner, and revoking the target's grants later makes the alias answer `403` rather than falling back to the global; the real id stays hidden from that owner's listing. Global aliases keep the old write-time restrictions and the later-discovery hiding rule. `1003` is changed only by the new `1005` migration.
 
+### D81. `pareto-acme` issues certificates through a webroot when a proxy owns port 80
+
+**Decision (2026-12-14):** a second binary in the gateway crate, `pareto-acme`, uses the existing `AcmeProvider` and `CertStore` to issue or renew one domain. It publishes the HTTP-01 key authorization as `<GATEWAY_HTTP01_WEBROOT>/.well-known/acme-challenge/<token>` instead of binding port 80, writes `<data>/tls/fullchain.pem` and `privkey.pem`, and exits after one decision: obtain when nothing is stored, renew inside the 30-day margin, otherwise report the expiry. The reverse proxy serves the challenge path and reloads when the files change. The gateway's own listener, `GATEWAY_HTTP01_ON_DEMAND`, and its HTTPS server are unchanged.
+
+**Why:** on a host where nginx owns ports 80 and 443, the gateway cannot bind 80 and a second ACME client would duplicate account, order, and renewal logic. A webroot token needs no port, no privilege beyond writing the document root, and no change to the running service; the certificate still comes from the code that already serves the gateway.
+
+**Consequence:** issuance becomes an operator-scheduled command, so the timer and the reload hook are deployment concerns, and a failed run leaves the previous certificate in place for the next attempt. A host must not both serve the webroot and let the gateway bind port 80 for the same domain. The direct-serving path in D54/D75 stays the default for a gateway that owns its ports.
+
 ## Open questions
 
 1. **Where does the money actually come from?** Team-paid central account, or

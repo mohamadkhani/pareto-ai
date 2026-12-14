@@ -148,6 +148,29 @@ are not supported: the first two are accepted and ignored, the rest are rejected
 with a 400. `count_tokens` returns the gateway's reservation estimate, not an
 exact Anthropic tokenizer.
 
+### Behind a reverse proxy
+
+When another web server owns ports 80 and 443, it terminates TLS and the
+gateway never binds port 80. `pareto-acme` (a second binary in the same crate)
+obtains the certificate with the same ACME implementation and writes
+`<data>/tls/fullchain.pem` and `privkey.pem`; the web server serves the
+challenge and loads the files.
+
+```bash
+GATEWAY_PUBLIC_DOMAIN=app.example.com \
+GATEWAY_HTTP01_WEBROOT=/var/www/acme \
+GATEWAY_DATA_DIR=/var/lib/app \
+GATEWAY_ACME_EMAIL=you@example.com \
+pareto-acme
+```
+
+The web server must map `/.well-known/acme-challenge/` to
+`/var/www/acme/.well-known/acme-challenge/`, serve the file bytes unchanged,
+and reload after `<data>/tls/fullchain.pem` changes. Run `pareto-acme` from a
+daily timer: it prints the stored expiry and makes no network call until the
+certificate is inside the 30-day renewal margin, then renews it. It binds no
+port and never starts or restarts the gateway (decision D81).
+
 ### Model aliases
 
 An alias is an alternate public name for a catalog model or a combo. A **global**
@@ -257,6 +280,7 @@ set to start on the machine you are sitting at.
 | `GATEWAY_ACME_EMAIL` | unset | Contact address registered with the ACME account (Let's Encrypt expiry notices). Optional but recommended. |
 | `GATEWAY_HTTPS_PORT` | `443` | Port HTTPS is served on. Port 80 stays reserved for ACME HTTP-01 challenges and the HTTP→HTTPS redirect, unless `GATEWAY_HTTP01_ON_DEMAND=1`. |
 | `GATEWAY_HTTP01_ON_DEMAND` | unset | Set to `1` to bind port 80 only while an ACME HTTP-01 challenge is being answered, and release it as soon as the attempt ends. A start with a usable stored certificate never binds port 80; each renewal attempt reopens it briefly about 30 days before expiry. Between attempts there is no process on port 80 and no HTTP→HTTPS redirect. The process must keep `CAP_NET_BIND_SERVICE` for its lifetime. Without the variable, port 80 stays bound for challenges and redirects (D75). |
+| `GATEWAY_HTTP01_WEBROOT` | unset | Read by `pareto-acme`, not the server: absolute document root where the HTTP-01 token is written instead of binding port 80. The reverse proxy must serve `/.well-known/acme-challenge/` from it (D81). |
 | `GATEWAY_ACME_DIRECTORY` | Let's Encrypt production | ACME directory URL. Use `https://acme-staging-v02.api.letsencrypt.org/directory` for a staging dry run. |
 | `GATEWAY_TRUSTED_PROXY` | unset | Comma-separated IPv4/IPv6 CIDRs of reverse proxies allowed to vouch for the client address via `X-Forwarded-For`/`X-Real-IP` (e.g. `10.0.0.0/8,127.0.0.1/32`). This decides the client IP used for login rate limiting and audit rows: when unset, the peer address is the client and those headers are ignored ([review finding 4](docs/reviews/2026-11-16-m1-backend.md)). Startup warns when listening on a non-loopback address without it. |
 | `GATEWAY_MAX_BODY_BYTES` | `33554432` (32 MiB) | Largest `POST /v1/chat/completions` or `POST /v1/messages` request body. The only conversation-length bound: there is no message-count limit (D62). |
