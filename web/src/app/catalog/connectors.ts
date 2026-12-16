@@ -135,7 +135,6 @@ interface SampleState {
   url: string;
   status: number;
   bytes: number;
-  truncated: boolean;
   fetchedAt: string;
   document: unknown;
   error: string | null;
@@ -1292,7 +1291,6 @@ function toSampleState(view: SampleView): SampleState {
       url: view.url,
       status: view.status,
       bytes: view.bytes,
-      truncated: view.truncated,
       fetchedAt: view.fetched_at,
       document: JSON.parse(view.body) as unknown,
       error: null,
@@ -1302,7 +1300,6 @@ function toSampleState(view: SampleView): SampleState {
       url: view.url,
       status: view.status,
       bytes: view.bytes,
-      truncated: view.truncated,
       fetchedAt: view.fetched_at,
       document: undefined,
       error: 'The response is not valid JSON.',
@@ -1315,7 +1312,6 @@ function sampleError(err: unknown): SampleState {
     url: '',
     status: 0,
     bytes: 0,
-    truncated: false,
     fetchedAt: new Date().toISOString(),
     document: undefined,
     error: describeError(err, 'Fetching the sample failed.'),

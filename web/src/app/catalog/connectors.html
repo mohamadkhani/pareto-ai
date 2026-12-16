@@ -750,9 +750,6 @@
         <summary>
           Sample · {{ sample.status }} · {{ sample.bytes }} bytes ·
           {{ formatTime(sample.fetchedAt) }}
-          @if (sample.truncated) {
-            <ui-badge tone="warning">truncated</ui-badge>
-          }
         </summary>
         <app-json-tree
           [value]="sample.document"

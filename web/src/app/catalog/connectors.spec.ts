@@ -158,7 +158,6 @@ const sample: SampleView = {
   url: 'https://api.example.com/v1/models',
   status: 200,
   bytes: 120,
-  truncated: false,
   body: JSON.stringify({
     data: [
       {

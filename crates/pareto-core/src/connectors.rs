@@ -77,10 +77,13 @@ use crate::secrets::SecretBox;
 /// One fetch round trip, from connect to body.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Hard cap on a connector response body.
+/// Hard cap on a connector response body, in upstream bytes. The sample
+/// endpoint returns the whole document, because a body cut mid-array or
+/// mid-string is not JSON and the dialog that picks paths from it parses what
+/// it receives. The JSON response carrying that body is larger than this cap:
+/// every quote and backslash in the document is escaped again, so the sample
+/// response can approach twice this size.
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
-/// The sample endpoint returns at most this much of the raw document.
-pub const SAMPLE_LIMIT_BYTES: usize = 200 * 1024;
 /// Balance refresh interval when the connector does not set one.
 pub const DEFAULT_REFRESH_SECONDS: u64 = 900;
 pub const MIN_REFRESH_SECONDS: u64 = 60;
@@ -1019,14 +1022,16 @@ pub struct ConnectorDraft {
     pub credential_id: Option<String>,
 }
 
-/// `POST .../sample` response: the raw document, truncated for the UI tree.
+/// `POST .../sample` response: the raw document. It is bounded by
+/// [`MAX_RESPONSE_BYTES`] of upstream bytes, and the serialized response is
+/// larger once those bytes are escaped into the `body` string, so this view is
+/// not capped at [`MAX_RESPONSE_BYTES`] on the wire.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SampleView {
     pub kind: String,
     pub url: String,
     pub status: u16,
     pub bytes: usize,
-    pub truncated: bool,
     pub body: String,
     pub fetched_at: String,
 }
@@ -2185,9 +2190,9 @@ static REDIRECT_JARS: OnceLock<Mutex<HashMap<String, Arc<reqwest::cookie::Jar>>>
 ///
 /// `jar_key` names the cached cookie jar when the connector opts in to
 /// redirects; `None` keeps no cookies. With `follow_redirects` off the first
-/// redirect is a `status` error, exactly as before. The response is capped at
-/// [`MAX_RESPONSE_BYTES`]; the body is returned to the caller but never logged.
-/// Failure mode: [`FetchError`] naming the failing layer.
+/// redirect is a `status` error, exactly as before. The upstream body is
+/// capped at [`MAX_RESPONSE_BYTES`]; it is returned to the caller but never
+/// logged. Failure mode: [`FetchError`] naming the failing layer.
 pub async fn fetch_document(
     base_url: &str,
     config: &ConnectorConfig,
@@ -2505,18 +2510,6 @@ fn substitute_secret(value: &str, secret: Option<&str>) -> Result<String, FetchE
         )
     })?;
     Ok(value.replace(PLACEHOLDER, secret))
-}
-
-/// Truncates a body to [`SAMPLE_LIMIT_BYTES`] at a UTF-8 boundary.
-pub fn truncate_sample(body: &str) -> (String, bool) {
-    if body.len() <= SAMPLE_LIMIT_BYTES {
-        return (body.to_string(), false);
-    }
-    let mut end = SAMPLE_LIMIT_BYTES;
-    while end > 0 && !body.is_char_boundary(end) {
-        end -= 1;
-    }
-    (body[..end].to_string(), true)
 }
 
 // ---------------------------------------------------------------------------
@@ -3004,8 +2997,8 @@ async fn provider_base_url(pool: &SqlitePool, provider_id: &str) -> Result<Strin
 // Sample and test
 // ---------------------------------------------------------------------------
 
-/// Fetches a connector document and returns a truncated raw body. A draft
-/// config may be tested before it is saved.
+/// Fetches a connector document and returns its raw body. A draft config may
+/// be tested before it is saved.
 pub async fn sample(
     pool: &SqlitePool,
     secrets: &SecretBox,
@@ -3048,14 +3041,12 @@ pub async fn sample(
     )
     .await
     .map_err(|error| ConnectorError::Upstream(error.to_string()))?;
-    let (body, truncated) = truncate_sample(&fetched.body);
     Ok(SampleView {
         kind: kind.as_str().to_string(),
         url: fetched.url,
         status: fetched.status,
         bytes: fetched.body.len(),
-        truncated,
-        body,
+        body: fetched.body,
         fetched_at: catalog::now_ts(),
     })
 }
@@ -4898,6 +4889,44 @@ mod tests {
         assert_eq!(classify_ip(mapped, false), Err(BlockReason::Private));
     }
 
+    /// The sample endpoint returns whatever `fetch_document` hands back, so
+    /// the fetch cap is the only bound on a large document. Exactly too large
+    /// is accepted; one byte over is refused instead of being cut.
+    #[tokio::test]
+    async fn a_response_at_the_cap_is_accepted_and_one_byte_over_is_refused() {
+        use crate::test_support::spawn_static_server;
+
+        let at_cap = "x".repeat(MAX_RESPONSE_BYTES);
+        let (addr, _) = spawn_static_server("200 OK", &at_cap).await;
+        let config = redirect_config(format!("http://{addr}/models"), false);
+        let fetched = fetch_document(
+            &format!("http://{addr}"),
+            &config,
+            &BTreeMap::new(),
+            None,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .expect("a body of exactly the cap is accepted");
+        assert_eq!(fetched.body.len(), MAX_RESPONSE_BYTES);
+
+        let over_cap = "x".repeat(MAX_RESPONSE_BYTES + 1);
+        let (addr, _) = spawn_static_server("200 OK", &over_cap).await;
+        let config = redirect_config(format!("http://{addr}/models"), false);
+        let error = fetch_document(
+            &format!("http://{addr}"),
+            &config,
+            &BTreeMap::new(),
+            None,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .expect_err("a body over the cap is refused");
+        assert_eq!(error, FetchError::TooLarge);
+    }
+
     #[test]
     fn urls_resolve_relative_paths_against_the_provider_origin() {
         assert_eq!(
@@ -4914,18 +4943,6 @@ mod tests {
         );
         assert!(resolve_url("https://api.example.com/v1", "models").is_err());
         assert!(resolve_url("https://api.example.com/v1", "").is_err());
-    }
-
-    #[test]
-    fn sample_truncation_keeps_utf8_boundaries() {
-        let (body, truncated) = truncate_sample("short");
-        assert!(!truncated);
-        assert_eq!(body, "short");
-        let long = "é".repeat(SAMPLE_LIMIT_BYTES);
-        let (body, truncated) = truncate_sample(&long);
-        assert!(truncated);
-        assert!(body.len() <= SAMPLE_LIMIT_BYTES);
-        assert!(body.is_char_boundary(body.len()));
     }
 
     #[test]

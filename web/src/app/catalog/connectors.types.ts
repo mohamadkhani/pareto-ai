@@ -152,13 +152,12 @@ export interface ConnectorDraft {
   credential_id?: string;
 }
 
-/** `POST .../connectors/{kind}/sample`: the raw document, truncated. */
+/** `POST .../connectors/{kind}/sample`: the raw document, capped at 1 MiB. */
 export interface SampleView {
   kind: ConnectorKind;
   url: string;
   status: number;
   bytes: number;
-  truncated: boolean;
   /** Raw JSON text; parse in the UI for the tree. */
   body: string;
   fetched_at: string;

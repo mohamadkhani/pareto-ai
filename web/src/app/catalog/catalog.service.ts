@@ -425,8 +425,8 @@ export class CatalogService {
   }
 
   /**
-   * Fetches a raw sample for the draft config (≤200 KiB). The body is JSON
-   * text; parsing happens in the dialog. Writes nothing.
+   * Fetches the raw document for the draft config (capped at 1 MiB). The body
+   * is JSON text; parsing happens in the dialog. Writes nothing.
    */
   sampleConnector(
     providerId: string,
