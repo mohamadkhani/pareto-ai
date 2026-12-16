@@ -324,19 +324,20 @@ fn tool_use_call(block: &Value) -> Result<Value, TranslateError> {
 }
 
 /// A user message: `tool_result` blocks become tool-role messages (in order,
-/// immediately after the assistant turn), everything else becomes the user
-/// message that follows them.
+/// immediately after the assistant turn), everything else — including the
+/// images a tool result carries — becomes the user message that follows them.
 fn user_messages(content: &Value, out: &mut Vec<Value>) -> Result<(), TranslateError> {
     match content {
         Value::String(text) => out.push(json!({ "role": "user", "content": text })),
         Value::Array(blocks) => {
             let mut tool_messages: Vec<Value> = Vec::new();
+            let mut hoisted: Vec<Value> = Vec::new();
             let mut parts: Vec<Value> = Vec::new();
             for block in blocks {
                 match block_type(block)? {
                     "text" => parts.push(json!({ "type": "text", "text": text_of(block)? })),
                     "image" => parts.push(image_part(block)?),
-                    "tool_result" => tool_messages.push(tool_result_message(block)?),
+                    "tool_result" => tool_result_message(block, &mut tool_messages, &mut hoisted)?,
                     "thinking" | "redacted_thinking" => {}
                     other => {
                         return Err(TranslateError::UnsupportedContent(format!(
@@ -346,7 +347,8 @@ fn user_messages(content: &Value, out: &mut Vec<Value>) -> Result<(), TranslateE
                 }
             }
             out.extend(tool_messages);
-            if let Some(content) = collapse_parts(parts) {
+            hoisted.extend(parts);
+            if let Some(content) = collapse_parts(hoisted) {
                 out.push(json!({ "role": "user", "content": content }));
             }
         }
@@ -425,10 +427,16 @@ fn image_part(block: &Value) -> Result<Value, TranslateError> {
     }
 }
 
-/// One `tool_result` block → one OpenAI tool-role message. Only text content
-/// is flattened; images or other blocks inside the result are rejected,
-/// because the internal shape has no place for them.
-fn tool_result_message(block: &Value) -> Result<Value, TranslateError> {
+/// One `tool_result` block → one OpenAI tool-role message, plus the images it
+/// carries. The tool message holds text only, so each image is pushed to
+/// `hoisted` for the user message that follows the tool results; documents and
+/// any other block type are rejected, because the internal shape has no place
+/// for them.
+fn tool_result_message(
+    block: &Value,
+    tool_messages: &mut Vec<Value>,
+    hoisted: &mut Vec<Value>,
+) -> Result<(), TranslateError> {
     let tool_use_id = block
         .get("tool_use_id")
         .and_then(Value::as_str)
@@ -447,9 +455,11 @@ fn tool_result_message(block: &Value) -> Result<Value, TranslateError> {
                     Some("text") => {
                         texts.push(part.get("text").and_then(Value::as_str).unwrap_or(""))
                     }
+                    Some("image") => hoisted.push(image_part(part)?),
                     _ => {
                         return Err(TranslateError::UnsupportedContent(
-                            "only text content is accepted inside a tool_result".to_string(),
+                            "only text and image content is accepted inside a tool_result"
+                                .to_string(),
                         ));
                     }
                 }
@@ -458,15 +468,17 @@ fn tool_result_message(block: &Value) -> Result<Value, TranslateError> {
         }
         Some(_) => {
             return Err(TranslateError::Invalid(
-                "tool_result `content` must be a string or an array of text blocks".to_string(),
+                "tool_result `content` must be a string or an array of text and image blocks"
+                    .to_string(),
             ));
         }
     };
-    Ok(json!({
+    tool_messages.push(json!({
         "role": "tool",
         "tool_call_id": tool_use_id,
         "content": content
-    }))
+    }));
+    Ok(())
 }
 
 /// The system prompt: a string, or text blocks joined with [`TEXT_JOIN`].
@@ -716,6 +728,110 @@ mod tests {
     }
 
     #[test]
+    fn images_inside_tool_results_move_into_the_following_user_message() {
+        let translation = parse(json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {"path": "a.png"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                        {"type": "text", "text": "the image"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA"}}
+                    ]},
+                    {"type": "text", "text": "what is it?"}
+                ]}
+            ]
+        }));
+        assert_eq!(
+            translation.body["messages"],
+            json!([
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "toolu_1", "type": "function",
+                     "function": {"name": "read", "arguments": "{\"path\":\"a.png\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "toolu_1", "content": "the image"},
+                {"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                    {"type": "text", "text": "what is it?"}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
+    fn an_image_only_tool_result_keeps_an_empty_tool_message() {
+        let translation = parse(json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t", "name": "read", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t", "content": [
+                        {"type": "image", "source": {"type": "url", "url": "https://example.test/a.png"}}
+                    ]}
+                ]}
+            ]
+        }));
+        assert_eq!(
+            translation.body["messages"],
+            json!([
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "t", "type": "function",
+                     "function": {"name": "read", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "t", "content": ""},
+                {"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
+    fn several_tool_results_keep_their_image_order() {
+        let translation = parse(json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "read", "input": {"path": "a.png"}},
+                    {"type": "tool_use", "id": "t2", "name": "read", "input": {"path": "b.png"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA"}}
+                    ]},
+                    {"type": "tool_result", "tool_use_id": "t2", "content": [
+                        {"type": "text", "text": "b"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "BBB"}}
+                    ]},
+                    {"type": "text", "text": "compare them"}
+                ]}
+            ]
+        }));
+        assert_eq!(
+            translation.body["messages"],
+            json!([
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "t1", "type": "function",
+                     "function": {"name": "read", "arguments": "{\"path\":\"a.png\"}"}},
+                    {"id": "t2", "type": "function",
+                     "function": {"name": "read", "arguments": "{\"path\":\"b.png\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "t1", "content": ""},
+                {"role": "tool", "tool_call_id": "t2", "content": "b"},
+                {"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBB"}},
+                    {"type": "text", "text": "compare them"}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
     fn url_images_string_content_and_auto_tool_choice_translate() {
         let translation = parse(json!({
             "model": "m",
@@ -825,20 +941,20 @@ mod tests {
         .expect_err("server tools are rejected");
         assert_eq!(server_tool.code(), "unsupported_tool");
 
-        let image_result = translate_request(
+        let document_result = translate_request(
             json!({
                 "model": "m",
                 "messages": [{"role": "user", "content": [
                     {"type": "tool_result", "tool_use_id": "t", "content": [
-                        {"type": "image", "source": {"type": "url", "url": "https://example.test/a.png"}}
+                        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "AA"}}
                     ]}
                 ]}]
             })
             .to_string()
             .as_bytes(),
         )
-        .expect_err("an image inside tool_result is rejected");
-        assert_eq!(image_result.code(), "unsupported_content");
+        .expect_err("a document inside tool_result is rejected");
+        assert_eq!(document_result.code(), "unsupported_content");
     }
 
     #[test]

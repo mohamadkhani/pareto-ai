@@ -2087,6 +2087,14 @@ first until the operator renames or removes it.
 
 **Consequence:** the JSON response is larger than the fetch cap, because `body` is a string field and every quote and backslash in the document is escaped again: a catalog at the cap measured 1.12x its upstream size, and a document of heavily escaped strings can approach 2x. Nothing caps the escaped response at 1 MiB, so anything sizing a buffer to the sample response must size it to roughly twice the cap. The tree also flattens every node it expands by default, so a catalog at the cap renders tens of thousands of rows (48,553 for an OpenRouter-shaped one); it stays responsive at about 0.3 s inside a scrolling container, and a smaller default expansion depth would be a separate change. A document that previously arrived truncated and unparseable now arrives whole. `truncated` disappears from the wire; the web console's `@if` simply never fires, but a non-JavaScript consumer that asserts the field exists (`required` in a schema, an exact-value check in a test) has to drop it when it moves to this rev.
 
+### D84. An image inside a `tool_result` is hoisted, not rejected
+
+**Decision (2026-12-16):** the Anthropic translation keeps `tool_result` text in the OpenAI tool message and moves each `image` block out of the result into the user message that follows the tool messages, as an `image_url` part; hoisted images keep result order and come first in that message. A result with no text keeps `content: ""`. `document` and every other block type inside a `tool_result` still answer `400 unsupported_content`.
+
+**Why:** Claude Code's file-reading tool returns an image block for an image file, and an MCP tool can return one too, so the documented rejection turned an ordinary "read the screenshot" turn into a hard 400 the client cannot recover from. Dropping the image would answer the tool call with nothing the model can see, and the OpenAI tool message content is a string, so the image has no place inside it.
+
+**Consequence:** the image no longer travels with its `tool_call_id`; the link to its result is positional, and a client that puts one of its own images before a `tool_result` receives it after that result's images. An image-only result leaves an empty tool `content`, which a strict upstream may refuse — a live-check item in `docs/live-verification.md`, not something the fixtures prove.
+
 ## Open questions
 
 1. **Where does the money actually come from?** Team-paid central account, or

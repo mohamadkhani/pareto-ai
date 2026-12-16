@@ -208,6 +208,47 @@ async fn a_full_request_is_translated_and_rendered_as_a_message() {
 }
 
 #[tokio::test]
+async fn an_image_inside_a_tool_result_reaches_the_upstream_in_the_user_message() {
+    let stub = Stub::spawn(vec![rendered_scenario()]).await;
+    let s = seeded().await;
+    seeded_model(&s, &stub).await;
+
+    let body = json!({
+        "model": "m",
+        "max_tokens": 64,
+        "messages": [
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {"path": "a.png"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA"}}
+                ]},
+                {"type": "text", "text": "what is it?"}
+            ]}
+        ]
+    });
+    let response = send(s.app.router(), post_messages(&s.cookie, body)).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+
+    let upstream = &stub.requests()[0].body;
+    assert_eq!(
+        upstream["messages"],
+        json!([
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "toolu_1", "type": "function",
+                 "function": {"name": "read", "arguments": "{\"path\":\"a.png\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "toolu_1", "content": ""},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                {"type": "text", "text": "what is it?"}
+            ]}
+        ])
+    );
+}
+
+#[tokio::test]
 async fn a_stop_sequence_and_a_plain_stop_are_reported_correctly() {
     let stub = Stub::spawn(vec![
         Scenario::Json {
