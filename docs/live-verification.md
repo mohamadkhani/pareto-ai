@@ -95,6 +95,10 @@ Check:
   reasoning pause produces `ping` events rather than silence.
 - A tool-using prompt returns `stop_reason: "tool_use"` and Claude Code runs the
   tool and continues the conversation.
+- Reading an image file with the client's file tool completes the turn: the
+  tool result carries an `image`, which the gateway forwards as an `image_url`
+  part of the following user message instead of answering 400
+  `unsupported_content`.
 - The request log shows the `POST /v1/messages` path, the alias as the requested
   model, the resolved target, and usage rows.
 - `GET /v1/models` includes the alias with `alias_of`; with

@@ -76,9 +76,9 @@ dropping those would change the meaning of the conversation.
 | `image` with `source.type=base64` | `image_url` part with a `data:<media_type>;base64,...` URL |
 | `image` with `source.type=url` | `image_url` part with the URL |
 | assistant `tool_use` block | `tool_calls` entry: `id`, `function.name`, `function.arguments` = the input as a JSON string |
-| user `tool_result` block | One `tool`-role message per result, immediately after the assistant turn, in order; text content flattened |
+| user `tool_result` block | One `tool`-role message per result, immediately after the assistant turn, in order; text content flattened; images hoisted into the message that follows |
 | `thinking`, `redacted_thinking` block | Dropped (`thinking: {"type":"adaptive"}` is a request field, also ignored) |
-| `document`, `search_result`, citations, image inside `tool_result` | `400 invalid_request_error`, code `unsupported_content` |
+| `document`, `search_result`, citations, any block other than text or image inside `tool_result` | `400 invalid_request_error`, code `unsupported_content` |
 | `tools[]` | `{"type":"function","function":{"name","description","parameters": input_schema}}` |
 | server tools (an entry with a `type` field such as `web_search_20250305`) | `400`, code `unsupported_tool` |
 | `tool_choice` `auto` / `any` / `tool` / `none` | `"auto"` / `"required"` / `{"type":"function","function":{"name"}}` / `"none"` |
@@ -90,6 +90,14 @@ dropping those would change the meaning of the conversation.
 
 `max_tokens` is forwarded as-is. Body-size limit: the existing
 `GATEWAY_MAX_BODY_BYTES` applies unchanged.
+
+An `image` inside a `tool_result` carries meaning (Claude Code's `Read` returns
+one for an image file, and an MCP tool may return one), and the internal tool
+message is text-only, so the image is hoisted into the user message that
+follows the tool results: the hoisted images come first, in result order, then
+that message's own blocks. A result with no text keeps an empty tool message. A
+`document` inside a `tool_result` stays rejected, because the internal shape has
+no provider-neutral form for it.
 
 ### `/v1/messages` non-streaming response
 
@@ -367,6 +375,8 @@ audit row like the other admin resources.
 - A fixture test drives a full Anthropic request through a scripted upstream
   and asserts the translated OpenAI request bytes (model, messages, tools,
   tool_choice, stop, stream_options).
+- An `image` inside a `tool_result` reaches the upstream as an `image_url` part
+  in the user message after the tool messages, never as a 400.
 - Non-streaming response: text, tool_use with parsed input, stop reason and
   stop sequence detection, usage mapping with zeroed cache fields.
 - Streaming: the exact event sequence for text-only, text+tool, and
