@@ -2079,6 +2079,14 @@ first until the operator renames or removes it.
 
 **Consequence:** new martllm requests gain a reported cost; existing rows stay `NULL` because response bodies are not stored, so there is no backfill. No schema change; `cost_usd` still drives budgets, token caps and routing.
 
+### D83. The sample endpoint returns the whole document, not a byte-truncated one
+
+**Decision (2026-12-16):** `POST /api/providers/{id}/connectors/{kind}/sample` returns the fetched body in full, capped only by the existing 1 MiB fetch limit (`MAX_RESPONSE_BYTES`). The 200 KiB `SAMPLE_LIMIT_BYTES`, `truncate_sample`, and the `truncated` field of `SampleView` are removed. A document over 1 MiB keeps failing the fetch with `body: the response exceeds the 1 MiB cap` and no sample is shown.
+
+**Why:** a cut at a fixed byte offset lands mid-string or mid-array, so the response is not a JSON document and the dialog's tree cannot parse it; the operator sees "The response is not valid JSON" for a catalog the fetcher and the price preview both read without trouble. Catalog documents grow with the number of models, so the failure arrives at a plausible size: several hundred entries. The cap protected against a large payload reaching the browser, which the 1 MiB fetch cap already bounds.
+
+**Consequence:** a sample response can be up to 1 MiB, and the tree flattens every node it expands by default, so a catalog near that size renders tens of thousands of rows; a smaller default expansion depth or a collapsible root would be a separate change. A document that previously arrived truncated and unparseable now arrives whole. `truncated` disappears from the wire: a client that reads it sees `undefined`, which is falsy, so an existing reader keeps working until it drops the field.
+
 ## Open questions
 
 1. **Where does the money actually come from?** Team-paid central account, or

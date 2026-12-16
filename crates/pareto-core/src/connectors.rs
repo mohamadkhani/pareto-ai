@@ -77,10 +77,10 @@ use crate::secrets::SecretBox;
 /// One fetch round trip, from connect to body.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Hard cap on a connector response body.
+/// Hard cap on a connector response body. The sample endpoint returns the
+/// whole document, because a body cut mid-array or mid-string is not JSON and
+/// the dialog that picks paths from it parses what it receives.
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
-/// The sample endpoint returns at most this much of the raw document.
-pub const SAMPLE_LIMIT_BYTES: usize = 200 * 1024;
 /// Balance refresh interval when the connector does not set one.
 pub const DEFAULT_REFRESH_SECONDS: u64 = 900;
 pub const MIN_REFRESH_SECONDS: u64 = 60;
@@ -1019,14 +1019,14 @@ pub struct ConnectorDraft {
     pub credential_id: Option<String>,
 }
 
-/// `POST .../sample` response: the raw document, truncated for the UI tree.
+/// `POST .../sample` response: the raw document, capped only by
+/// [`MAX_RESPONSE_BYTES`] so it always parses as JSON.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SampleView {
     pub kind: String,
     pub url: String,
     pub status: u16,
     pub bytes: usize,
-    pub truncated: bool,
     pub body: String,
     pub fetched_at: String,
 }
@@ -2507,18 +2507,6 @@ fn substitute_secret(value: &str, secret: Option<&str>) -> Result<String, FetchE
     Ok(value.replace(PLACEHOLDER, secret))
 }
 
-/// Truncates a body to [`SAMPLE_LIMIT_BYTES`] at a UTF-8 boundary.
-pub fn truncate_sample(body: &str) -> (String, bool) {
-    if body.len() <= SAMPLE_LIMIT_BYTES {
-        return (body.to_string(), false);
-    }
-    let mut end = SAMPLE_LIMIT_BYTES;
-    while end > 0 && !body.is_char_boundary(end) {
-        end -= 1;
-    }
-    (body[..end].to_string(), true)
-}
-
 // ---------------------------------------------------------------------------
 // Persistence
 // ---------------------------------------------------------------------------
@@ -3004,8 +2992,8 @@ async fn provider_base_url(pool: &SqlitePool, provider_id: &str) -> Result<Strin
 // Sample and test
 // ---------------------------------------------------------------------------
 
-/// Fetches a connector document and returns a truncated raw body. A draft
-/// config may be tested before it is saved.
+/// Fetches a connector document and returns its raw body. A draft config may
+/// be tested before it is saved.
 pub async fn sample(
     pool: &SqlitePool,
     secrets: &SecretBox,
@@ -3048,14 +3036,12 @@ pub async fn sample(
     )
     .await
     .map_err(|error| ConnectorError::Upstream(error.to_string()))?;
-    let (body, truncated) = truncate_sample(&fetched.body);
     Ok(SampleView {
         kind: kind.as_str().to_string(),
         url: fetched.url,
         status: fetched.status,
         bytes: fetched.body.len(),
-        truncated,
-        body,
+        body: fetched.body,
         fetched_at: catalog::now_ts(),
     })
 }
@@ -4914,18 +4900,6 @@ mod tests {
         );
         assert!(resolve_url("https://api.example.com/v1", "models").is_err());
         assert!(resolve_url("https://api.example.com/v1", "").is_err());
-    }
-
-    #[test]
-    fn sample_truncation_keeps_utf8_boundaries() {
-        let (body, truncated) = truncate_sample("short");
-        assert!(!truncated);
-        assert_eq!(body, "short");
-        let long = "é".repeat(SAMPLE_LIMIT_BYTES);
-        let (body, truncated) = truncate_sample(&long);
-        assert!(truncated);
-        assert!(body.len() <= SAMPLE_LIMIT_BYTES);
-        assert!(body.is_char_boundary(body.len()));
     }
 
     #[test]

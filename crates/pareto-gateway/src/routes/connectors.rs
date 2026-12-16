@@ -132,7 +132,8 @@ pub async fn put(
     Ok(Json(view))
 }
 
-/// Fetches the document and returns a truncated raw JSON body (≤200 KiB).
+/// Fetches the document and returns the raw JSON body, capped at 1 MiB so it
+/// always parses as JSON.
 #[utoipa::path(
     post,
     path = "/api/providers/{id}/connectors/{kind}/sample",
@@ -143,7 +144,7 @@ pub async fn put(
     ),
     request_body = ConnectorDraft,
     responses(
-        (status = 200, description = "raw sample (truncated)", body = connectors::SampleView),
+        (status = 200, description = "raw sample", body = connectors::SampleView),
         (status = 400, description = "invalid config", body = pareto_core::error::ErrorBody),
         (status = 401, description = "not authenticated", body = pareto_core::error::ErrorBody),
         (status = 403, description = "forbidden or CSRF failure", body = pareto_core::error::ErrorBody),
@@ -600,7 +601,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sample_returns_truncated_raw_json_and_test_extracts_values() {
+    async fn sample_returns_the_whole_raw_json_and_test_extracts_values() {
         let (addr, _) = spawn_static_server("200 OK", CENTS_MODELS).await;
         let base = format!("http://{addr}/v1");
         let s = seeded(&base).await;
@@ -618,13 +619,15 @@ mod tests {
         )
         .await;
         assert_eq!(sample.status, StatusCode::OK, "{}", sample.body);
-        assert_eq!(sample.body["truncated"], false);
-        assert!(
-            sample.body["body"]
-                .as_str()
-                .expect("body")
-                .contains("deepseek")
+        let body = sample.body["body"].as_str().expect("body");
+        assert!(body.contains("deepseek"));
+        // The whole document comes back, so the dialog can parse and walk it.
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("the sample is JSON");
+        assert_eq!(
+            parsed,
+            serde_json::from_str::<serde_json::Value>(CENTS_MODELS).unwrap()
         );
+        assert_eq!(sample.body["bytes"], CENTS_MODELS.len());
 
         let tested = send(
             s.router.clone(),
@@ -666,6 +669,54 @@ mod tests {
             .await
             .expect("runs");
         assert_eq!(runs, 0);
+    }
+
+    #[tokio::test]
+    async fn sample_returns_a_catalog_larger_than_200_kib_whole() {
+        // A model catalog of a few hundred entries is routinely larger than
+        // the 200 KiB the response used to be cut to; a body cut mid-string is
+        // not JSON, so the dialog could not parse it.
+        let entries: Vec<serde_json::Value> = (0..400)
+            .map(|index| {
+                json!({
+                    "id": format!("vendor/model-{index}"),
+                    "display_name": format!("Model {index}"),
+                    "description": "a long model description repeated to grow the document ".repeat(12),
+                    "pricing": { "prompt": "0.000001", "completion": "0.000002" },
+                    "context_length": 128_000
+                })
+            })
+            .collect();
+        let document = json!({ "data": entries }).to_string();
+        assert!(document.len() > 200 * 1024, "{}", document.len());
+
+        let (addr, _) = spawn_static_server("200 OK", &document).await;
+        let base = format!("http://{addr}/v1");
+        let s = seeded(&base).await;
+
+        let sample = send(
+            s.router.clone(),
+            api_request(
+                Method::POST,
+                &format!("/api/providers/{}/connectors/catalog/sample", s.provider_id),
+                Some(json!({
+                    "config": {
+                        "url": "/models",
+                        "allow_private": true,
+                        "catalog": { "entries": "$.data", "model_id": "$.id" }
+                    }
+                })),
+                Some(&s.cookie),
+                Some(&s.csrf),
+            ),
+        )
+        .await;
+        assert_eq!(sample.status, StatusCode::OK, "{}", sample.body);
+        let body = sample.body["body"].as_str().expect("body");
+        assert_eq!(body.len(), document.len());
+        let parsed: serde_json::Value =
+            serde_json::from_str(body).expect("the whole document is JSON");
+        assert_eq!(parsed["data"].as_array().expect("entries").len(), 400);
     }
 
     #[tokio::test]
