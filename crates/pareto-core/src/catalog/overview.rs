@@ -147,6 +147,10 @@ pub struct ProviderModelRow {
     pub mix_price: Option<MixPriceView>,
     /// Always present for a catalog row; the neutral default is imputed.
     pub quality: Option<OverviewQuality>,
+    /// Recorded "test this offering" pairs of this offering that passed.
+    pub tests_ok: i64,
+    /// Recorded pairs of this offering that failed.
+    pub tests_failed: i64,
 }
 
 /// One model aggregated across providers (`scope=all`).
@@ -192,6 +196,10 @@ pub struct AllModelsRow {
     pub mix_price_min: Option<MixPriceView>,
     /// Always present for a catalog model; the neutral default is imputed.
     pub quality: Option<OverviewQuality>,
+    /// Tested (offering, credential) pairs of this model that passed.
+    pub tests_ok: i64,
+    /// Tested pairs of this model that failed.
+    pub tests_failed: i64,
 }
 
 /// One provider that offers a model (`scope=all`).
@@ -272,6 +280,10 @@ struct OverviewRowRaw {
     currency: Option<String>,
     source: Option<String>,
     fetched_at: Option<String>,
+    /// Recorded "test this offering" pairs of this offering that passed.
+    tests_ok: i64,
+    /// Recorded pairs of this offering that failed.
+    tests_failed: i64,
 }
 
 /// The joined offering/model/price shape, filtered by provider when asked.
@@ -361,6 +373,8 @@ pub async fn load_with_search(
                             price: row.price_view(),
                             mix_price: row.mix_price_view(&profile),
                             quality: quality.get(&row.model_id).map(quality_view),
+                            tests_ok: row.tests_ok,
+                            tests_failed: row.tests_failed,
                         })
                     })
                     .collect(),
@@ -417,11 +431,17 @@ async fn fetch_rows(
                 o.id AS offering_id, o.upstream_model_id, \
                 o.context_override, max_output_override, o.enabled, \
                 p.input_per_m, p.output_per_m, p.cache_read_per_m, p.cache_write_per_m, \
-                p.reasoning_per_m, p.request_fee, p.variable_price, p.currency, p.source, p.fetched_at \
+                p.reasoning_per_m, p.request_fee, p.variable_price, p.currency, p.source, p.fetched_at, \
+                coalesce(t.tests_ok, 0) AS tests_ok, \
+                coalesce(t.tests_failed, 0) AS tests_failed \
          FROM offerings o \
          JOIN models m ON m.id = o.model_id \
          JOIN providers pr ON pr.id = o.provider_id \
          LEFT JOIN prices p ON p.offering_id = o.id \
+         LEFT JOIN (SELECT offering_id, \
+                           SUM(status = 'ok') AS tests_ok, \
+                           SUM(status = 'error') AS tests_failed \
+                    FROM offering_tests GROUP BY offering_id) t ON t.offering_id = o.id \
          WHERE (? IS NULL OR o.provider_id = ?) \
            AND o.route_removed_at IS NULL \
            AND (? IS NULL \
@@ -582,6 +602,8 @@ fn aggregate(
                 mix_price_min: minimum(mix_values.iter().copied())
                     .map(|per_m| MixPriceView::new(per_m, profile)),
                 quality: quality.get(&model_id).map(quality_view),
+                tests_ok: offerings.iter().map(|row| row.tests_ok).sum(),
+                tests_failed: offerings.iter().map(|row| row.tests_failed).sum(),
             })
         })
         .collect()
@@ -755,6 +777,68 @@ mod tests {
         insert_offering(app, "off-a3", "prov-a", "model-a", "a-3", None, None).await;
         // b-model: one unpriced offering.
         insert_offering(app, "off-b1", "prov-a", "model-b", "b-1", None, None).await;
+    }
+
+    #[tokio::test]
+    async fn test_counts_are_per_offering_and_summed_per_model() {
+        let app = TestApp::new().await;
+        fixture(&app).await;
+        sqlx::query(
+            "INSERT INTO provider_credentials \
+               (id, provider_id, label, secret_cipher, headers_json, created_at, updated_at) \
+             VALUES ('cred-a', 'prov-a', 'primary', '', '{}', ?, ?), \
+                    ('cred-b', 'prov-a', 'backup', '', '{}', ?, ?)",
+        )
+        .bind(NOW)
+        .bind(NOW)
+        .bind(NOW)
+        .bind(NOW)
+        .execute(&app.state.pool)
+        .await
+        .expect("credentials");
+        for (offering, credential, status) in [
+            ("off-a1", "cred-a", "ok"),
+            ("off-a1", "cred-b", "error"),
+            ("off-a2", "cred-b", "ok"),
+        ] {
+            sqlx::query(
+                "INSERT INTO offering_tests \
+                   (offering_id, credential_id, status, latency_ms, tested_at) \
+                 VALUES (?, ?, ?, 10, ?)",
+            )
+            .bind(offering)
+            .bind(credential)
+            .bind(status)
+            .bind(NOW)
+            .execute(&app.state.pool)
+            .await
+            .expect("test row");
+        }
+
+        let overview = load_with_search(&app.state.pool, None, None, None, None)
+            .await
+            .expect("overview");
+        let OverviewRow::All(a) = &overview.rows[0] else {
+            panic!("all scope row");
+        };
+        assert_eq!(
+            (a.tests_ok, a.tests_failed),
+            (2, 1),
+            "summed over offerings"
+        );
+
+        let scoped = load_with_search(&app.state.pool, Some("prov-a"), None, None, None)
+            .await
+            .expect("provider overview");
+        let rows: Vec<(i64, i64)> = scoped
+            .rows
+            .iter()
+            .map(|row| match row {
+                OverviewRow::Provider(row) => (row.tests_ok, row.tests_failed),
+                OverviewRow::All(_) => panic!("provider scope row"),
+            })
+            .collect();
+        assert_eq!(rows, [(1, 1), (0, 0), (0, 0)], "per offering, never pooled");
     }
 
     #[tokio::test]

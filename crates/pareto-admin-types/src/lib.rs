@@ -20,6 +20,6 @@ pub use benchmark::{
     BenchmarkSyncResultView, BenchmarkSyncRunView, BenchmarkSyncStatusView, ImportOutcomeView,
     QualityOverrideView,
 };
-pub use catalog::{ModelView, OfferingView, PriceView};
+pub use catalog::{ModelTestRow, ModelView, OfferingTestView, OfferingView, PriceView};
 pub use combo::{ComboView, MemberView, StickinessView};
 pub use provider::{CredentialTestView, CredentialView, ProviderView};

@@ -212,6 +212,48 @@ export interface CredentialTestResult {
 }
 
 /**
+ * Last result of `POST /api/offerings/{id}/test` for one (offering, credential)
+ * pair. The generated answer is never stored: only the verdict, the timing and
+ * a redacted error summary.
+ */
+export interface OfferingTestResult {
+  offering_id: string;
+  model_id: string;
+  provider_id: string;
+  credential_id: string;
+  /** `ok` or `error`. */
+  status: 'ok' | 'error';
+  /** Upstream HTTP status, when a response arrived. */
+  http_status: number | null;
+  /** Round-trip time in milliseconds. */
+  latency_ms: number;
+  /** Redacted provider failure summary; null on success. */
+  error: string | null;
+  tested_at: string;
+}
+
+/**
+ * One cell of `GET /api/models/{id}/tests`: an offering × credential pair,
+ * including pairs that were never tested (`status` null). The drawer lists
+ * these and re-runs a test on the spot.
+ */
+export interface ModelTestRow {
+  offering_id: string;
+  provider_id: string;
+  provider_name: string;
+  upstream_model_id: string;
+  /** Null when the provider has no credential yet. */
+  credential_id: string | null;
+  credential_label: string | null;
+  /** `ok`, `error`, or null when the pair was never tested. */
+  status: 'ok' | 'error' | null;
+  http_status: number | null;
+  latency_ms: number | null;
+  error: string | null;
+  tested_at: string | null;
+}
+
+/**
  * One catalog model. `modalities_*` travel as parsed arrays (null on the wire
  * when the model has none; `toModel` normalizes that to `[]`).
  * `capabilities` is free-form JSON on the wire: synced models keep an object

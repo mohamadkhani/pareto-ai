@@ -35,6 +35,7 @@ pub mod master_key;
 pub mod mix;
 pub mod model_identity;
 pub mod money;
+pub mod offering_test;
 pub mod presets;
 pub mod pricing;
 pub mod probe;

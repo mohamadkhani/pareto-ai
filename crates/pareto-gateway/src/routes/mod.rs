@@ -273,6 +273,14 @@ fn api_surface(state: AppState) -> Router<AppState> {
             "/offerings/{id}/capabilities",
             get(catalog::get_offering_capabilities).put(catalog::set_offering_capabilities),
         )
+        // "Test this offering": one real, tiny completion per (offering,
+        // credential) pair, recorded for the Models page (D86).
+        .route(
+            "/offerings/{id}/test",
+            axum::routing::post(catalog::test_offering),
+        )
+        .route("/offering-tests", get(catalog::list_offering_tests))
+        .route("/models/{id}/tests", get(catalog::model_test_rows))
         // OpenRouter sync.
         .route("/sync/openrouter", axum::routing::post(sync::trigger))
         .route("/sync/openrouter/status", get(sync::status))

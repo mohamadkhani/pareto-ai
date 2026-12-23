@@ -76,8 +76,8 @@ mod tests {
         ENGINE_MIGRATOR, GATEWAY_FORWARD_MIGRATOR, LEGACY_MIGRATOR, migrator_for_host,
     };
 
-    /// The 25 engine tables (SPLIT_PLAN.md §3.1), in `sqlite_master` order.
-    const ENGINE_TABLES: [&str; 25] = [
+    /// The 27 engine tables (SPLIT_PLAN.md §3.1), in `sqlite_master` order.
+    const ENGINE_TABLES: [&str; 27] = [
         "benchmark_sync_runs",
         "benchmarks",
         "breaker_trips",
@@ -85,10 +85,12 @@ mod tests {
         "combo_sticky_choices",
         "connector_runs",
         "db_meta",
+        "model_aliases",
         "model_quality_overrides",
         "model_registry",
         "models",
         "offering_capabilities",
+        "offering_tests",
         "offerings",
         "price_sync_runs",
         "prices",
@@ -459,8 +461,8 @@ mod tests {
         let tables = table_names(&pool).await;
         assert_eq!(
             tables.len(),
-            34,
-            "the gateway schema has 26 engine and 8 gateway tables: {tables:?}"
+            35,
+            "the gateway schema has 27 engine and 8 gateway tables: {tables:?}"
         );
         for table in ENGINE_TABLES.iter().chain(GATEWAY_TABLES.iter()) {
             assert!(

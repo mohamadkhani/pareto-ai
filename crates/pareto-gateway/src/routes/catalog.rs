@@ -20,7 +20,7 @@ use pareto_core::catalog::{
     OfferingCapabilitiesView, OfferingInput, OfferingPatch, OverviewQuery, PriceInput, V1ModelList,
 };
 
-pub use pareto_admin_types::{ModelView, OfferingView, PriceView};
+pub use pareto_admin_types::{ModelTestRow, ModelView, OfferingTestView, OfferingView, PriceView};
 use pareto_core::error::{self, ApiError, ErrorBody};
 
 // ---------------------------------------------------------------------------
@@ -579,6 +579,166 @@ pub async fn set_offering_capabilities(
         .await
         .map_err(|e| e.into_api_error(rid.clone()))?;
     Ok(Json(view))
+}
+
+// ---------------------------------------------------------------------------
+// Offering tests: one real, tiny completion per (offering, credential) (D86)
+// ---------------------------------------------------------------------------
+
+/// Body of `POST /api/offerings/{id}/test`.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct OfferingTestInput {
+    /// Credential to test with; must belong to the offering's provider.
+    pub credential_id: String,
+}
+
+/// Tests one offering with one credential: a real, tiny chat completion sent
+/// straight upstream (no routing, grants, breaker, or telemetry effects) and
+/// recorded as that pair's last result. Admin only, audited as `offering.test`.
+///
+/// The test costs provider money: the prompt and output cap are fixed and
+/// small. A failed provider answer is still `200`, like the credential probe.
+#[utoipa::path(
+    post,
+    path = "/api/offerings/{id}/test",
+    tag = "catalog",
+    params(("id" = String, Path, description = "offering id")),
+    request_body = OfferingTestInput,
+    responses(
+        (status = 200, description = "test outcome (also recorded for the pair)", body = OfferingTestView),
+        (status = 400, description = "malformed body", body = ErrorBody),
+        (status = 401, description = "not authenticated", body = ErrorBody),
+        (status = 403, description = "forbidden or CSRF failure", body = ErrorBody),
+        (status = 404, description = "no such offering or credential", body = ErrorBody),
+        (status = 422, description = "the credential belongs to another provider", body = ErrorBody)
+    )
+)]
+pub async fn test_offering(
+    State(state): State<AppState>,
+    RequireAdmin(admin): RequireAdmin,
+    ip: ClientIp,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<OfferingTestInput>, JsonRejection>,
+) -> Result<Json<OfferingTestView>, ApiError> {
+    let rid = error::request_id(&headers);
+    let Json(input) = bad_body(body, "offering test", &rid)?;
+    let result = pareto_core::offering_test::test_offering(
+        &state.pool,
+        &state.secrets,
+        &state.upstream,
+        &id,
+        &input.credential_id,
+    )
+    .await
+    .map_err(|e| match e {
+        pareto_core::offering_test::OfferingTestError::Catalog(error) => {
+            error.into_api_error(rid.clone())
+        }
+        wrong @ pareto_core::offering_test::OfferingTestError::WrongProvider(_) => {
+            ApiError::bad_request(wrong.to_string()).with_request_id(rid.clone())
+        }
+    })?;
+    let actor = Actor {
+        user_id: &admin.user_id,
+        ip: &ip.0,
+        audit: state.audit.as_ref(),
+    };
+    let row =
+        catalog::record_offering_test(&state.pool, &actor, &id, &input.credential_id, &result)
+            .await
+            .map_err(|e| e.into_api_error(rid))?;
+    Ok(Json(OfferingTestView {
+        offering_id: row.offering_id,
+        model_id: row.model_id,
+        provider_id: row.provider_id,
+        credential_id: row.credential_id,
+        status: row.status,
+        http_status: row.http_status,
+        latency_ms: row.latency_ms,
+        error: row.error,
+        tested_at: row.tested_at,
+    }))
+}
+
+/// Lists every recorded offering-test result, newest first.
+#[utoipa::path(
+    get,
+    path = "/api/offering-tests",
+    tag = "catalog",
+    responses(
+        (status = 200, description = "recorded results, newest first", body = [OfferingTestView]),
+        (status = 401, description = "not authenticated", body = ErrorBody),
+        (status = 403, description = "not an admin", body = ErrorBody)
+    )
+)]
+pub async fn list_offering_tests(
+    State(state): State<AppState>,
+    RequireAdmin(_admin): RequireAdmin,
+    headers: HeaderMap,
+) -> Result<Json<Vec<OfferingTestView>>, ApiError> {
+    let rid = error::request_id(&headers);
+    let rows = catalog::list_offering_tests(&state.pool)
+        .await
+        .map_err(|e| e.into_api_error(rid))?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| OfferingTestView {
+                offering_id: row.offering_id,
+                model_id: row.model_id,
+                provider_id: row.provider_id,
+                credential_id: row.credential_id,
+                status: row.status,
+                http_status: row.http_status,
+                latency_ms: row.latency_ms,
+                error: row.error,
+                tested_at: row.tested_at,
+            })
+            .collect(),
+    ))
+}
+
+/// One model's test cells: every offering of it × every credential of that
+/// offering's provider, with the last result per pair.
+#[utoipa::path(
+    get,
+    path = "/api/models/{id}/tests",
+    tag = "catalog",
+    params(("id" = String, Path, description = "model id")),
+    responses(
+        (status = 200, description = "one cell per offering × credential", body = [ModelTestRow]),
+        (status = 401, description = "not authenticated", body = ErrorBody),
+        (status = 403, description = "not an admin", body = ErrorBody),
+        (status = 404, description = "no such model", body = ErrorBody)
+    )
+)]
+pub async fn model_test_rows(
+    State(state): State<AppState>,
+    RequireAdmin(_admin): RequireAdmin,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ModelTestRow>>, ApiError> {
+    let rid = error::request_id(&headers);
+    let rows = catalog::model_test_cells(&state.pool, &id)
+        .await
+        .map_err(|e| e.into_api_error(rid))?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|row| ModelTestRow {
+                offering_id: row.offering_id,
+                provider_id: row.provider_id,
+                provider_name: row.provider_name,
+                upstream_model_id: row.upstream_model_id,
+                credential_id: row.credential_id,
+                credential_label: row.credential_label,
+                status: row.status,
+                http_status: row.http_status,
+                latency_ms: row.latency_ms,
+                error: row.error,
+                tested_at: row.tested_at,
+            })
+            .collect(),
+    ))
 }
 
 #[cfg(test)]
@@ -2503,5 +2663,158 @@ mod tests {
             json!(64000),
             "the remaining member's window is the effective context"
         );
+    }
+
+    #[tokio::test]
+    async fn offering_test_sends_one_completion_and_records_the_pair() {
+        let (addr, seen) = test_support::spawn_static_server(
+            "200 OK",
+            r#"{"choices":[{"message":{"content":"OK"}}]}"#,
+        )
+        .await;
+        let app = TestApp::new().await;
+        app.create_user("admin@example.com", Role::Admin, true)
+            .await;
+        let router = app.router();
+        let (cookie, csrf) = test_support::login(&router, "admin@example.com").await;
+
+        let provider = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                "/api/providers",
+                Some(json!({ "name": "acme", "base_url": format!("http://{addr}/v1") })),
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(provider.status, StatusCode::CREATED, "{}", provider.body);
+        let provider_id = provider.body["id"]
+            .as_str()
+            .expect("provider id")
+            .to_string();
+
+        let credential = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                &format!("/api/providers/{provider_id}/credentials"),
+                Some(json!({ "label": "primary", "secret": "sk-live-secret" })),
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(
+            credential.status,
+            StatusCode::CREATED,
+            "{}",
+            credential.body
+        );
+        let credential_id = credential.body["id"]
+            .as_str()
+            .expect("credential id")
+            .to_string();
+
+        let model = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                "/api/models",
+                Some(json!({ "canonical_name": "acme/brain-1", "family": "brain" })),
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        let model_id = model.body["id"].as_str().expect("model id").to_string();
+        let offering_id = create_offering(
+            &router,
+            &cookie,
+            &csrf,
+            &provider_id,
+            &model_id,
+            "acme/brain-1",
+        )
+        .await;
+
+        let tested = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                &format!("/api/offerings/{offering_id}/test"),
+                Some(json!({ "credential_id": credential_id })),
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(tested.status, StatusCode::OK, "{}", tested.body);
+        assert_eq!(tested.body["status"], "ok");
+        assert_eq!(tested.body["http_status"], 200);
+        assert_eq!(tested.body["offering_id"], offering_id);
+        assert_eq!(tested.body["credential_id"], credential_id);
+        assert!(tested.body["tested_at"].is_string());
+
+        // One real completion, with the offering's upstream id and a token cap.
+        let captured = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(captured.len(), 1);
+        let request = captured[0].to_ascii_lowercase();
+        assert!(
+            request.starts_with("post /v1/chat/completions http/1.1"),
+            "{request}"
+        );
+        assert!(
+            request.contains("authorization: bearer sk-live-secret"),
+            "{request}"
+        );
+        assert!(request.contains("\"model\":\"acme/brain-1\""), "{request}");
+        assert!(request.contains("\"max_tokens\":16"), "{request}");
+
+        let listed = send(
+            router.clone(),
+            api_request(
+                Method::GET,
+                "/api/offering-tests",
+                None,
+                Some(&cookie),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+        assert_eq!(listed.body.as_array().map(Vec::len), Some(1));
+        assert_eq!(listed.body[0]["status"], "ok");
+
+        // The drawer read: model-level cells, including untested pairs.
+        let cells = send(
+            router.clone(),
+            api_request(
+                Method::GET,
+                &format!("/api/models/{model_id}/tests"),
+                None,
+                Some(&cookie),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(cells.status, StatusCode::OK, "{}", cells.body);
+        assert_eq!(cells.body.as_array().map(Vec::len), Some(1));
+        assert_eq!(cells.body[0]["offering_id"], offering_id);
+        assert_eq!(cells.body[0]["provider_name"], "acme");
+        assert_eq!(cells.body[0]["credential_label"], "primary");
+        assert_eq!(cells.body[0]["status"], "ok");
+        assert_eq!(cells.body[0]["latency_ms"], tested.body["latency_ms"]);
+
+        let (audit_count, detail): (i64, String) = sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(MAX(detail_json), '') FROM audit_log \
+             WHERE action = 'offering.test'",
+        )
+        .fetch_one(&app.state.pool)
+        .await
+        .expect("audit row");
+        assert_eq!(audit_count, 1, "one audit row per test");
+        assert!(detail.contains(&credential_id), "{detail}");
     }
 }

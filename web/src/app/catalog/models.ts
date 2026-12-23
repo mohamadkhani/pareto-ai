@@ -15,10 +15,13 @@ import { AuthService } from '../auth/auth.service';
 import { RoutingService } from '../routing/routing.service';
 import type { BenchmarkSyncRun, BenchmarkSyncStatus } from '../routing/routing.types';
 import type {
+  Credential,
   Model,
   ModelInput,
+  ModelTestRow,
   OfferingInput,
   OfferingPatch,
+  OfferingTestResult,
   PriceInput,
   Provider,
   SyncRun,
@@ -291,6 +294,26 @@ export class Models {
   protected readonly overrideError = signal<string | null>(null);
   protected readonly savingOverride = signal(false);
   protected readonly removingOverride = signal(false);
+
+  // --- "Test this offering" (one real, tiny completion per credential) -----
+  /** Whether the test panel in the detail dialog is open. */
+  protected readonly testPanelOpen = signal(false);
+  /** The detail row's provider credentials; empty until the panel opens. */
+  protected readonly testCredentials = signal<Credential[]>([]);
+  protected readonly testCredentialId = signal('');
+  protected readonly testingOffering = signal(false);
+  protected readonly testError = signal<string | null>(null);
+  /** Last results, read when the panel opens; one row per credential. */
+  protected readonly offeringTests = signal<OfferingTestResult[]>([]);
+
+  // --- Row test status and its drawer --------------------------------------
+  /** The model whose per-provider test list is open; null when closed. */
+  protected readonly testsDrawerRow = signal<OverviewRow | null>(null);
+  /** The drawer's cells; null while the read is in flight. */
+  protected readonly drawerTests = signal<ModelTestRow[] | null>(null);
+  protected readonly drawerError = signal<string | null>(null);
+  /** The `(offering, credential)` pair currently running, for a per-row spinner. */
+  protected readonly runningTest = signal<string | null>(null);
 
   // Offering management inside the provider-scoped detail dialog.
   protected readonly offeringOpen = signal(false);
@@ -1402,6 +1425,8 @@ export class Models {
     this.overrideError.set(null);
     this.offeringError.set(null);
     this.removeOfferingOpen.set(false);
+    this.testPanelOpen.set(false);
+    this.testError.set(null);
     this.overrideDraft.set(row.quality?.score.toString() ?? '');
     this.priceDraft.set(priceDraftOf(isProviderRow(row) ? row.price : null));
   }
@@ -1847,6 +1872,171 @@ export class Models {
       this.actionError.set(describeError(err, 'Removing the offering failed.'));
     } finally {
       this.removingOffering.set(false);
+    }
+  }
+
+  // --- "Test this offering" ------------------------------------------------
+
+  /**
+   * Opens the test panel in the detail dialog, loading the provider's
+   * credentials and the recorded results. The list is read here rather than on
+   * page load so the catalog refresh stays one round trip.
+   */
+  protected async toggleOfferingTest(): Promise<void> {
+    if (this.testPanelOpen()) {
+      this.testPanelOpen.set(false);
+      return;
+    }
+    const row = this.detailRow();
+    if (row === null || !isProviderRow(row)) {
+      return;
+    }
+    this.testPanelOpen.set(true);
+    this.testError.set(null);
+    try {
+      const [credentials, tests] = await Promise.all([
+        this.catalog.listCredentials(row.provider_id),
+        this.catalog.listOfferingTests(),
+      ]);
+      this.testCredentials.set(credentials);
+      this.offeringTests.set(tests);
+      this.testCredentialId.set(credentials[0]?.id ?? '');
+    } catch (err) {
+      this.testError.set(describeError(err, 'Loading the test credentials failed.'));
+    }
+  }
+
+  protected setTestCredential(value: string): void {
+    this.testCredentialId.set(value);
+  }
+
+  /** The recorded result for the detail offering and the selected credential. */
+  protected testResult(): OfferingTestResult | null {
+    const row = this.detailRow();
+    const credentialId = this.testCredentialId();
+    if (row === null || !isProviderRow(row) || credentialId === '') {
+      return null;
+    }
+    return (
+      this.offeringTests().find(
+        (test) => test.offering_id === row.offering_id && test.credential_id === credentialId,
+      ) ?? null
+    );
+  }
+
+  /**
+   * Sends the real, tiny completion. The server records the outcome for this
+   * (offering, credential) pair; the answer itself is never returned.
+   */
+  protected async runOfferingTest(): Promise<void> {
+    const row = this.detailRow();
+    const credentialId = this.testCredentialId();
+    if (row === null || !isProviderRow(row) || credentialId === '' || this.testingOffering()) {
+      return;
+    }
+    this.testingOffering.set(true);
+    this.testError.set(null);
+    try {
+      const result = await this.catalog.testOffering(row.offering_id, credentialId);
+      this.offeringTests.update((tests) => [
+        result,
+        ...tests.filter(
+          (test) =>
+            test.offering_id !== result.offering_id || test.credential_id !== result.credential_id,
+        ),
+      ]);
+    } catch (err) {
+      this.testError.set(describeError(err, 'The test could not be run.'));
+    } finally {
+      this.testingOffering.set(false);
+    }
+  }
+
+  // --- Row test status and its drawer --------------------------------------
+
+  /**
+   * The row's test verdict: `ok` only when every recorded pair passed, `error`
+   * only when every one failed, `mixed` when they disagree, and `null` when no
+   * pair of the row was ever tested.
+   */
+  protected rowTestStatus(row: OverviewRow): 'ok' | 'error' | 'mixed' | null {
+    if (row.tests_ok > 0 && row.tests_failed > 0) {
+      return 'mixed';
+    }
+    if (row.tests_ok > 0) {
+      return 'ok';
+    }
+    return row.tests_failed > 0 ? 'error' : null;
+  }
+
+  /** Tooltip and accessible name for a row's test status. */
+  protected rowTestTitle(row: OverviewRow): string {
+    const summary =
+      row.tests_ok > 0 && row.tests_failed > 0
+        ? `${row.tests_ok} passed, ${row.tests_failed} failed`
+        : row.tests_ok > 0
+          ? `${row.tests_ok} passed`
+          : `${row.tests_failed} failed`;
+    return `${summary}. Click for the per-provider results.`;
+  }
+
+  /**
+   * Opens the per-provider test drawer for a row. The cells are read here, not
+   * on page load: the row itself only carries the counts.
+   */
+  protected async openTestsDrawer(row: OverviewRow): Promise<void> {
+    this.testsDrawerRow.set(row);
+    this.drawerTests.set(null);
+    this.drawerError.set(null);
+    try {
+      this.drawerTests.set(await this.catalog.modelTests(row.model_id));
+    } catch (err) {
+      this.drawerError.set(describeError(err, 'Loading the test results failed.'));
+    }
+  }
+
+  protected closeTestsDrawer(): void {
+    this.testsDrawerRow.set(null);
+    this.drawerTests.set(null);
+    this.drawerError.set(null);
+    // A test run in the drawer changes the row's counts; one overview read on
+    // close keeps the icons truthful without polling while the drawer is open.
+    void this.loadOverviewQuietly();
+  }
+
+  /** True while this exact `(offering, credential)` pair is being tested. */
+  protected isRunningTest(cell: ModelTestRow): boolean {
+    return this.runningTest() === `${cell.offering_id}:${cell.credential_id}`;
+  }
+
+  /** Re-runs one cell's test from the drawer and replaces its recorded result. */
+  protected async runCellTest(cell: ModelTestRow): Promise<void> {
+    const credentialId = cell.credential_id;
+    if (credentialId === null || this.runningTest() !== null) {
+      return;
+    }
+    this.runningTest.set(`${cell.offering_id}:${credentialId}`);
+    this.drawerError.set(null);
+    try {
+      const result = await this.catalog.testOffering(cell.offering_id, credentialId);
+      this.drawerTests.update((cells) =>
+        (cells ?? []).map((candidate) =>
+          candidate.offering_id === cell.offering_id && candidate.credential_id === credentialId
+            ? {
+                ...candidate,
+                status: result.status,
+                http_status: result.http_status,
+                latency_ms: result.latency_ms,
+                error: result.error,
+                tested_at: result.tested_at,
+              }
+            : candidate,
+        ),
+      );
+    } catch (err) {
+      this.drawerError.set(describeError(err, 'The test could not be run.'));
+    } finally {
+      this.runningTest.set(null);
     }
   }
 

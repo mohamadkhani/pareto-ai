@@ -2144,6 +2144,43 @@ family when the snapshot matches no row. Nothing changes for a write:
 `catalog_identity` and `CatalogIndex::resolve` already kept builds apart and
 are not touched.
 
+### D86. "Test this offering" is one real, tiny completion per (offering, credential)
+
+**Decision (2026-12-23):** `POST /api/offerings/{id}/test` sends one
+non-streaming chat completion straight to the offering's upstream with a
+credential the admin picks, using the existing `UpstreamCall` (same header
+merge and default bearer as the data plane). The prompt is fixed, the output
+cap is 16 tokens, and the whole probe has a 20 s deadline. The outcome is
+recorded once per (offering, credential) pair in `offering_tests` (engine
+migration `1007`). A success requires a parseable OpenAI-compatible body with
+at least one choice and non-empty text; HTTP 200 alone is a failure.
+
+The Models page carries the verdict on each row without opening a dialog: green
+when every tested pair of the row passed, red when every one failed, an amber
+`passed/total` count when they disagree, and nothing when the row was never
+tested. Clicking it opens a drawer listing every offering × credential of the
+model with its last result and a Run test action. The counts ride in the
+existing overview payload (one grouped subquery, no extra request); the drawer
+reads `GET /api/models/{id}/tests` only when it opens.
+
+**Why:** the existing credential "Test" action probes `GET /models` (or the
+health connector), which proves the key authenticates but says nothing about
+whether the chosen model answers through that key. Routing, grants, and
+credential selection must not decide the answer, so the probe bypasses them.
+The row count matters because one provider can carry several credentials whose
+outcomes differ; a single green dot would hide that.
+
+**Consequences, accepted deliberately:** the test costs provider money, which
+is why it is admin-only and cap-bounded; the UI states the cost before running
+it. It does not feed the breaker, telemetry, or usage, so a manual probe can
+never punish or reward an offering's routing scores. Only the last result per
+pair is kept, and the generated answer is never stored. A credential from
+another provider is a `400`, not a silent mismatch. The row icon counts pairs,
+not providers, so "2/3" means two of three tested pairs passed. A test run
+inside the dialog panel does not change a row icon until the next overview read
+(page load, filter change, or drawer close); that is accepted in exchange for
+never polling.
+
 ## Open questions
 
 1. **Where does the money actually come from?** Team-paid central account, or

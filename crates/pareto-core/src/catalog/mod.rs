@@ -935,6 +935,165 @@ fn balance_stamp(
 }
 
 // ---------------------------------------------------------------------------
+// Offering tests ("test this offering", D86)
+// ---------------------------------------------------------------------------
+
+/// One recorded offering-test result, joined to the offering it belongs to.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct OfferingTestRow {
+    pub offering_id: String,
+    pub model_id: String,
+    pub provider_id: String,
+    pub credential_id: String,
+    pub status: String,
+    pub http_status: Option<i64>,
+    pub latency_ms: u64,
+    pub error: Option<String>,
+    pub tested_at: String,
+}
+
+/// One `(offering, credential)` cell: what the drawer lists, including pairs
+/// that were never tested.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ModelTestCellRow {
+    pub offering_id: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub upstream_model_id: String,
+    pub credential_id: Option<String>,
+    pub credential_label: Option<String>,
+    pub status: Option<String>,
+    pub http_status: Option<i64>,
+    pub latency_ms: Option<i64>,
+    pub error: Option<String>,
+    pub tested_at: Option<String>,
+}
+
+const SELECT_OFFERING_TEST_COLUMNS: &str = "t.offering_id, o.model_id, o.provider_id, \
+     t.credential_id, t.status, t.http_status, t.latency_ms, t.error, t.tested_at";
+
+/// Records the last probe outcome for one `(offering, credential)` pair and
+/// audits it as `offering.test`. Only the last result is kept: the operator
+/// needs the current state, not a history.
+pub async fn record_offering_test(
+    pool: &sqlx::SqlitePool,
+    actor: &Actor<'_>,
+    offering_id: &str,
+    credential_id: &str,
+    result: &ProbeResult,
+) -> Result<OfferingTestRow, CatalogError> {
+    let now = now_ts();
+    let status = result.status();
+    let mut tx = pool.begin().await?;
+    let exists = sqlx::query("SELECT 1 FROM offerings WHERE id = ?")
+        .bind(offering_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if exists.is_none() {
+        return Err(CatalogError::NotFound("offering"));
+    }
+    sqlx::query(
+        "INSERT INTO offering_tests \
+             (offering_id, credential_id, status, http_status, latency_ms, error, tested_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (offering_id, credential_id) DO UPDATE SET \
+             status = excluded.status, http_status = excluded.http_status, \
+             latency_ms = excluded.latency_ms, error = excluded.error, \
+             tested_at = excluded.tested_at",
+    )
+    .bind(offering_id)
+    .bind(credential_id)
+    .bind(status)
+    .bind(result.http_status)
+    .bind(result.latency_ms as i64)
+    .bind(result.error.as_deref())
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+
+    audit(
+        &mut tx,
+        actor,
+        "offering.test",
+        "offering",
+        offering_id,
+        &json!({
+            "credential_id": credential_id,
+            "status": status,
+            "ok": result.ok,
+            "http_status": result.http_status,
+            "latency_ms": result.latency_ms,
+        }),
+    )
+    .await?;
+    tx.commit().await?;
+
+    get_offering_test(pool, offering_id, credential_id)
+        .await?
+        .ok_or(CatalogError::NotFound("offering test"))
+}
+
+/// Every recorded result, newest first.
+pub async fn list_offering_tests(
+    pool: &sqlx::SqlitePool,
+) -> Result<Vec<OfferingTestRow>, CatalogError> {
+    let rows = sqlx::query_as::<_, OfferingTestRow>(&format!(
+        "SELECT {SELECT_OFFERING_TEST_COLUMNS} \
+         FROM offering_tests t JOIN offerings o ON o.id = t.offering_id \
+         ORDER BY t.tested_at DESC"
+    ))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// One recorded result, or `None` before the pair was tested.
+pub async fn get_offering_test(
+    pool: &sqlx::SqlitePool,
+    offering_id: &str,
+    credential_id: &str,
+) -> Result<Option<OfferingTestRow>, CatalogError> {
+    let row = sqlx::query_as::<_, OfferingTestRow>(&format!(
+        "SELECT {SELECT_OFFERING_TEST_COLUMNS} \
+         FROM offering_tests t JOIN offerings o ON o.id = t.offering_id \
+         WHERE t.offering_id = ? AND t.credential_id = ?"
+    ))
+    .bind(offering_id)
+    .bind(credential_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// One model's test cells: every offering of it × every credential of that
+/// offering's provider, with the last result per pair. Untested pairs are
+/// included so the drawer can show them and run a test on the spot.
+pub async fn model_test_cells(
+    pool: &sqlx::SqlitePool,
+    model_id: &str,
+) -> Result<Vec<ModelTestCellRow>, CatalogError> {
+    if get_model(pool, model_id).await?.is_none() {
+        return Err(CatalogError::NotFound("model"));
+    }
+    let rows = sqlx::query_as::<_, ModelTestCellRow>(
+        "SELECT o.id AS offering_id, o.provider_id, pr.name AS provider_name, \
+                o.upstream_model_id, \
+                c.id AS credential_id, c.label AS credential_label, \
+                t.status, t.http_status, t.latency_ms, t.error, t.tested_at \
+         FROM offerings o \
+         JOIN providers pr ON pr.id = o.provider_id \
+         LEFT JOIN provider_credentials c ON c.provider_id = o.provider_id \
+         LEFT JOIN offering_tests t ON t.offering_id = o.id AND t.credential_id = c.id \
+         WHERE o.model_id = ? AND o.route_removed_at IS NULL \
+         ORDER BY pr.name COLLATE NOCASE, o.upstream_model_id, c.created_at, c.id",
+    )
+    .bind(model_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+// ---------------------------------------------------------------------------
 // Models
 // ---------------------------------------------------------------------------
 

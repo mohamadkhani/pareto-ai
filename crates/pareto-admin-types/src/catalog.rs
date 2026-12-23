@@ -131,3 +131,45 @@ impl From<&PriceRow> for PriceView {
         }
     }
 }
+
+/// The last "test this offering" result for one (offering, credential) pair.
+///
+/// The generated answer is never stored: the operator needs the verdict, the
+/// latency, and a safe error summary, not provider output. The model and
+/// provider ids are denormalized here so the console can label a row without a
+/// second lookup.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct OfferingTestView {
+    pub offering_id: String,
+    pub model_id: String,
+    pub provider_id: String,
+    pub credential_id: String,
+    /// `ok` or `error`.
+    pub status: String,
+    /// Upstream HTTP status, when a response arrived.
+    pub http_status: Option<i64>,
+    /// Round-trip time in milliseconds.
+    pub latency_ms: u64,
+    /// Redacted failure summary; `None` on success.
+    pub error: Option<String>,
+    pub tested_at: String,
+}
+
+/// One `(offering, credential)` cell of `GET /api/models/{id}/tests`: what the
+/// drawer lists, including pairs that were never tested.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ModelTestRow {
+    pub offering_id: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub upstream_model_id: String,
+    /// `None` when the provider has no credential yet.
+    pub credential_id: Option<String>,
+    pub credential_label: Option<String>,
+    /// `ok`, `error`, or `None` when the pair was never tested.
+    pub status: Option<String>,
+    pub http_status: Option<i64>,
+    pub latency_ms: Option<i64>,
+    pub error: Option<String>,
+    pub tested_at: Option<String>,
+}
