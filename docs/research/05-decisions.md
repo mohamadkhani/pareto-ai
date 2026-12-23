@@ -2095,6 +2095,41 @@ first until the operator renames or removes it.
 
 **Consequence:** the image no longer travels with its `tool_call_id`; the link to its result is positional, and a client that puts one of its own images before a `tool_result` receives it after that result's images. An image-only result leaves an empty tool `content`, which a strict upstream may refuse — a live-check item in `docs/live-verification.md`, not something the fixtures prove.
 
+### D85. A dated benchmark hint attaches to its own build before the family
+
+**Decision (2026-12-23):** the benchmark matcher (D38) gains a **snapshot**
+identity ahead of the family identity. When a hint ends with a date/build
+stamp, that stamp is read as `MMDD` — the last four digits of a four-to-eight
+digit token, or month and day of a dashed `-YYYY-MM-DD` — and the hint
+resolves, in order, to: catalog rows of that snapshot; then the exact full id
+united with the family (every dated snapshot of the name, every provider
+spelling); then a unique hyphen-boundary suffix of the family. A hint with no
+stamp has no snapshot and resolves exactly as D38 described. The family key
+itself is unchanged, so a hint without a stamp still attaches to every build.
+
+**Why:** live data on 2026-12-23 shows Arena publishing two rows for one name:
+`DeepSeek-V4.1-Flash-20261214 (Max)` at Elo 1705.3 (rank 19) and
+`DeepSeek-V4.1-Flash-20261017 (Max)` at 1656.7 (rank 32), both `overall`, and
+the catalog holding both builds as separate models at different prices
+(`deepseek/deepseek-v4.1-flash-1214` at $0.019/$0.13 per M against
+`…-1017` at $0.098/$0.294). D38 made both hints attach to every row of the
+family, and `resolve` kept only the better rank, so the weaker, dearer build
+was scored with the stronger build's number — and `quality` carries weight
+0.30 in the default routing preset. The stamp two sources spell `1214` and
+`20261214` is the same build, which is why the key keeps `MMDD` and drops the
+year; keeping the full token would leave the Arena row unmatched instead.
+
+**Consequences, accepted deliberately:** two builds of one name now keep
+separate benchmark rows, so `matched` grows by one per additional build
+(fixture `matching_live_shapes`: 11 → 12); an unstamped hint still gives every
+build the same score, as before; a build the catalog does not hold falls back
+to the family rather than being skipped, because the score still belongs to
+that model family; and a hint stamped with a **version** part of four or more
+digits would be read as a date — no live source publishes one today, and the
+fallback keeps it on the family when the snapshot matches no row. Nothing
+changes for a write: `catalog_identity` and `CatalogIndex::resolve` already
+kept builds apart and are not touched.
+
 ## Open questions
 
 1. **Where does the money actually come from?** Team-paid central account, or

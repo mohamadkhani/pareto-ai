@@ -55,7 +55,7 @@
 //! a page after every retry fails with [`SyncError::Page`], never a silent
 //! truncation.
 //!
-//! **Matching (D38).** Both sides are normalized
+//! **Matching (D38, amended by D85).** Both sides are normalized
 //! ([`crate::model_identity::normalize_model_key`]): lower case, vendor prefix
 //! (`vendor/`) dropped, non-alphanumerics collapsed to `-`, parenthetical tier
 //! markers removed. The *identity* used for matching then drops trailing tier
@@ -69,7 +69,15 @@
 //! only; stored names are never rewritten. `:free`/`:batch` stay distinct
 //! offerings.
 //!
-//! A hint resolves to **every catalog model that shares its identity** — one
+//! A hint that carries a build stamp answers with that build first: Arena
+//! publishes one row per build (`DeepSeek-V4.1-Flash-20261214 (Max)` ranked 19,
+//! `DeepSeek-V4.1-Flash-20261017 (Max)` ranked 32), the catalog holds both
+//! builds as separate models, and the two builds differ in quality. The stamp
+//! is read as `MMDD`, so the leaderboard's `20261214` and the catalog's
+//! `1214` name the same build. Only when no catalog row carries the hint's
+//! build does the family answer.
+//!
+//! A hint then resolves to **every catalog model that shares its identity** — one
 //! benchmark row per model, because a published score is model-level and two
 //! providers of the same model both deserve it. Zero models is
 //! `skipped_unknown`, and more than one *distinct* candidate (candidates that
@@ -1906,7 +1914,7 @@ mod tests {
             shapes.expected_counts.skipped_unknown
         );
         assert_eq!(counts.ambiguous, shapes.expected_counts.ambiguous);
-        assert_eq!(counts.matched, 11, "one row per model, two for deepseek");
+        assert_eq!(counts.matched, 12, "one row per model, three for deepseek");
 
         // Vendor aliases normalize for matching only.
         assert_eq!(canonical_vendor("deepseek-ai"), "deepseek");
@@ -1952,6 +1960,69 @@ mod tests {
         assert_eq!(
             index.lookup("deepseek/deepseek-v4.1-flash"),
             matched(&["alt", "openrouter"])
+        );
+    }
+
+    #[test]
+    fn a_dated_hint_takes_its_own_snapshot_before_the_family() {
+        // Live regression (2026-12-23): Arena publishes one row per build.
+        // `-1214` ranked 19 and `-1017` ranked 32, but the family identity
+        // made both hints attach to all three catalog rows, and `resolve`
+        // kept only the better rank — so the weaker build showed the better
+        // build's score.
+        let index = ModelIndex::new(vec![
+            (
+                "deepseek/deepseek-v4.1-flash-1214".to_string(),
+                "newer".to_string(),
+            ),
+            (
+                "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
+                "older".to_string(),
+            ),
+            (
+                "deepseek/deepseek-v4.1-flash".to_string(),
+                "base".to_string(),
+            ),
+        ]);
+        assert_eq!(
+            index.lookup("DeepSeek-V4.1-Flash-20261214 (Max)"),
+            matched(&["newer"]),
+            "a dated hint answers with its own build"
+        );
+        assert_eq!(
+            index.lookup("DeepSeek-V4.1-Flash-20261017 (Max)"),
+            matched(&["older"])
+        );
+        // A hint with no build stamp names the family, which still attaches
+        // to every provider and every dated snapshot of one model (D38).
+        assert_eq!(
+            index.lookup("DeepSeek V4.1 Flash"),
+            matched(&["base", "newer", "older"])
+        );
+
+        // Both published rows survive one run on their own models.
+        let mut newer = Entry::new("DeepSeek-V4.1-Flash-20261214 (Max)", "code", 1705.3);
+        newer.rank = Some(19);
+        let mut older = Entry::new("DeepSeek-V4.1-Flash-20261017 (Max)", "code", 1656.7);
+        older.rank = Some(32);
+        let (picked, counts) = resolve(vec![newer, older], &index, 2);
+        let scores: Vec<(&str, f64)> = picked
+            .iter()
+            .map(|(id, entry)| (id.as_str(), entry.score))
+            .collect();
+        assert_eq!(
+            scores,
+            [("newer", 1705.3), ("older", 1656.7)],
+            "each build keeps its own score"
+        );
+        assert_eq!(counts.matched, 2);
+        assert_eq!(counts.matched_hints, 2);
+
+        // A build the catalog does not hold falls back to the family rather
+        // than being dropped: the score is still the same model family.
+        assert_eq!(
+            index.lookup("DeepSeek-V4.1-Flash-20260910 (Max)"),
+            matched(&["base", "newer", "older"])
         );
     }
 
@@ -2671,5 +2742,43 @@ mod tests {
         .await
         .expect("run row");
         assert_eq!(run, (2, 1, 0));
+    }
+
+    /// The live rows of 2026-12-23, through the real index, writer, and
+    /// quality read: two builds of one name keep two scores, so the weaker,
+    /// dearer build is no longer scored with the stronger one's number.
+    #[tokio::test]
+    async fn two_live_builds_of_one_name_keep_their_own_quality() {
+        let live = r#"{"rows":[
+          {"row":{"model_name":"DeepSeek-V4.1-Flash-20261214 (Max)","rating":1705.3130267117804,"rating_lower":1694.0822068968514,"rating_upper":1716.5438465267093,"rank":19,"category":"overall","vote_count":4743}},
+          {"row":{"model_name":"DeepSeek-V4.1-Flash-20261017 (Max)","rating":1656.7493113896658,"rating_lower":1651.2130618938659,"rating_upper":1662.285560885466,"rank":32,"category":"overall","vote_count":25690}}
+        ]}"#;
+        let app = TestApp::new().await;
+        let admin = admin(&app).await;
+        let older = seed_model(&app, &admin, "deepseek-ai/DeepSeek-V4.1-Flash-1017").await;
+        let newer = seed_model(&app, &admin, "deepseek/deepseek-v4.1-flash-1214").await;
+        let fetcher = FixtureFetcher::new(vec![
+            ("offset=0&length=100", live),
+            ("offset=2&length=100", r#"{"rows":[],"num_rows_total":2}"#),
+        ]);
+        let outcome = run_source(&app.state.pool, SourceId::Arena, &fetcher, false, None)
+            .await
+            .expect("source");
+        assert_eq!(outcome.counts.matched, 2, "one row per build");
+        assert_eq!(outcome.counts.matched_hints, 2);
+        assert_eq!(outcome.counts.ambiguous, 0);
+
+        let quality = crate::benchmarks::quality_details_for_models(
+            &app.state.pool,
+            &[older.clone(), newer.clone()],
+        )
+        .await
+        .expect("quality");
+        let older_score = quality.get(&older).expect("older").score;
+        let newer_score = quality.get(&newer).expect("newer").score;
+        assert!(
+            newer_score > older_score,
+            "the 1214 build scores higher: {newer_score} against {older_score}"
+        );
     }
 }

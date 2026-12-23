@@ -1,8 +1,9 @@
 {
-  "note": "Model ids and benchmark names captured from the live sources on 2026-11-17/18 (OpenRouter /api/v1/models, a second provider catalog, Arena WebDev rows, BenchLM directory, BenchmarkList directory). The matcher must map each hint to the models that denote the same model, skip generic or unknown hints, and refuse to guess when several distinct identities answer.",
+  "note": "Model ids and benchmark names captured from the live sources on 2026-11-17/18 (OpenRouter /api/v1/models, a second provider catalog, Arena WebDev rows, BenchLM directory, BenchmarkList directory), extended on 2026-12-23 with the dated deepseek-v4.1-flash builds. The matcher must map each hint to the models that denote the same model, skip generic or unknown hints, and refuse to guess when several distinct identities answer. A dated hint (Arena publishes one row per build) answers with its own build; a hint without a stamp names the whole family.",
   "catalog": [
     {"id": "alt-deepseek", "name": "deepseek-ai/DeepSeek-V4.1-Flash-1017"},
     {"id": "or-deepseek", "name": "deepseek/deepseek-v4.1-flash"},
+    {"id": "or-deepseek-1214", "name": "deepseek/deepseek-v4.1-flash-1214"},
     {"id": "glm", "name": "zai-org/GLM-5"},
     {"id": "grok", "name": "xai/grok-4.5"},
     {"id": "kimi", "name": "moonshot/kimi-k3"},
@@ -16,9 +17,12 @@
     {"id": "qwen-30b-b", "name": "beta-labs/coder-30b"}
   ],
   "expectations": [
-    {"hint": "deepseek-v4.1-flash", "matched": ["alt-deepseek", "or-deepseek"]},
-    {"hint": "DeepSeek V4.1 Flash (Thinking)", "matched": ["alt-deepseek", "or-deepseek"]},
-    {"hint": "DeepSeek-V4.1-Flash", "matched": ["alt-deepseek", "or-deepseek"]},
+    {"hint": "deepseek-v4.1-flash", "matched": ["alt-deepseek", "or-deepseek", "or-deepseek-1214"]},
+    {"hint": "DeepSeek V4.1 Flash (Thinking)", "matched": ["alt-deepseek", "or-deepseek", "or-deepseek-1214"]},
+    {"hint": "DeepSeek-V4.1-Flash", "matched": ["alt-deepseek", "or-deepseek", "or-deepseek-1214"]},
+    {"hint": "DeepSeek-V4.1-Flash-20261017 (Max)", "matched": ["alt-deepseek"]},
+    {"hint": "DeepSeek-V4.1-Flash-20261214 (Max)", "matched": ["or-deepseek-1214"]},
+    {"hint": "DeepSeek-V4.1-Flash-20260910 (Max)", "matched": ["alt-deepseek", "or-deepseek", "or-deepseek-1214"]},
     {"hint": "z-ai-glm-5", "matched": ["glm"]},
     {"hint": "zai-org/GLM-5", "matched": ["glm"]},
     {"hint": "x-ai-grok-4.5", "matched": ["grok"]},
@@ -36,9 +40,9 @@
     {"hint": "some-vendor-x-qwen3-coder-30b", "ambiguous": true}
   ],
   "expected_counts": {
-    "published": 18,
-    "matched_models": 11,
-    "matched_hints": 13,
+    "published": 21,
+    "matched_models": 12,
+    "matched_hints": 16,
     "skipped_unknown": 4,
     "ambiguous": 1
   }
