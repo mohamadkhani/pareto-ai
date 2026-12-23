@@ -2101,11 +2101,18 @@ first until the operator renames or removes it.
 identity ahead of the family identity. When a hint ends with a date/build
 stamp, that stamp is read as `MMDD` — the last four digits of a four-to-eight
 digit token, or month and day of a dashed `-YYYY-MM-DD` — and the hint
-resolves, in order, to: catalog rows of that snapshot; then the exact full id
-united with the family (every dated snapshot of the name, every provider
-spelling); then a unique hyphen-boundary suffix of the family. A hint with no
-stamp has no snapshot and resolves exactly as D38 described. The family key
-itself is unchanged, so a hint without a stamp still attaches to every build.
+resolves, in order, to: catalog rows of that snapshot plus the catalog rows of
+the same family that carry **no** build stamp; then the exact full id united
+with the family (every dated snapshot of the name, every provider spelling);
+then a unique hyphen-boundary suffix of the family. A hint with no stamp has no
+snapshot and resolves exactly as D38 described. The family key itself is
+unchanged, so a hint without a stamp still attaches to every build.
+
+The snapshot key keeps two things. It keeps the offering tag, because
+`-free`/`-batch` are separate offerings (D60) and dropping the tag would put a
+dated free row onto the paid model. It emits both the vendor-kept and the
+vendor-stripped stem, because `normalize_model_key` collapses the path and
+hyphen vendor shapes into one string and the snapshot must meet either.
 
 **Why:** live data on 2026-12-23 shows Arena publishing two rows for one name:
 `DeepSeek-V4.1-Flash-20261214 (Max)` at Elo 1705.3 (rank 19) and
@@ -2121,14 +2128,21 @@ year; keeping the full token would leave the Arena row unmatched instead.
 
 **Consequences, accepted deliberately:** two builds of one name now keep
 separate benchmark rows, so `matched` grows by one per additional build
-(fixture `matching_live_shapes`: 11 → 12); an unstamped hint still gives every
-build the same score, as before; a build the catalog does not hold falls back
-to the family rather than being skipped, because the score still belongs to
-that model family; and a hint stamped with a **version** part of four or more
-digits would be read as a date — no live source publishes one today, and the
-fallback keeps it on the family when the snapshot matches no row. Nothing
-changes for a write: `catalog_identity` and `CatalogIndex::resolve` already
-kept builds apart and are not touched.
+(fixture `matching_live_shapes`: 11 → 13 with the offering-tag and unstamped
+cases); an unstamped hint still gives every build the same score, and a dated
+hint still reaches an unstamped row of its family, because that row does not
+claim to be one build — dropping it would silently take its score away and the
+writer would never replace the stale row; a build the catalog does not hold
+falls back to the family rather than being skipped, because the score still
+belongs to that model family; the year is dropped, so two builds of one name
+that share month and day in different years would share a score again (no live
+source publishes that today, and keeping the year would leave the catalog's
+four-digit spelling unable to match the leaderboard's eight-digit one); and a
+hint stamped with a **version** part of four or more digits would be read as a
+date — no live source publishes one today, and the fallback keeps it on the
+family when the snapshot matches no row. Nothing changes for a write:
+`catalog_identity` and `CatalogIndex::resolve` already kept builds apart and
+are not touched.
 
 ## Open questions
 

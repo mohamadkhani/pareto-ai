@@ -1837,6 +1837,111 @@ mod tests {
             matched(&["free"]),
             "an offering tag is not merged with the base model"
         );
+
+        // A dated id is the case the plain test missed (review of D85): the
+        // snapshot must carry the offering tag, or the `:free` hint lands on
+        // the paid row.
+        let dated = ModelIndex::new(vec![
+            ("deepseek/deepseek-r1-0528".to_string(), "paid".to_string()),
+            (
+                "deepseek/deepseek-r1-0528:free".to_string(),
+                "free".to_string(),
+            ),
+        ]);
+        assert_eq!(
+            dated.lookup("deepseek/deepseek-r1-0528:free"),
+            matched(&["free"]),
+            "a dated offering keeps its own row"
+        );
+        assert_eq!(
+            dated.lookup("deepseek/deepseek-r1-0528"),
+            matched(&["paid"])
+        );
+        assert_eq!(
+            dated.lookup("deepseek/deepseek-r1-0528:batch"),
+            Matching::Unknown,
+            "an offering the catalog does not hold is never the base model"
+        );
+    }
+
+    #[test]
+    fn an_unstamped_model_keeps_a_dated_hint_of_its_family() {
+        // Review of D85: a dated hint used to answer only dated rows, so a
+        // catalog row with no build stamp silently lost its score (and its old
+        // row was never replaced).
+        let index = ModelIndex::new(vec![
+            (
+                "deepseek/deepseek-v4.1-flash".to_string(),
+                "unstamped".to_string(),
+            ),
+            (
+                "deepseek/deepseek-v4.1-flash-1214".to_string(),
+                "dated".to_string(),
+            ),
+        ]);
+        assert_eq!(
+            index.lookup("DeepSeek-V4.1-Flash-20261214 (Max)"),
+            matched(&["dated"]),
+            "a specific build is not diluted by a floating row"
+        );
+        assert_eq!(
+            index.lookup("DeepSeek V4.1 Flash"),
+            matched(&["dated", "unstamped"]),
+            "the floating row still answers an unstamped hint"
+        );
+
+        // Two dated rows of one family never leak into each other.
+        let both = ModelIndex::new(vec![
+            (
+                "deepseek/deepseek-v4.1-flash-1017".to_string(),
+                "older".to_string(),
+            ),
+            (
+                "deepseek/deepseek-v4.1-flash-1214".to_string(),
+                "newer".to_string(),
+            ),
+        ]);
+        assert_eq!(
+            both.lookup("DeepSeek-V4.1-Flash-20261214 (Max)"),
+            matched(&["newer"]),
+            "the exact build answers alone"
+        );
+        assert_eq!(
+            both.lookup("DeepSeek-V4.1-Flash-20261017 (Max)"),
+            matched(&["older"])
+        );
+    }
+
+    #[test]
+    fn a_hyphen_vendor_hint_reaches_the_same_build() {
+        // Review of D85: BenchmarkList writes the vendor with a hyphen, and
+        // `normalize_model_key` keeps it. The snapshot must strip it the way
+        // the family identity does, or the dated hint is a no-op for that
+        // shape.
+        let index = ModelIndex::new(vec![
+            (
+                "deepseek/deepseek-v4.1-flash-1017".to_string(),
+                "older".to_string(),
+            ),
+            (
+                "deepseek/deepseek-v4.1-flash-1214".to_string(),
+                "newer".to_string(),
+            ),
+        ]);
+        assert_eq!(
+            index.lookup("deepseek-deepseek-v4.1-flash-20261214"),
+            matched(&["newer"]),
+            "hyphen vendor, dated hint"
+        );
+        assert_eq!(
+            index.lookup("deepseek-deepseek-v4.1-flash-20261017"),
+            matched(&["older"])
+        );
+        assert_eq!(
+            index.lookup("x-ai-grok-4.5-20261214"),
+            Matching::Unknown,
+            "a family the catalog does not hold stays unknown"
+        );
     }
 
     const MATCHING_SHAPES: &str =
@@ -1914,7 +2019,7 @@ mod tests {
             shapes.expected_counts.skipped_unknown
         );
         assert_eq!(counts.ambiguous, shapes.expected_counts.ambiguous);
-        assert_eq!(counts.matched, 12, "one row per model, three for deepseek");
+        assert_eq!(counts.matched, 13, "one row per model, four for deepseek");
 
         // Vendor aliases normalize for matching only.
         assert_eq!(canonical_vendor("deepseek-ai"), "deepseek");
