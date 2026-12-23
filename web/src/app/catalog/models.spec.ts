@@ -2142,6 +2142,61 @@ describe('Models', () => {
     expect(chip?.querySelector('button')?.getAttribute('title')).toContain('Not tested yet');
   });
 
+  it('lists only the selected provider once a filter is chosen', async () => {
+    queueReload(fetchMock, allOverview);
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    // Provider scope: the row is one offering, so the drawer must agree.
+    fetchMock.respond(jsonResponse(200, providerOverview));
+    changeProvider(root, 'p1');
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    fetchMock.respond(
+      jsonResponse(200, [
+        {
+          offering_id: 'o1',
+          provider_id: 'p1',
+          provider_name: 'openrouter',
+          upstream_model_id: 'openai/gpt-5',
+          credential_id: 'c1',
+          credential_label: 'primary',
+          status: 'ok',
+          http_status: 200,
+          latency_ms: 120,
+          error: null,
+          tested_at: '2026-01-01T00:00:00.000Z',
+        },
+        {
+          offering_id: 'o2',
+          provider_id: 'p2',
+          provider_name: 'deepinfra',
+          upstream_model_id: 'openai/gpt-5',
+          credential_id: 'c2',
+          credential_label: 'primary',
+          status: 'error',
+          http_status: 502,
+          latency_ms: 340,
+          error: 'upstream returned 502',
+          tested_at: '2026-01-01T00:00:00.000Z',
+        },
+      ]),
+    );
+    root.querySelector<HTMLButtonElement>('.test-chip button')?.click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const drawer = Array.from(root.querySelectorAll('ui-dialog')).find((dialog) =>
+      dialog.textContent?.includes('Tests —'),
+    );
+    if (!(drawer instanceof HTMLElement)) {
+      throw new Error('no tests drawer');
+    }
+    expect(drawer.textContent).toContain('openrouter');
+    expect(drawer.textContent).not.toContain('deepinfra');
+  });
+
   it('shows a row test icon and lists every provider in a drawer when clicked', async () => {
     queueReload(fetchMock, {
       ...allOverview,

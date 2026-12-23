@@ -1996,13 +1996,21 @@ export class Models {
   /**
    * Opens the per-provider test drawer for a row. The cells are read here, not
    * on page load: the row itself only carries the counts.
+   *
+   * With a provider selected, the drawer shows only that provider's offering:
+   * the row is already scoped to it, so listing every other provider would
+   * answer a question the operator did not ask.
    */
   protected async openTestsDrawer(row: OverviewRow): Promise<void> {
     this.testsDrawerRow.set(row);
     this.drawerTests.set(null);
     this.drawerError.set(null);
+    const provider = this.providerId();
     try {
-      this.drawerTests.set(await this.catalog.modelTests(row.model_id));
+      const cells = await this.catalog.modelTests(row.model_id);
+      this.drawerTests.set(
+        provider === 'all' ? cells : cells.filter((cell) => cell.provider_id === provider),
+      );
     } catch (err) {
       this.drawerError.set(describeError(err, 'Loading the test results failed.'));
     }
