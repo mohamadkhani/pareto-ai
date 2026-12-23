@@ -100,6 +100,10 @@ export interface ProviderOverviewRow {
   /** The blend at the selected mix profile; null when it cannot be computed. */
   mix_price: MixPriceView | null;
   quality: OverviewQuality | null;
+  /** Recorded "test this offering" pairs of this offering that passed. */
+  tests_ok: number;
+  /** Recorded pairs of this offering that failed. */
+  tests_failed: number;
 }
 
 /** One provider that offers a model, ordered by name (`scope = "all"`). */
@@ -154,6 +158,10 @@ export interface ModelOverviewRow {
   /** Minimum mix price over offerings whose blend is computable. */
   mix_price_min: MixPriceView | null;
   quality: OverviewQuality | null;
+  /** Tested (offering, credential) pairs of this model that passed. */
+  tests_ok: number;
+  /** Tested pairs of this model that failed. */
+  tests_failed: number;
 }
 
 /** A row of either scope; `overview.scope` selects the shape. */

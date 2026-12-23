@@ -144,6 +144,8 @@ function allRow(overrides: Partial<ModelOverviewRow> = {}): ModelOverviewRow {
       basis: 'blended',
     },
     quality,
+    tests_ok: 0,
+    tests_failed: 0,
     ...overrides,
   };
 }
@@ -182,6 +184,8 @@ function providerRow(overrides: Partial<ProviderOverviewRow> = {}): ProviderOver
       basis: 'blended',
     },
     quality,
+    tests_ok: 0,
+    tests_failed: 0,
     ...overrides,
   };
 }
@@ -504,16 +508,23 @@ describe('Models', () => {
     });
     const fixture = await create();
     const root = fixture.nativeElement as HTMLElement;
+    // Scoped to the providers cell: the status column also carries a chip.
     const chips = (): string[] =>
-      Array.from(root.querySelectorAll('ui-chip')).map((chip) => chip.textContent?.trim() ?? '');
+      Array.from(root.querySelectorAll('.provider-chips ui-chip')).map(
+        (chip) => chip.textContent?.trim() ?? '',
+      );
 
     expect(chips()).toEqual(['openrouter', 'deepinfra', 'together', '+2']);
 
-    root.querySelector<HTMLButtonElement>('ui-chip.provider-chip--more button')?.click();
+    root
+      .querySelector<HTMLButtonElement>('.provider-chips ui-chip.provider-chip--more button')
+      ?.click();
     fixture.detectChanges();
     expect(chips()).toEqual([...names, 'less']);
 
-    root.querySelector<HTMLButtonElement>('ui-chip.provider-chip--more button')?.click();
+    root
+      .querySelector<HTMLButtonElement>('.provider-chips ui-chip.provider-chip--more button')
+      ?.click();
     fixture.detectChanges();
     expect(chips()).toEqual(['openrouter', 'deepinfra', 'together', '+2']);
   });
@@ -2115,5 +2126,234 @@ describe('Models', () => {
 
     expect(fetchMock.requests.slice(before).some((call) => call.method === 'PATCH')).toBe(false);
     expect(root.textContent).toContain('1 selected model is disabled for all providers');
+  });
+
+  it('offers a test on a row that was never tested', async () => {
+    // The chip doubles as the button that starts a test, so an untested row
+    // must still show it; hiding it left no way to test anything at all.
+    queueReload(fetchMock, allOverview);
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    const chip = root.querySelector<HTMLElement>('.test-chip');
+    expect(chip).not.toBeNull();
+    expect(chip?.textContent).toContain('Test');
+    expect(chip?.querySelector('.test-dot--untested')).not.toBeNull();
+    expect(chip?.querySelector('button')?.getAttribute('title')).toContain('Not tested yet');
+  });
+
+  it('lists only the selected provider once a filter is chosen', async () => {
+    queueReload(fetchMock, allOverview);
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    // Provider scope: the row is one offering, so the drawer must agree.
+    fetchMock.respond(jsonResponse(200, providerOverview));
+    changeProvider(root, 'p1');
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    fetchMock.respond(
+      jsonResponse(200, [
+        {
+          offering_id: 'o1',
+          provider_id: 'p1',
+          provider_name: 'openrouter',
+          upstream_model_id: 'openai/gpt-5',
+          credential_id: 'c1',
+          credential_label: 'primary',
+          status: 'ok',
+          http_status: 200,
+          latency_ms: 120,
+          error: null,
+          tested_at: '2026-01-01T00:00:00.000Z',
+        },
+        {
+          offering_id: 'o2',
+          provider_id: 'p2',
+          provider_name: 'deepinfra',
+          upstream_model_id: 'openai/gpt-5',
+          credential_id: 'c2',
+          credential_label: 'primary',
+          status: 'error',
+          http_status: 502,
+          latency_ms: 340,
+          error: 'upstream returned 502',
+          tested_at: '2026-01-01T00:00:00.000Z',
+        },
+      ]),
+    );
+    root.querySelector<HTMLButtonElement>('.test-chip button')?.click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const drawer = Array.from(root.querySelectorAll('ui-dialog')).find((dialog) =>
+      dialog.textContent?.includes('Tests —'),
+    );
+    if (!(drawer instanceof HTMLElement)) {
+      throw new Error('no tests drawer');
+    }
+    expect(drawer.textContent).toContain('openrouter');
+    expect(drawer.textContent).not.toContain('deepinfra');
+  });
+
+  it('shows a row test icon and lists every provider in a drawer when clicked', async () => {
+    queueReload(fetchMock, {
+      ...allOverview,
+      rows: [allRow({ tests_ok: 2, tests_failed: 1 })],
+    });
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    // Both outcomes are recorded, so the row shows the mixed count, not one icon.
+    const chip = root.querySelector<HTMLElement>('.test-chip');
+    expect(chip?.textContent).toContain('2/3');
+    expect(chip?.querySelector('.test-dot--mixed')).not.toBeNull();
+
+    fetchMock.respond(
+      jsonResponse(200, [
+        {
+          offering_id: 'o1',
+          provider_id: 'p1',
+          provider_name: 'openrouter',
+          upstream_model_id: 'openai/gpt-5',
+          credential_id: 'c1',
+          credential_label: 'primary',
+          status: 'ok',
+          http_status: 200,
+          latency_ms: 120,
+          error: null,
+          tested_at: '2026-01-01T00:00:00.000Z',
+        },
+        {
+          offering_id: 'o2',
+          provider_id: 'p2',
+          provider_name: 'deepinfra',
+          upstream_model_id: 'openai/gpt-5',
+          credential_id: null,
+          credential_label: null,
+          status: null,
+          http_status: null,
+          latency_ms: null,
+          error: null,
+          tested_at: null,
+        },
+      ]),
+    );
+    chip?.querySelector('button')?.click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(fetchMock.requests[6].url).toBe('/api/models/m1/tests');
+    const drawer = Array.from(root.querySelectorAll('ui-dialog')).find((dialog) =>
+      dialog.textContent?.includes('Tests — openai/gpt-5'),
+    );
+    if (!(drawer instanceof HTMLElement)) {
+      throw new Error('no tests drawer');
+    }
+    expect(drawer.textContent).toContain('openrouter');
+    expect(drawer.textContent).toContain('deepinfra');
+    expect(drawer.textContent).toContain('works');
+    expect(drawer.textContent).toContain('not tested');
+    // A provider with no credential cannot be tested, so its button is disabled.
+    const runButtons = Array.from(drawer.querySelectorAll('button')).filter(
+      (button) => button.textContent?.trim() === 'Run test',
+    );
+    expect(runButtons.map((button) => button.disabled)).toEqual([false, true]);
+  });
+
+  it('tests one offering with the chosen credential and shows the recorded result', async () => {
+    queueReload(fetchMock, allOverview);
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    fetchMock.respond(jsonResponse(200, providerOverview));
+    changeProvider(root, 'p1');
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    buttonByText(root, 'Details').click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const detail = detailDialog(root);
+    fetchMock.respond(
+      jsonResponse(200, [
+        {
+          id: 'c1',
+          provider_id: 'p1',
+          label: 'primary',
+          has_secret: true,
+          secret_masked: '********',
+          header_names: [],
+          max_concurrency: null,
+          balance_usd: null,
+          balance_source: 'manual',
+          balance_updated_at: null,
+          balance_updated_by: null,
+          balance_low_threshold: null,
+          balance_available: null,
+          balance_currency: null,
+          balance_error: null,
+          balance_fetched_at: null,
+          balance_gate: 'warn',
+          status: 'unknown',
+          last_tested_at: null,
+          cooldown_until: null,
+          created_at: '2026-01-01T00:00:00.000Z',
+          updated_at: '2026-01-01T00:00:00.000Z',
+        },
+      ]),
+    );
+    // The panel reuses the model's cells; an untested pair carries null status.
+    fetchMock.respond(
+      jsonResponse(200, [
+        {
+          offering_id: 'o1',
+          provider_id: 'p1',
+          provider_name: 'openrouter',
+          upstream_model_id: 'openai/gpt-5',
+          credential_id: 'c1',
+          credential_label: 'primary',
+          status: null,
+          http_status: null,
+          latency_ms: null,
+          error: null,
+          tested_at: null,
+        },
+      ]),
+    );
+    buttonByText(detail, 'Test this offering').click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(fetchMock.requests.at(-2)?.url).toBe('/api/providers/p1/credentials');
+    expect(fetchMock.requests.at(-1)?.url).toBe('/api/models/m1/tests');
+    expect(detail.textContent).toContain('This credential has not been tested yet.');
+
+    fetchMock.respond(
+      jsonResponse(200, {
+        offering_id: 'o1',
+        model_id: 'm1',
+        provider_id: 'p1',
+        credential_id: 'c1',
+        status: 'ok',
+        http_status: 200,
+        latency_ms: 120,
+        error: null,
+        tested_at: '2026-01-01T00:00:00.000Z',
+      }),
+    );
+    buttonByText(detail, 'Run test').click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const call = fetchMock.requests.at(-1);
+    expect(call?.method).toBe('POST');
+    expect(call?.url).toBe('/api/offerings/o1/test');
+    expect(call?.headers.get('X-CSRF-Token')).toBe('csrf-1');
+    expect(call?.body).toEqual({ credential_id: 'c1' });
+    expect(detail.textContent).toContain('works');
+    expect(detail.textContent).toContain('HTTP 200');
   });
 });

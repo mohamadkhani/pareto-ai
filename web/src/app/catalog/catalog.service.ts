@@ -12,9 +12,11 @@ import type {
   Model,
   ModelInput,
   ModelPatch,
+  ModelTestRow,
   Offering,
   OfferingInput,
   OfferingPatch,
+  OfferingTestResult,
   Price,
   PriceInput,
   Provider,
@@ -249,6 +251,27 @@ export class CatalogService {
       method: 'POST',
       csrfToken: this.auth.csrfToken(),
     });
+  }
+
+  /**
+   * Tests one offering with one credential: one real, short completion sent
+   * straight upstream. The result is recorded for that (offering, credential)
+   * pair and costs the provider a small amount.
+   */
+  testOffering(offeringId: string, credentialId: string): Promise<OfferingTestResult> {
+    return requestJson<OfferingTestResult>(`/api/offerings/${offeringId}/test`, {
+      method: 'POST',
+      csrfToken: this.auth.csrfToken(),
+      body: { credential_id: credentialId },
+    });
+  }
+
+  /**
+   * One model's test cells: every offering of it × every credential of that
+   * offering's provider, including pairs never tested (`status` null).
+   */
+  modelTests(modelId: string): Promise<ModelTestRow[]> {
+    return requestJson<ModelTestRow[]>(`/api/models/${modelId}/tests`);
   }
 
   /**

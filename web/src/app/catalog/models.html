@@ -550,6 +550,31 @@
                   <ui-badge [tone]="statusTone(row)" [attr.title]="statusTitle(row)">{{
                     statusLabel(row)
                   }}</ui-badge>
+                  @if (rowTestStatus(row); as tested) {
+                    <ui-chip
+                      class="test-chip"
+                      [mono]="true"
+                      [label]="rowTestTitle(row)"
+                      (clicked)="openTestsDrawer(row)"
+                    >
+                      <span
+                        class="test-dot"
+                        [class.test-dot--ok]="tested === 'ok'"
+                        [class.test-dot--error]="tested === 'error'"
+                        [class.test-dot--mixed]="tested === 'mixed'"
+                        [class.test-dot--untested]="tested === 'untested'"
+                        aria-hidden="true"
+                        >●</span
+                      >
+                      @if (tested === 'untested') {
+                        Test
+                      } @else if (tested === 'mixed') {
+                        {{ row.tests_ok }}/{{ row.tests_ok + row.tests_failed }}
+                      } @else if (row.tests_ok + row.tests_failed > 1) {
+                        {{ row.tests_ok + row.tests_failed }}
+                      }
+                    </ui-chip>
+                  }
                   @if (rowVariableCount(row) > 0 && scope() === 'all') {
                     <ui-badge tone="warning" [title]="variableTooltip"
                       >{{ rowVariableCount(row) }} variable</ui-badge
@@ -657,6 +682,67 @@
           >
             Remove offering
           </ui-button>
+
+          <div>
+            <ui-button size="sm" variant="ghost" (clicked)="toggleOfferingTest()">
+              {{ testPanelOpen() ? 'Hide test' : 'Test this offering' }}
+            </ui-button>
+            @if (testPanelOpen()) {
+              @if (testCredentials().length === 0) {
+                <p class="note">
+                  This provider has no credential yet. Add one on the Providers page, then run the
+                  test.
+                </p>
+              } @else {
+                <ui-field
+                  label="Credential"
+                  hint="The test sends one short, real completion with this key, so it costs the provider a small amount."
+                >
+                  <ui-select
+                    [id]="'offering-test-credential'"
+                    [value]="testCredentialId()"
+                    (valueChange)="setTestCredential($event)"
+                  >
+                    @for (credential of testCredentials(); track credential.id) {
+                      <option [value]="credential.id">{{ credential.label }}</option>
+                    }
+                  </ui-select>
+                </ui-field>
+                <ui-button
+                  size="sm"
+                  variant="primary"
+                  [disabled]="testCredentialId() === ''"
+                  [loading]="testingOffering()"
+                  (clicked)="runOfferingTest()"
+                >
+                  Run test
+                </ui-button>
+                <p class="note">
+                  Calls the provider directly. Routing, breaker state, and usage stats are not
+                  affected.
+                </p>
+              }
+              @if (testError()) {
+                <ui-banner tone="danger">{{ testError() }}</ui-banner>
+              }
+              @if (testResult(); as result) {
+                <p class="note" aria-live="polite">
+                  <ui-badge [tone]="result.status === 'ok' ? 'success' : 'danger'">{{
+                    result.status === 'ok' ? 'works' : 'failed'
+                  }}</ui-badge>
+                  @if (result.http_status !== null) {
+                    · HTTP {{ result.http_status }}
+                  }
+                  · {{ result.latency_ms }} ms · tested {{ formatAge(result.tested_at) }}
+                  @if (result.error !== null) {
+                    — {{ result.error }}
+                  }
+                </p>
+              } @else if (testCredentials().length > 0 && !testingOffering()) {
+                <p class="note">This credential has not been tested yet.</p>
+              }
+            }
+          </div>
         </section>
       }
 
@@ -1053,3 +1139,70 @@
   (openChange)="profilesOpen.set($event)"
   (changed)="onProfilesChanged()"
 />
+
+<ui-dialog
+  variant="drawer"
+  [open]="testsDrawerRow() !== null"
+  [title]="'Tests — ' + (testsDrawerRow()?.canonical_name ?? '')"
+  (closed)="closeTestsDrawer()"
+>
+  @if (drawerError()) {
+    <ui-banner tone="danger" actionLabel="Dismiss" (actioned)="drawerError.set(null)">
+      {{ drawerError() }}
+    </ui-banner>
+  }
+  @if (drawerTests(); as cells) {
+    @if (cells.length === 0) {
+      <p class="note">This model has no offering to test.</p>
+    } @else {
+      <ul class="test-list">
+        @for (cell of cells; track cell.offering_id + ':' + cell.credential_id) {
+          <li class="test-row">
+            <div class="test-row__head">
+              <span class="test-row__provider">{{ cell.provider_name }}</span>
+              <span class="test-row__model">{{ cell.upstream_model_id }}</span>
+            </div>
+            <div class="test-row__meta">
+              <span class="test-row__credential">{{
+                cell.credential_label ?? 'no credential'
+              }}</span>
+              @if (cell.status !== null) {
+                <ui-badge [tone]="cell.status === 'ok' ? 'success' : 'danger'">{{
+                  cell.status === 'ok' ? 'works' : 'failed'
+                }}</ui-badge>
+                @if (cell.http_status !== null) {
+                  <span class="test-row__detail">HTTP {{ cell.http_status }}</span>
+                }
+                @if (cell.latency_ms !== null) {
+                  <span class="test-row__detail">{{ cell.latency_ms }} ms</span>
+                }
+                @if (cell.tested_at !== null) {
+                  <span class="test-row__detail">{{ formatAge(cell.tested_at) }}</span>
+                }
+              } @else {
+                <span class="test-row__detail">not tested</span>
+              }
+              <ui-button
+                size="sm"
+                variant="ghost"
+                [disabled]="cell.credential_id === null || runningTest() !== null"
+                [loading]="isRunningTest(cell)"
+                (clicked)="runCellTest(cell)"
+              >
+                Run test
+              </ui-button>
+            </div>
+            @if (cell.error !== null) {
+              <p class="test-row__error">{{ cell.error }}</p>
+            }
+          </li>
+        }
+      </ul>
+    }
+  } @else if (!drawerError()) {
+    <p class="note">Loading…</p>
+  }
+  <div ui-dialog-actions>
+    <ui-button variant="ghost" (clicked)="closeTestsDrawer()">Close</ui-button>
+  </div>
+</ui-dialog>

@@ -184,8 +184,8 @@ pub async fn ping(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 mod tests {
     use super::*;
 
-    /// The 25 engine tables (SPLIT_PLAN.md §3.1), in `sqlite_master` order.
-    const ENGINE_TABLES: [&str; 26] = [
+    /// The 27 engine tables (SPLIT_PLAN.md §3.1), in `sqlite_master` order.
+    const ENGINE_TABLES: [&str; 27] = [
         "benchmark_sync_runs",
         "benchmarks",
         "breaker_trips",
@@ -198,6 +198,7 @@ mod tests {
         "model_registry",
         "models",
         "offering_capabilities",
+        "offering_tests",
         "offerings",
         "price_sync_runs",
         "prices",
@@ -339,7 +340,7 @@ mod tests {
         let expected: Vec<String> = ENGINE_TABLES.iter().map(|name| name.to_string()).collect();
         assert_eq!(
             tables, expected,
-            "the engine schema is the 26 engine tables"
+            "the engine schema is the 27 engine tables"
         );
         for gateway_table in GATEWAY_TABLES {
             assert!(
@@ -355,7 +356,7 @@ mod tests {
         );
         assert_eq!(
             versions.last(),
-            Some(&1006),
+            Some(&1007),
             "the engine range ends at the newest refinement: {versions:?}"
         );
         assert!(
