@@ -2149,11 +2149,16 @@ are not touched.
 **Decision (2026-12-23):** `POST /api/offerings/{id}/test` sends one
 non-streaming chat completion straight to the offering's upstream with a
 credential the admin picks, using the existing `UpstreamCall` (same header
-merge and default bearer as the data plane). The prompt is fixed, the output
-cap is 16 tokens, and the whole probe has a 20 s deadline. The outcome is
-recorded once per (offering, credential) pair in `offering_tests` (engine
-migration `1007`). A success requires a parseable OpenAI-compatible body with
-at least one choice and non-empty text; HTTP 200 alone is a failure.
+merge and default bearer as the data plane) and the same body builder, so the
+offering's `routing_json` fragment (D71) is merged exactly as production
+merges it. Without that, an offering pinned to one OpenRouter upstream
+provider would be tested through OpenRouter's default routing, and the verdict
+would describe a different call than the one real traffic makes. The prompt is
+fixed, the output cap is 16 tokens, and the whole probe has a 20 s deadline.
+The outcome is recorded once per (offering, credential) pair in
+`offering_tests` (engine migration `1007`). A success requires a parseable
+OpenAI-compatible body with at least one choice and non-empty text; HTTP 200
+alone is a failure.
 
 The Models page carries the verdict on each row without opening a dialog: green
 when every tested pair of the row passed, red when every one failed, an amber

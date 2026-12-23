@@ -606,11 +606,10 @@ pub struct OfferingTestInput {
     request_body = OfferingTestInput,
     responses(
         (status = 200, description = "test outcome (also recorded for the pair)", body = OfferingTestView),
-        (status = 400, description = "malformed body", body = ErrorBody),
+        (status = 400, description = "malformed body, or the credential belongs to another provider", body = ErrorBody),
         (status = 401, description = "not authenticated", body = ErrorBody),
         (status = 403, description = "forbidden or CSRF failure", body = ErrorBody),
-        (status = 404, description = "no such offering or credential", body = ErrorBody),
-        (status = 422, description = "the credential belongs to another provider", body = ErrorBody)
+        (status = 404, description = "no such offering or credential", body = ErrorBody)
     )
 )]
 pub async fn test_offering(
@@ -650,8 +649,6 @@ pub async fn test_offering(
             .map_err(|e| e.into_api_error(rid))?;
     Ok(Json(OfferingTestView {
         offering_id: row.offering_id,
-        model_id: row.model_id,
-        provider_id: row.provider_id,
         credential_id: row.credential_id,
         status: row.status,
         http_status: row.http_status,
@@ -659,43 +656,6 @@ pub async fn test_offering(
         error: row.error,
         tested_at: row.tested_at,
     }))
-}
-
-/// Lists every recorded offering-test result, newest first.
-#[utoipa::path(
-    get,
-    path = "/api/offering-tests",
-    tag = "catalog",
-    responses(
-        (status = 200, description = "recorded results, newest first", body = [OfferingTestView]),
-        (status = 401, description = "not authenticated", body = ErrorBody),
-        (status = 403, description = "not an admin", body = ErrorBody)
-    )
-)]
-pub async fn list_offering_tests(
-    State(state): State<AppState>,
-    RequireAdmin(_admin): RequireAdmin,
-    headers: HeaderMap,
-) -> Result<Json<Vec<OfferingTestView>>, ApiError> {
-    let rid = error::request_id(&headers);
-    let rows = catalog::list_offering_tests(&state.pool)
-        .await
-        .map_err(|e| e.into_api_error(rid))?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|row| OfferingTestView {
-                offering_id: row.offering_id,
-                model_id: row.model_id,
-                provider_id: row.provider_id,
-                credential_id: row.credential_id,
-                status: row.status,
-                http_status: row.http_status,
-                latency_ms: row.latency_ms,
-                error: row.error,
-                tested_at: row.tested_at,
-            })
-            .collect(),
-    ))
 }
 
 /// One model's test cells: every offering of it × every credential of that
@@ -2665,6 +2625,231 @@ mod tests {
         );
     }
 
+    /// Builds one provider with one credential, a model, and an offering, over
+    /// HTTP, against a local server standing in for the provider.
+    async fn offering_test_fixture(
+        router: &axum::Router,
+        cookie: &str,
+        csrf: &str,
+        name: &str,
+        base_url: &str,
+    ) -> (String, String, String) {
+        let provider = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                "/api/providers",
+                Some(json!({ "name": name, "base_url": base_url })),
+                Some(cookie),
+                Some(csrf),
+            ),
+        )
+        .await;
+        assert_eq!(provider.status, StatusCode::CREATED, "{}", provider.body);
+        let provider_id = provider.body["id"]
+            .as_str()
+            .expect("provider id")
+            .to_string();
+
+        let credential = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                &format!("/api/providers/{provider_id}/credentials"),
+                Some(json!({ "label": "primary", "secret": "sk-live-secret" })),
+                Some(cookie),
+                Some(csrf),
+            ),
+        )
+        .await;
+        assert_eq!(
+            credential.status,
+            StatusCode::CREATED,
+            "{}",
+            credential.body
+        );
+        let credential_id = credential.body["id"]
+            .as_str()
+            .expect("credential id")
+            .to_string();
+
+        let model = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                "/api/models",
+                Some(json!({ "canonical_name": format!("{name}/brain-1"), "family": "brain" })),
+                Some(cookie),
+                Some(csrf),
+            ),
+        )
+        .await;
+        let model_id = model.body["id"].as_str().expect("model id").to_string();
+        let offering_id = create_offering(
+            router,
+            cookie,
+            csrf,
+            &provider_id,
+            &model_id,
+            &format!("{name}/brain-1"),
+        )
+        .await;
+        (provider_id, credential_id, offering_id)
+    }
+
+    #[tokio::test]
+    async fn offering_test_failure_is_recorded_without_leaking_the_secret() {
+        let (addr, _) = test_support::spawn_static_server("401 Unauthorized", "{}").await;
+        let app = TestApp::new().await;
+        app.create_user("admin@example.com", Role::Admin, true)
+            .await;
+        let router = app.router();
+        let (cookie, csrf) = test_support::login(&router, "admin@example.com").await;
+        let (_provider_id, credential_id, offering_id) = offering_test_fixture(
+            &router,
+            &cookie,
+            &csrf,
+            "acme",
+            &format!("http://{addr}/v1"),
+        )
+        .await;
+
+        let tested = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                &format!("/api/offerings/{offering_id}/test"),
+                Some(json!({ "credential_id": credential_id })),
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        // A provider refusal is recorded, not an error of the gateway.
+        assert_eq!(tested.status, StatusCode::OK, "{}", tested.body);
+        assert_eq!(tested.body["status"], "error");
+        assert_eq!(tested.body["http_status"], 401);
+        assert!(!tested.body.to_string().contains("sk-live-secret"));
+
+        let stored: String = sqlx::query_scalar(
+            "SELECT status FROM offering_tests WHERE offering_id = ? AND credential_id = ?",
+        )
+        .bind(&offering_id)
+        .bind(&credential_id)
+        .fetch_one(&app.state.pool)
+        .await
+        .expect("recorded test");
+        assert_eq!(stored, "error", "the failure is the recorded state");
+    }
+
+    #[tokio::test]
+    async fn offering_test_rejects_a_credential_from_another_provider() {
+        let (addr, _) = test_support::spawn_static_server(
+            "200 OK",
+            r#"{"choices":[{"message":{"content":"OK"}}]}"#,
+        )
+        .await;
+        let app = TestApp::new().await;
+        app.create_user("admin@example.com", Role::Admin, true)
+            .await;
+        let router = app.router();
+        let (cookie, csrf) = test_support::login(&router, "admin@example.com").await;
+        // The offering belongs to `acme`; the credential to a second provider.
+        let (_acme, _acme_credential, offering_id) = offering_test_fixture(
+            &router,
+            &cookie,
+            &csrf,
+            "acme",
+            &format!("http://{addr}/v1"),
+        )
+        .await;
+        let (_other, other_credential, _) = offering_test_fixture(
+            &router,
+            &cookie,
+            &csrf,
+            "other",
+            &format!("http://{addr}/v1"),
+        )
+        .await;
+
+        let tested = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                &format!("/api/offerings/{offering_id}/test"),
+                Some(json!({ "credential_id": other_credential })),
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(tested.status, StatusCode::BAD_REQUEST, "{}", tested.body);
+        assert_eq!(tested.body["error"]["code"], "invalid_request");
+
+        let recorded: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM offering_tests")
+            .fetch_one(&app.state.pool)
+            .await
+            .expect("count");
+        assert_eq!(recorded, 0, "a rejected pair records nothing");
+    }
+
+    #[tokio::test]
+    async fn offering_test_sends_the_same_routing_fragment_as_production() {
+        let (addr, seen) = test_support::spawn_static_server(
+            "200 OK",
+            r#"{"choices":[{"message":{"content":"OK"}}]}"#,
+        )
+        .await;
+        let app = TestApp::new().await;
+        app.create_user("admin@example.com", Role::Admin, true)
+            .await;
+        let router = app.router();
+        let (cookie, csrf) = test_support::login(&router, "admin@example.com").await;
+        let (_provider, credential_id, offering_id) = offering_test_fixture(
+            &router,
+            &cookie,
+            &csrf,
+            "acme",
+            &format!("http://{addr}/v1"),
+        )
+        .await;
+        // D71: an OpenRouter sync pins the upstream provider per offering. The
+        // probe must ask the same route, or its verdict is about another call.
+        sqlx::query("UPDATE offerings SET routing_json = ? WHERE id = ?")
+            .bind(r#"{"provider":{"order":["azure"],"allow_fallbacks":false}}"#)
+            .bind(&offering_id)
+            .execute(&app.state.pool)
+            .await
+            .expect("set routing");
+
+        let tested = send(
+            router.clone(),
+            api_request(
+                Method::POST,
+                &format!("/api/offerings/{offering_id}/test"),
+                Some(json!({ "credential_id": credential_id })),
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(tested.status, StatusCode::OK, "{}", tested.body);
+        assert_eq!(tested.body["status"], "ok");
+
+        let captured = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(captured.len(), 1);
+        let body = captured[0]
+            .split("\r\n\r\n")
+            .nth(1)
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .expect("a JSON request body");
+        assert_eq!(
+            body["provider"],
+            json!({ "order": ["azure"], "allow_fallbacks": false }),
+            "the probe must send the offering's routing fragment"
+        );
+    }
+
     #[tokio::test]
     async fn offering_test_sends_one_completion_and_records_the_pair() {
         let (addr, seen) = test_support::spawn_static_server(
@@ -2771,21 +2956,6 @@ mod tests {
         );
         assert!(request.contains("\"model\":\"acme/brain-1\""), "{request}");
         assert!(request.contains("\"max_tokens\":16"), "{request}");
-
-        let listed = send(
-            router.clone(),
-            api_request(
-                Method::GET,
-                "/api/offering-tests",
-                None,
-                Some(&cookie),
-                None,
-            ),
-        )
-        .await;
-        assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
-        assert_eq!(listed.body.as_array().map(Vec::len), Some(1));
-        assert_eq!(listed.body[0]["status"], "ok");
 
         // The drawer read: model-level cells, including untested pairs.
         let cells = send(

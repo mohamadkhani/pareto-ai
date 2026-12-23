@@ -123,8 +123,8 @@ const SELECT_MODEL_COLUMNS: &str = "id, canonical_name, family, modalities_input
      modalities_output, context_length, max_output_tokens, capabilities_json, enabled, \
      created_at, updated_at";
 const SELECT_OFFERING_COLUMNS: &str = "id, provider_id, model_id, upstream_model_id, \
-     context_override, max_output_override, enabled, route, route_removed_at, headers_json, \
-     created_at, updated_at";
+     context_override, max_output_override, enabled, route, routing_json, route_removed_at, \
+     headers_json, created_at, updated_at";
 const SELECT_PRICE_COLUMNS: &str = "offering_id, input_per_m, output_per_m, cache_read_per_m, \
      cache_write_per_m, reasoning_per_m, request_fee, variable_price, currency, source, source_url, \
      fetched_at, updated_by, created_at, updated_at";
@@ -942,8 +942,6 @@ fn balance_stamp(
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct OfferingTestRow {
     pub offering_id: String,
-    pub model_id: String,
-    pub provider_id: String,
     pub credential_id: String,
     pub status: String,
     pub http_status: Option<i64>,
@@ -968,9 +966,6 @@ pub struct ModelTestCellRow {
     pub error: Option<String>,
     pub tested_at: Option<String>,
 }
-
-const SELECT_OFFERING_TEST_COLUMNS: &str = "t.offering_id, o.model_id, o.provider_id, \
-     t.credential_id, t.status, t.http_status, t.latency_ms, t.error, t.tested_at";
 
 /// Records the last probe outcome for one `(offering, credential)` pair and
 /// audits it as `offering.test`. Only the last result is kept: the operator
@@ -1028,41 +1023,15 @@ pub async fn record_offering_test(
     .await?;
     tx.commit().await?;
 
-    get_offering_test(pool, offering_id, credential_id)
-        .await?
-        .ok_or(CatalogError::NotFound("offering test"))
-}
-
-/// Every recorded result, newest first.
-pub async fn list_offering_tests(
-    pool: &sqlx::SqlitePool,
-) -> Result<Vec<OfferingTestRow>, CatalogError> {
-    let rows = sqlx::query_as::<_, OfferingTestRow>(&format!(
-        "SELECT {SELECT_OFFERING_TEST_COLUMNS} \
-         FROM offering_tests t JOIN offerings o ON o.id = t.offering_id \
-         ORDER BY t.tested_at DESC"
-    ))
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
-}
-
-/// One recorded result, or `None` before the pair was tested.
-pub async fn get_offering_test(
-    pool: &sqlx::SqlitePool,
-    offering_id: &str,
-    credential_id: &str,
-) -> Result<Option<OfferingTestRow>, CatalogError> {
-    let row = sqlx::query_as::<_, OfferingTestRow>(&format!(
-        "SELECT {SELECT_OFFERING_TEST_COLUMNS} \
-         FROM offering_tests t JOIN offerings o ON o.id = t.offering_id \
-         WHERE t.offering_id = ? AND t.credential_id = ?"
-    ))
-    .bind(offering_id)
-    .bind(credential_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
+    Ok(OfferingTestRow {
+        offering_id: offering_id.to_string(),
+        credential_id: credential_id.to_string(),
+        status: status.to_string(),
+        http_status: result.http_status,
+        latency_ms: result.latency_ms,
+        error: result.error.clone(),
+        tested_at: now,
+    })
 }
 
 /// One model's test cells: every offering of it × every credential of that

@@ -266,11 +266,6 @@ export class CatalogService {
     });
   }
 
-  /** Every recorded offering-test result, newest first. */
-  listOfferingTests(): Promise<OfferingTestResult[]> {
-    return requestJson<OfferingTestResult[]>('/api/offering-tests');
-  }
-
   /**
    * One model's test cells: every offering of it × every credential of that
    * offering's provider, including pairs never tested (`status` null).

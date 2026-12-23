@@ -141,8 +141,6 @@ impl From<&PriceRow> for PriceView {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct OfferingTestView {
     pub offering_id: String,
-    pub model_id: String,
-    pub provider_id: String,
     pub credential_id: String,
     /// `ok` or `error`.
     pub status: String,

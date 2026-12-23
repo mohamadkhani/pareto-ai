@@ -25,7 +25,7 @@ const TEST_PROMPT: &str = "Reply with the single word OK.";
 const TEST_MAX_TOKENS: i64 = 16;
 
 /// Whole-probe deadline, headers and body included.
-pub const TEST_TIMEOUT: Duration = Duration::from_secs(20);
+const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Hard cap on the body kept in memory; a chat answer is far smaller.
 const MAX_TEST_BODY: usize = 256 * 1024;
@@ -65,12 +65,20 @@ pub async fn test_offering(
         return Err(OfferingTestError::WrongProvider(credential.id));
     }
 
-    let body = json!({
-        "model": offering.upstream_model_id,
-        "messages": [{ "role": "user", "content": TEST_PROMPT }],
-        "stream": false,
-        "max_tokens": TEST_MAX_TOKENS,
-    });
+    // The same body builder as the data plane, so an offering pinned to one
+    // upstream provider (D71) is tested through that route, not the default.
+    let routing = offering
+        .routing_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+    let body = crate::upstream::build_body(
+        &serde_json::Map::new(),
+        &[json!({ "role": "user", "content": TEST_PROMPT })],
+        &offering.upstream_model_id,
+        false,
+        Some(TEST_MAX_TOKENS),
+        routing.as_ref(),
+    );
     let call = match UpstreamCall::build(
         secrets,
         &UpstreamTarget {

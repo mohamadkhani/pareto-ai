@@ -2229,13 +2229,30 @@ describe('Models', () => {
         },
       ]),
     );
-    fetchMock.respond(jsonResponse(200, []));
+    // The panel reuses the model's cells; an untested pair carries null status.
+    fetchMock.respond(
+      jsonResponse(200, [
+        {
+          offering_id: 'o1',
+          provider_id: 'p1',
+          provider_name: 'openrouter',
+          upstream_model_id: 'openai/gpt-5',
+          credential_id: 'c1',
+          credential_label: 'primary',
+          status: null,
+          http_status: null,
+          latency_ms: null,
+          error: null,
+          tested_at: null,
+        },
+      ]),
+    );
     buttonByText(detail, 'Test this offering').click();
     await fixture.whenStable();
     fixture.detectChanges();
 
     expect(fetchMock.requests.at(-2)?.url).toBe('/api/providers/p1/credentials');
-    expect(fetchMock.requests.at(-1)?.url).toBe('/api/offering-tests');
+    expect(fetchMock.requests.at(-1)?.url).toBe('/api/models/m1/tests');
     expect(detail.textContent).toContain('This credential has not been tested yet.');
 
     fetchMock.respond(

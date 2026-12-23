@@ -147,6 +147,9 @@ pub struct OfferingRow {
     pub enabled: i64,
     /// The OpenRouter upstream provider slug (`''` when unrouted, D71).
     pub route: String,
+    /// The routing fragment the data plane merges into every request body
+    /// (D71), so a probe can send the same call production would.
+    pub routing_json: Option<String>,
     /// Non-NULL when the sync no longer lists this route (D71); the row is
     /// kept so the admin can still see and manage what telemetry references.
     pub route_removed_at: Option<String>,
@@ -706,6 +709,7 @@ mod tests {
             max_output_override: None,
             enabled: 1,
             route: String::new(),
+            routing_json: None,
             route_removed_at: None,
             headers_json: Some(sealed_headers_json()),
             created_at: "2026-11-16T00:00:00.000Z".to_string(),

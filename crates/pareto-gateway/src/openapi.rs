@@ -90,7 +90,6 @@ use utoipa::OpenApi;
         crate::routes::catalog::get_offering_capabilities,
         crate::routes::catalog::set_offering_capabilities,
         crate::routes::catalog::test_offering,
-        crate::routes::catalog::list_offering_tests,
         crate::routes::catalog::model_test_rows,
         crate::routes::catalog::v1_models,
         crate::routes::chat::chat_completions,

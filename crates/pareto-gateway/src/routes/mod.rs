@@ -279,7 +279,6 @@ fn api_surface(state: AppState) -> Router<AppState> {
             "/offerings/{id}/test",
             axum::routing::post(catalog::test_offering),
         )
-        .route("/offering-tests", get(catalog::list_offering_tests))
         .route("/models/{id}/tests", get(catalog::model_test_rows))
         // OpenRouter sync.
         .route("/sync/openrouter", axum::routing::post(sync::trigger))

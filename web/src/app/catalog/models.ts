@@ -21,7 +21,6 @@ import type {
   ModelTestRow,
   OfferingInput,
   OfferingPatch,
-  OfferingTestResult,
   PriceInput,
   Provider,
   SyncRun,
@@ -304,7 +303,7 @@ export class Models {
   protected readonly testingOffering = signal(false);
   protected readonly testError = signal<string | null>(null);
   /** Last results, read when the panel opens; one row per credential. */
-  protected readonly offeringTests = signal<OfferingTestResult[]>([]);
+  protected readonly offeringTests = signal<ModelTestRow[]>([]);
 
   // --- Row test status and its drawer --------------------------------------
   /** The model whose per-provider test list is open; null when closed. */
@@ -1427,6 +1426,10 @@ export class Models {
     this.removeOfferingOpen.set(false);
     this.testPanelOpen.set(false);
     this.testError.set(null);
+    // The previous offering's provider may own different credentials; showing
+    // them against this one would offer a key the server rejects.
+    this.testCredentials.set([]);
+    this.testCredentialId.set('');
     this.overrideDraft.set(row.quality?.score.toString() ?? '');
     this.priceDraft.set(priceDraftOf(isProviderRow(row) ? row.price : null));
   }
@@ -1894,12 +1897,13 @@ export class Models {
     this.testPanelOpen.set(true);
     this.testError.set(null);
     try {
-      const [credentials, tests] = await Promise.all([
+      const [credentials, cells] = await Promise.all([
         this.catalog.listCredentials(row.provider_id),
-        this.catalog.listOfferingTests(),
+        this.catalog.modelTests(row.model_id),
       ]);
       this.testCredentials.set(credentials);
-      this.offeringTests.set(tests);
+      // The panel needs one offering's rows; the model read already has them.
+      this.offeringTests.set(cells.filter((cell) => cell.offering_id === row.offering_id));
       this.testCredentialId.set(credentials[0]?.id ?? '');
     } catch (err) {
       this.testError.set(describeError(err, 'Loading the test credentials failed.'));
@@ -1910,18 +1914,14 @@ export class Models {
     this.testCredentialId.set(value);
   }
 
-  /** The recorded result for the detail offering and the selected credential. */
-  protected testResult(): OfferingTestResult | null {
-    const row = this.detailRow();
+  /** The recorded result for the selected credential, once it has been tested. */
+  protected testResult(): ModelTestRow | null {
     const credentialId = this.testCredentialId();
-    if (row === null || !isProviderRow(row) || credentialId === '') {
+    if (credentialId === '') {
       return null;
     }
-    return (
-      this.offeringTests().find(
-        (test) => test.offering_id === row.offering_id && test.credential_id === credentialId,
-      ) ?? null
-    );
+    const cell = this.offeringTests().find((test) => test.credential_id === credentialId);
+    return cell?.status == null ? null : cell;
   }
 
   /**
@@ -1938,13 +1938,20 @@ export class Models {
     this.testError.set(null);
     try {
       const result = await this.catalog.testOffering(row.offering_id, credentialId);
-      this.offeringTests.update((tests) => [
-        result,
-        ...tests.filter(
-          (test) =>
-            test.offering_id !== result.offering_id || test.credential_id !== result.credential_id,
+      this.offeringTests.update((cells) =>
+        cells.map((cell) =>
+          cell.credential_id === credentialId
+            ? {
+                ...cell,
+                status: result.status,
+                http_status: result.http_status,
+                latency_ms: result.latency_ms,
+                error: result.error,
+                tested_at: result.tested_at,
+              }
+            : cell,
         ),
-      ]);
+      );
     } catch (err) {
       this.testError.set(describeError(err, 'The test could not be run.'));
     } finally {
