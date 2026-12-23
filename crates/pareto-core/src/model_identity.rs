@@ -8,11 +8,16 @@
 //!
 //! Two related rules live here, both derived from the spelling itself:
 //!
-//! * **Benchmark matching (D38)** — [`ModelIndex`] and [`normalize_model_key`]
-//!   are deliberately fuzzy because a published score is model-level. They
-//!   drop the path vendor, a leading hyphen vendor, tier markers (`-latest`,
-//!   `-preview`, `-thinking`, …) and date/build stamps (`-1017`, `-2025-08-07`),
-//!   so every dated snapshot of one name shares an identity.
+//! * **Benchmark matching (D38, amended by D85)** — [`ModelIndex`] and
+//!   [`normalize_model_key`] are deliberately fuzzy because a published score
+//!   is model-level. They drop the path vendor, a leading hyphen vendor, tier
+//!   markers (`-latest`, `-preview`, `-thinking`, …) and date/build stamps
+//!   (`-1017`, `-2025-08-07`), so every dated snapshot of one name shares a
+//!   *family* identity. A hint that itself names a build keeps it as a
+//!   *snapshot* identity, and [`ModelIndex::lookup`] answers with the snapshot
+//!   first: two published builds of one name (`-1017` and `-1214`) differ in
+//!   quality, so their scores stay apart. The family still attaches one score
+//!   to every provider of the same build.
 //! * **Catalog identity** — [`catalog_identity`] is strict. It drops the path
 //!   vendor and normalizes case/punctuation but keeps tier and date tokens,
 //!   because `deepseek-v4-flash` and `deepseek-v4-flash-0731` are separate
@@ -201,16 +206,7 @@ fn strip_variant_suffixes(mut key: String) -> String {
             key.truncate(head.len());
         }
         // A dashed date: `-2025-08-07`.
-        let parts: Vec<&str> = key.rsplitn(4, '-').collect();
-        if parts.len() == 4
-            && parts[0].len() == 2
-            && parts[1].len() == 2
-            && parts[2].len() == 4
-            && parts[2].starts_with('2')
-            && parts[..3]
-                .iter()
-                .all(|part| part.bytes().all(|byte| byte.is_ascii_digit()))
-        {
+        if dashed_date_tail(&key) {
             key.truncate(key.len() - 11);
         }
         if key.len() == before {
@@ -221,15 +217,17 @@ fn strip_variant_suffixes(mut key: String) -> String {
 }
 
 /// True when a stripped key still names something: it contains a digit, or a
-/// token that is not on the generic list.
+/// token that is not on the generic list. An entry may carry the offering tag
+/// (`base|free`); the tag is stripped before the check.
 fn is_distinctive(key: &str) -> bool {
-    if key.is_empty() {
+    let (base, _offering) = split_identity(key);
+    if base.is_empty() {
         return false;
     }
-    if key.bytes().any(|byte| byte.is_ascii_digit()) {
+    if base.bytes().any(|byte| byte.is_ascii_digit()) {
         return true;
     }
-    !key.split('-').all(|token| GENERIC_TOKENS.contains(&token))
+    !base.split('-').all(|token| GENERIC_TOKENS.contains(&token))
 }
 /// True when a normalized key names a model specifically enough to join
 /// catalog rows without a word list: it carries a digit (`gpt-4o`,
@@ -246,32 +244,125 @@ fn is_specific(key: &str) -> bool {
     key.split('-').filter(|token| !token.is_empty()).count() >= 2
 }
 
-/// The identities of a normalized key, most specific first: offering tag
-/// kept, tiers/dates/build stamps removed, and (for the hyphen vendor shape)
-/// a leading vendor token removed too. Two catalog entries sharing any one of
-/// these identities are the same model under different provider spellings.
+/// True when three trailing tokens name a dashed date (`-2025-08-07`).
+fn dashed_date_tail(key: &str) -> bool {
+    let parts: Vec<&str> = key.rsplitn(4, '-').collect();
+    parts.len() == 4
+        && parts[0].len() == 2
+        && parts[1].len() == 2
+        && parts[2].len() == 4
+        && parts[2].starts_with('2')
+        && parts[..3]
+            .iter()
+            .all(|part| part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// The build stamp a normalized key carries, reduced to its four-digit
+/// month-day form, or `None` when it has none. Trailing tier markers are
+/// skipped, so `deepseek-v4.1-flash-1017-thinking` keeps its stamp.
+///
+/// Sources spell one build two ways: the catalog and OpenRouter publish
+/// `deepseek-v4.1-flash-1214` while the Arena leaderboard publishes
+/// `DeepSeek-V4.1-Flash-20261214`. `MMDD` is what both stamps share, so it is
+/// the one form the snapshot keeps.
+fn build_stamp(normalized_key: &str) -> Option<String> {
+    let tokens: Vec<&str> = normalized_key.rsplit('-').collect();
+    let mut index = 0;
+    while tokens
+        .get(index)
+        .is_some_and(|token| TIER_SUFFIXES.contains(token))
+    {
+        index += 1;
+    }
+    let tail = *tokens.get(index)?;
+    if is_date_or_build(tail) {
+        return Some(tail[tail.len() - 4..].to_string());
+    }
+    let month = *tokens.get(index + 1)?;
+    let year = *tokens.get(index + 2)?;
+    (tail.len() == 2
+        && month.len() == 2
+        && year.len() == 4
+        && year.starts_with('2')
+        && [tail, month, year]
+            .iter()
+            .all(|part| part.bytes().all(|byte| byte.is_ascii_digit())))
+    .then(|| format!("{month}{tail}"))
+}
+
+/// The snapshot identities of a normalized key, or empty when it carries no
+/// build stamp. A provider publishes `-1017` and `-1214` as two builds with
+/// their own quality; the stamp that tells them apart is read from the tail,
+/// before [`strip_variant_suffixes`] discards it.
+///
+/// The offering tag is kept (`-free`/`-batch` are separate offerings, D60).
+/// Both the vendor-kept and the vendor-stripped stems are keys, because
+/// `normalize_model_key` collapses the path shape and the hyphen shape to one
+/// string: `deepseek/deepseek-v4.1-flash-1214` and
+/// `deepseek-deepseek-v4.1-flash-20261214` must meet on one of them.
+fn snapshot_keys(normalized_key: &str) -> Vec<String> {
+    let (base, offering) = split_offering(normalized_key);
+    let Some(stamp) = build_stamp(base) else {
+        return Vec::new();
+    };
+    let stripped = strip_variant_suffixes(base.to_string());
+    let stem = stripped.trim_end_matches('-');
+    let mut stems = vec![stem.to_string()];
+    if let Some((_vendor, remainder)) = split_leading_vendor(stem) {
+        stems.push(remainder);
+    }
+    let mut keys = Vec::new();
+    for stem in stems {
+        if stem.is_empty() {
+            continue;
+        }
+        let key = match offering {
+            Some(tag) => format!("{stem}-{stamp}|{tag}"),
+            None => format!("{stem}-{stamp}"),
+        };
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// The **family** identities of a normalized key, most specific first: tier
+/// markers, build stamps and (for the hyphen vendor shape) a leading vendor
+/// token removed, offering tag kept. Every build of one name shares them.
+///
+/// The build identity is separate ([`snapshot_keys`]): a hint that names one
+/// build answers with that build first, so `deepseek-v4-flash-1017` and
+/// `deepseek-v4-flash-1214` keep their own scores.
+///
 /// Empty when every candidate is generic.
 fn identity_keys(normalized_key: &str) -> Vec<String> {
     let (base, offering) = split_offering(normalized_key);
+    let mut identities = Vec::new();
     let mut candidates = vec![base.to_string()];
     if let Some((_vendor, remainder)) = split_leading_vendor(base) {
         candidates.push(remainder);
     }
-    let mut identities = Vec::new();
     for candidate in candidates {
-        let base = strip_variant_suffixes(candidate);
-        if !is_distinctive(&base) {
-            continue;
-        }
-        let identity = match offering {
-            Some(tag) => format!("{base}|{tag}"),
-            None => base,
-        };
-        if !identities.contains(&identity) {
-            identities.push(identity);
-        }
+        let stripped = strip_variant_suffixes(candidate);
+        push_identity(&mut identities, Some(stripped), offering);
     }
     identities
+}
+
+/// Adds one identity to `identities`, tagged with the offering when there is
+/// one. A key that does not name anything distinctive is dropped.
+fn push_identity(identities: &mut Vec<String>, key: Option<String>, offering: Option<&str>) {
+    let Some(base) = key.filter(|base| is_distinctive(base)) else {
+        return;
+    };
+    let identity = match offering {
+        Some(tag) => format!("{base}|{tag}"),
+        None => base,
+    };
+    if !identities.contains(&identity) {
+        identities.push(identity);
+    }
 }
 
 /// Splits an identity key into its base and offering tag.
@@ -309,6 +400,10 @@ pub fn catalog_identity(raw: &str) -> Option<String> {
 /// model that shares the hint's identity (one benchmark row per model, because
 /// the published score is model-level); `Ambiguous` means several *distinct*
 /// identities could be meant and nothing is written.
+///
+/// A hint that names one build (`deepseek-v4.1-flash-1017`) attaches only to
+/// the catalog rows of that build; the family — every dated snapshot of the
+/// name — answers only when no row carries the build. See [`ModelIndex::lookup`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Matching {
     Matched(Vec<String>),
@@ -319,14 +414,19 @@ pub enum Matching {
 /// A normalized index over `models.canonical_name` and
 /// `offerings.upstream_model_id`.
 ///
-/// `full` holds the normalized full id for an exact (precise) match. `identities`
-/// holds the merge key: suffix-stripped tail, offering tag kept, vendor prefix
-/// stripped (path or hyphen shape) and aliased. One identity maps to every
-/// catalog model that uses it, which is exactly the multi-model attachment
-/// rule.
+/// `full` holds the normalized full id for an exact (precise) match.
+/// `snapshots` holds the build identity ([`snapshot_keys`]); `unstamped` holds
+/// the family identities of the rows that carry **no** build stamp. Both map
+/// to every catalog model that uses them. `lookup` prefers a snapshot, so two
+/// builds of one name keep their own published scores; a dated hint also
+/// reaches the unstamped rows of its family, because such a row does not claim
+/// to be one build; and the family answers alone when no row carries the
+/// hint's build.
 #[derive(Debug, Default)]
 pub struct ModelIndex {
     full: HashMap<String, Vec<String>>,
+    snapshots: HashMap<String, Vec<String>>,
+    unstamped: HashMap<String, Vec<String>>,
     identities: HashMap<String, Vec<String>>,
 }
 
@@ -350,6 +450,18 @@ impl ModelIndex {
             if full != key {
                 push_unique(index.full.entry(full).or_default(), &model_id);
             }
+            let snapshots = snapshot_keys(&key);
+            // A row with no build stamp also answers a dated hint of its
+            // family: it does not claim to be one build, so the family score is
+            // the best statement about it.
+            if snapshots.is_empty() {
+                for identity in identity_keys(&key) {
+                    push_unique(index.unstamped.entry(identity).or_default(), &model_id);
+                }
+            }
+            for snapshot in snapshots {
+                push_unique(index.snapshots.entry(snapshot).or_default(), &model_id);
+            }
             for identity in identity_keys(&key) {
                 push_unique(index.identities.entry(identity).or_default(), &model_id);
             }
@@ -357,14 +469,19 @@ impl ModelIndex {
         index
     }
 
-    /// Every model id under any of the given identities, sorted. `None` when
-    /// none of them is indexed.
-    fn identity_match(&self, identities: &[String]) -> Option<Matching> {
+    /// Every model id under any of the given identity keys of `map`, sorted.
+    /// `None` when none of them is indexed.
+    fn group_match(
+        maps: &[&HashMap<String, Vec<String>>],
+        identities: &[String],
+    ) -> Option<Matching> {
         let mut ids: Vec<String> = Vec::new();
-        for identity in identities {
-            if let Some(found) = self.identities.get(identity) {
-                for id in found {
-                    push_unique(&mut ids, id);
+        for map in maps {
+            for identity in identities {
+                if let Some(found) = map.get(identity) {
+                    for id in found {
+                        push_unique(&mut ids, id);
+                    }
                 }
             }
         }
@@ -377,21 +494,33 @@ impl ModelIndex {
 
     /// Resolves one hint. Order:
     ///
-    /// 1. The exact full id (vendor included) united with the hint's
-    ///    identities. The exact id is what makes a generic tail matchable;
-    ///    the identity group is what attaches the row to every provider of the
-    ///    same model.
-    /// 2. A unique hyphen-boundary suffix match over stripped identities;
+    /// 1. The hint's snapshot identity (the build stamp kept), united with the
+    ///    unstamped rows of the same family: a row that carries no build does
+    ///    not claim to be one build, and dropping it would silently take its
+    ///    score away. Two *dated* builds of one name stay apart, which is the
+    ///    defect D85 fixes.
+    /// 2. The exact full id (vendor included) united with the hint's family
+    ///    identities. The exact id is what makes a generic tail matchable; the
+    ///    family is what attaches the row to every provider and every dated
+    ///    snapshot of the same model.
+    /// 3. A unique hyphen-boundary suffix match over family identities;
     ///    several distinct candidates stay [`Matching::Ambiguous`].
     pub fn lookup(&self, hint: &str) -> Matching {
         let key = normalize_model_key(hint);
         if key.is_empty() {
             return Matching::Unknown;
         }
-        let full = normalize_full_key(hint);
         let identities = identity_keys(&key);
+        let snapshots = snapshot_keys(&key);
+        if !snapshots.is_empty()
+            && let Some(found) = Self::group_match(&[&self.snapshots, &self.unstamped], &snapshots)
+        {
+            return found;
+        }
+        let full = normalize_full_key(hint);
         let mut ids = self.full.get(&full).cloned().unwrap_or_default();
-        if let Some(Matching::Matched(found)) = self.identity_match(&identities) {
+        if let Some(Matching::Matched(found)) = Self::group_match(&[&self.identities], &identities)
+        {
             for id in found {
                 push_unique(&mut ids, &id);
             }
@@ -421,8 +550,11 @@ impl ModelIndex {
         match candidates.as_slice() {
             [identity] => {
                 let identity = (*identity).clone();
-                self.identity_match(std::slice::from_ref(&identity))
-                    .unwrap_or(Matching::Unknown)
+                Self::group_match(
+                    &[&self.identities, &self.unstamped],
+                    std::slice::from_ref(&identity),
+                )
+                .unwrap_or(Matching::Unknown)
             }
             [] => Matching::Unknown,
             _ => Matching::Ambiguous,
@@ -615,6 +747,87 @@ impl CatalogIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_stamp_reads_as_month_and_day_in_every_published_shape() {
+        // The catalog and OpenRouter publish MMDD; Arena publishes YYYYMMDD.
+        assert_eq!(
+            build_stamp("deepseek-v4-1-flash-1214"),
+            Some("1214".to_string())
+        );
+        assert_eq!(
+            build_stamp("deepseek-v4-1-flash-20261214"),
+            Some("1214".to_string()),
+            "the same build, spelled with a year"
+        );
+        assert_eq!(
+            build_stamp("qwen3-coder-2025-08-07"),
+            Some("0807".to_string()),
+            "a dashed date keeps month and day"
+        );
+        assert_eq!(build_stamp("deepseek-v4-1-flash"), None);
+        // A one-to-three digit version part is not a date.
+        assert_eq!(build_stamp("deepseek-v4-70b"), None);
+    }
+
+    #[test]
+    fn one_build_spelled_two_ways_reaches_one_row() {
+        let index = ModelIndex::new(vec![
+            (
+                "deepseek/deepseek-v4.1-flash-1214".to_string(),
+                "catalog".to_string(),
+            ),
+            (
+                "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
+                "other".to_string(),
+            ),
+        ]);
+        // The catalog's `1214` and the leaderboard's `20261214` are one build.
+        assert_eq!(
+            index.lookup("DeepSeek-V4.1-Flash-20261214 (Max)"),
+            Matching::Matched(vec!["catalog".to_string()])
+        );
+        assert_eq!(
+            index.lookup("deepseek/deepseek-v4.1-flash-1214"),
+            Matching::Matched(vec!["catalog".to_string()])
+        );
+        assert_eq!(
+            index.lookup("DeepSeek-V4.1-Flash-20261017 (Max)"),
+            Matching::Matched(vec!["other".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_snapshot_identity_drops_the_year_but_keeps_the_build() {
+        let index = ModelIndex::new(vec![
+            (
+                "deepseek/deepseek-v4.1-flash-1214".to_string(),
+                "newer".to_string(),
+            ),
+            (
+                "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
+                "older".to_string(),
+            ),
+        ]);
+        // Both spellings of one build reach the same row.
+        assert_eq!(
+            index.lookup("DeepSeek-V4.1-Flash-20261214 (Max)"),
+            Matching::Matched(vec!["newer".to_string()])
+        );
+        assert_eq!(
+            index.lookup("deepseek/deepseek-v4.1-flash-1214"),
+            Matching::Matched(vec!["newer".to_string()])
+        );
+        assert_eq!(
+            index.lookup("DeepSeek-V4.1-Flash-20261017 (Max)"),
+            Matching::Matched(vec!["older".to_string()])
+        );
+        // No stamp: the family still answers with every build.
+        assert_eq!(
+            index.lookup("deepseek-v4.1-flash"),
+            Matching::Matched(vec!["newer".to_string(), "older".to_string()])
+        );
+    }
 
     #[test]
     fn catalog_identity_joins_provider_spellings_and_keeps_snapshots_apart() {
