@@ -562,10 +562,13 @@
                         [class.test-dot--ok]="tested === 'ok'"
                         [class.test-dot--error]="tested === 'error'"
                         [class.test-dot--mixed]="tested === 'mixed'"
+                        [class.test-dot--untested]="tested === 'untested'"
                         aria-hidden="true"
                         >●</span
                       >
-                      @if (tested === 'mixed') {
+                      @if (tested === 'untested') {
+                        Test
+                      } @else if (tested === 'mixed') {
                         {{ row.tests_ok }}/{{ row.tests_ok + row.tests_failed }}
                       } @else if (row.tests_ok + row.tests_failed > 1) {
                         {{ row.tests_ok + row.tests_failed }}

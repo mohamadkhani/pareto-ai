@@ -1963,21 +1963,27 @@ export class Models {
 
   /**
    * The row's test verdict: `ok` only when every recorded pair passed, `error`
-   * only when every one failed, `mixed` when they disagree, and `null` when no
-   * pair of the row was ever tested.
+   * only when every one failed, `mixed` when they disagree, and `untested`
+   * when no pair of the row was ever tested.
+   *
+   * Never null: the chip doubles as the button that runs a test, so hiding it
+   * on an untested row would leave no way to ever test one.
    */
-  protected rowTestStatus(row: OverviewRow): 'ok' | 'error' | 'mixed' | null {
+  protected rowTestStatus(row: OverviewRow): 'ok' | 'error' | 'mixed' | 'untested' {
     if (row.tests_ok > 0 && row.tests_failed > 0) {
       return 'mixed';
     }
     if (row.tests_ok > 0) {
       return 'ok';
     }
-    return row.tests_failed > 0 ? 'error' : null;
+    return row.tests_failed > 0 ? 'error' : 'untested';
   }
 
   /** Tooltip and accessible name for a row's test status. */
   protected rowTestTitle(row: OverviewRow): string {
+    if (this.rowTestStatus(row) === 'untested') {
+      return 'Not tested yet. Click to run a test.';
+    }
     const summary =
       row.tests_ok > 0 && row.tests_failed > 0
         ? `${row.tests_ok} passed, ${row.tests_failed} failed`

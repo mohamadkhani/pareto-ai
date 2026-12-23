@@ -508,16 +508,23 @@ describe('Models', () => {
     });
     const fixture = await create();
     const root = fixture.nativeElement as HTMLElement;
+    // Scoped to the providers cell: the status column also carries a chip.
     const chips = (): string[] =>
-      Array.from(root.querySelectorAll('ui-chip')).map((chip) => chip.textContent?.trim() ?? '');
+      Array.from(root.querySelectorAll('.provider-chips ui-chip')).map(
+        (chip) => chip.textContent?.trim() ?? '',
+      );
 
     expect(chips()).toEqual(['openrouter', 'deepinfra', 'together', '+2']);
 
-    root.querySelector<HTMLButtonElement>('ui-chip.provider-chip--more button')?.click();
+    root
+      .querySelector<HTMLButtonElement>('.provider-chips ui-chip.provider-chip--more button')
+      ?.click();
     fixture.detectChanges();
     expect(chips()).toEqual([...names, 'less']);
 
-    root.querySelector<HTMLButtonElement>('ui-chip.provider-chip--more button')?.click();
+    root
+      .querySelector<HTMLButtonElement>('.provider-chips ui-chip.provider-chip--more button')
+      ?.click();
     fixture.detectChanges();
     expect(chips()).toEqual(['openrouter', 'deepinfra', 'together', '+2']);
   });
@@ -2119,6 +2126,20 @@ describe('Models', () => {
 
     expect(fetchMock.requests.slice(before).some((call) => call.method === 'PATCH')).toBe(false);
     expect(root.textContent).toContain('1 selected model is disabled for all providers');
+  });
+
+  it('offers a test on a row that was never tested', async () => {
+    // The chip doubles as the button that starts a test, so an untested row
+    // must still show it; hiding it left no way to test anything at all.
+    queueReload(fetchMock, allOverview);
+    const fixture = await create();
+    const root = fixture.nativeElement as HTMLElement;
+
+    const chip = root.querySelector<HTMLElement>('.test-chip');
+    expect(chip).not.toBeNull();
+    expect(chip?.textContent).toContain('Test');
+    expect(chip?.querySelector('.test-dot--untested')).not.toBeNull();
+    expect(chip?.querySelector('button')?.getAttribute('title')).toContain('Not tested yet');
   });
 
   it('shows a row test icon and lists every provider in a drawer when clicked', async () => {
