@@ -651,7 +651,7 @@ fn average(values: impl Iterator<Item = f64>) -> Option<f64> {
         sum += value;
         count += 1;
     }
-    (count > 0).then(|| sum / count as f64)
+    (count > 0).then_some(sum / count as f64)
 }
 
 fn minimum(values: impl Iterator<Item = f64>) -> Option<f64> {

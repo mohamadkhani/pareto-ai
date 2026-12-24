@@ -36,8 +36,10 @@
 //! * Link-local (`169.254/16`, `fe80::/10`, including the `169.254.169.254`
 //!   and `fd00:ec2::254` metadata endpoints), unspecified, broadcast, and
 //!   multicast addresses are always rejected.
-//! * 15 s timeout, 1 MiB response cap, `User-Agent: pareto-ai/<version>`,
-//!   `Accept-Encoding: identity`.
+//! * Per-kind time and size budget (D87): `balance` and `health` answer small
+//!   documents under 15 s and a 1 MiB body cap; `catalog` is a whole model
+//!   list, so it gets 120 s and 64 MiB. Both send `User-Agent:
+//!   pareto-ai/<version>` and `Accept-Encoding: identity`.
 //! * Response bodies are never logged or persisted. Errors are layer-named
 //!   (`url`, `ssrf`, `resolve`, `connect`, `status`, `redirect`, `challenge`,
 //!   `body`) and never carry a header value or the credential secret.
@@ -74,16 +76,54 @@ use crate::events;
 use crate::expression::{self, Expression, ExpressionError};
 use crate::secrets::SecretBox;
 
-/// One fetch round trip, from connect to body.
+/// What one fetch may spend and receive, in upstream bytes (D87).
+///
+/// The budget is per kind because a catalog is a whole model list while a
+/// balance and a health check are small documents. The cap counts upstream
+/// bytes, and the sample endpoint returns the document whole: a body cut
+/// mid-array or mid-string is not JSON and the dialog that picks paths from it
+/// parses what it receives. The JSON response carrying that body is larger than
+/// the cap, because every quote and backslash is escaped again, so a sample
+/// response can approach twice the cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchLimits {
+    /// Wall-clock budget from connect to the last body byte.
+    pub timeout: Duration,
+    /// Largest upstream body accepted, in bytes.
+    pub max_bytes: usize,
+}
+
+impl FetchLimits {
+    /// Time and size budget of one connector kind.
+    pub fn for_kind(kind: ConnectorKind) -> Self {
+        match kind {
+            ConnectorKind::Catalog => Self {
+                timeout: CATALOG_TIMEOUT,
+                max_bytes: MAX_RESPONSE_BYTES,
+            },
+            ConnectorKind::Balance | ConnectorKind::Health => Self {
+                timeout: FETCH_TIMEOUT,
+                max_bytes: SMALL_RESPONSE_BYTES,
+            },
+        }
+    }
+}
+
+/// Budget of a balance or health fetch, from connect to body: those documents
+/// are a few KiB, so a slow answer is a failure worth retrying on the next tick.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Hard cap on a connector response body, in upstream bytes. The sample
-/// endpoint returns the whole document, because a body cut mid-array or
-/// mid-string is not JSON and the dialog that picks paths from it parses what
-/// it receives. The JSON response carrying that body is larger than this cap:
-/// every quote and backslash in the document is escaped again, so the sample
-/// response can approach twice this size.
-pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Body cap of a balance or health fetch (D87).
+pub const SMALL_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Budget of a catalog fetch (D87). A model list is a whole document that grows
+/// with the provider's catalogue: OpenRouter's measured 984 KB on 2026-12-24 and
+/// models.dev's 7.4 MB, so a 15 s total deadline would fail a multi-megabyte
+/// catalog on a slow link before the body arrived.
+pub const CATALOG_TIMEOUT: Duration = Duration::from_secs(120);
+/// Body cap of a catalog fetch (D87). Matches the other whole-document fetches
+/// in this crate ([`crate::catalog::registry`], [`crate::benchmark_sync`],
+/// [`crate::pricing::openrouter`]).
+pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// Balance refresh interval when the connector does not set one.
 pub const DEFAULT_REFRESH_SECONDS: u64 = 900;
 pub const MIN_REFRESH_SECONDS: u64 = 60;
@@ -932,8 +972,11 @@ pub enum FetchError {
     Resolve,
     #[error("connect: the provider could not be reached")]
     Connect,
-    #[error("timeout: the provider did not answer within 15 seconds")]
-    Timeout,
+    /// The fetch used its whole budget without finishing. Carries the budget so
+    /// the message reports the one that applied (D87: the catalog budget is
+    /// `CATALOG_TIMEOUT`, the others `FETCH_TIMEOUT`).
+    #[error("timeout: the provider did not answer within {} seconds", .0.as_secs())]
+    Timeout(Duration),
     #[error("status: the provider returned HTTP {0}")]
     Status(u16),
     /// A WAF browser check (513/517). Distinct from [`Self::Status`] so the
@@ -947,8 +990,10 @@ pub enum FetchError {
     Challenge { status: u16, title: Option<String> },
     #[error("redirect: the chain exceeds the {0}-hop cap or loops")]
     RedirectLimit(usize),
-    #[error("body: the response exceeds the 1 MiB cap")]
-    TooLarge,
+    /// The body passed the fetch's cap. The cap is per kind (D87), so the
+    /// message reports the one that applied.
+    #[error("body: the response exceeds the {} MiB cap", .0 / (1024 * 1024))]
+    TooLarge(usize),
     #[error("body: the response could not be read")]
     Body,
     #[error("header: {0}")]
@@ -2191,28 +2236,36 @@ static REDIRECT_JARS: OnceLock<Mutex<HashMap<String, Arc<reqwest::cookie::Jar>>>
 /// `jar_key` names the cached cookie jar when the connector opts in to
 /// redirects; `None` keeps no cookies. With `follow_redirects` off the first
 /// redirect is a `status` error, exactly as before. The upstream body is
-/// capped at [`MAX_RESPONSE_BYTES`]; it is returned to the caller but never
+/// capped at [`FetchLimits::max_bytes`] and the whole fetch is bounded by
+/// [`FetchLimits::timeout`]; the body is returned to the caller but never
 /// logged. Failure mode: [`FetchError`] naming the failing layer.
 pub async fn fetch_document(
     base_url: &str,
     config: &ConnectorConfig,
     credential_headers: &BTreeMap<String, String>,
     secret: Option<&str>,
-    timeout: Duration,
+    limits: FetchLimits,
     jar_key: Option<&str>,
 ) -> Result<FetchedDocument, FetchError> {
     let url = reqwest::Url::parse(&resolve_url(base_url, &config.url)?)
         .map_err(|_| FetchError::InvalidUrl("url is not a valid URL".to_string()))?;
     let headers = merged_headers(config, credential_headers, secret)?;
     if config.follow_redirects {
-        return fetch_following(&url, config, &headers, timeout, jar_key).await;
+        return fetch_following(&url, config, &headers, limits, jar_key).await;
     }
 
     let pinned = guard_url(url.as_str(), config.allow_private).await?;
-    let client = build_client(timeout, &url, pinned, None)?;
-    let response = send(&client, &reqwest::Method::GET, &url, &headers).await?;
+    let client = build_client(limits.timeout, &url, pinned, None)?;
+    let response = send(
+        &client,
+        &reqwest::Method::GET,
+        &url,
+        &headers,
+        limits.timeout,
+    )
+    .await?;
     let status = response.status();
-    read_document(response, status, &url).await
+    read_document(response, status, &url, limits).await
 }
 
 /// Collects the request headers once: credential headers, the connector's
@@ -2276,6 +2329,7 @@ async fn send(
     method: &reqwest::Method,
     url: &reqwest::Url,
     headers: &[(reqwest::header::HeaderName, reqwest::header::HeaderValue)],
+    timeout: Duration,
 ) -> Result<reqwest::Response, FetchError> {
     let mut request = client
         .request(method.clone(), url.as_str())
@@ -2285,7 +2339,7 @@ async fn send(
     }
     request.send().await.map_err(|error| {
         if error.is_timeout() {
-            FetchError::Timeout
+            FetchError::Timeout(timeout)
         } else if error.is_connect() {
             FetchError::Connect
         } else {
@@ -2298,9 +2352,10 @@ async fn read_document(
     mut response: reqwest::Response,
     status: reqwest::StatusCode,
     url: &reqwest::Url,
+    limits: FetchLimits,
 ) -> Result<FetchedDocument, FetchError> {
     if status.is_success() {
-        let body = read_capped(&mut response).await?;
+        let body = read_capped(&mut response, limits.max_bytes).await?;
         return Ok(FetchedDocument {
             url: url.to_string(),
             status: status.as_u16(),
@@ -2311,7 +2366,7 @@ async fn read_document(
     // the body is best-effort: a challenge still has to be reported when the
     // body is unreadable or oversized.
     if is_browser_challenge(status) {
-        let title = match read_capped(&mut response).await {
+        let title = match read_capped(&mut response, limits.max_bytes).await {
             Ok(body) => html_title(&String::from_utf8_lossy(&body)),
             Err(_) => None,
         };
@@ -2328,11 +2383,14 @@ fn is_browser_challenge(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 513 | 517)
 }
 
-async fn read_capped(response: &mut reqwest::Response) -> Result<Vec<u8>, FetchError> {
+async fn read_capped(
+    response: &mut reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, FetchError> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| FetchError::Body)? {
-        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-            return Err(FetchError::TooLarge);
+        if body.len() + chunk.len() > max_bytes {
+            return Err(FetchError::TooLarge(max_bytes));
         }
         body.extend_from_slice(&chunk);
     }
@@ -2372,7 +2430,7 @@ async fn fetch_following(
     start: &reqwest::Url,
     config: &ConnectorConfig,
     headers: &[(reqwest::header::HeaderName, reqwest::header::HeaderValue)],
-    timeout: Duration,
+    limits: FetchLimits,
     jar_key: Option<&str>,
 ) -> Result<FetchedDocument, FetchError> {
     let mut retried = false;
@@ -2381,7 +2439,7 @@ async fn fetch_following(
             Some(key) => cached_jar(key),
             None => (Arc::new(reqwest::cookie::Jar::default()), false),
         };
-        match follow_chain(start, config, headers, timeout, &jar).await {
+        match follow_chain(start, config, headers, limits, &jar).await {
             // A cached jar can hold a cookie the provider has already retired,
             // which shows up as a chain that never terminates. Dropping it and
             // retrying once means a stale jar costs a handshake, never a
@@ -2401,7 +2459,7 @@ async fn follow_chain(
     start: &reqwest::Url,
     config: &ConnectorConfig,
     headers: &[(reqwest::header::HeaderName, reqwest::header::HeaderValue)],
-    timeout: Duration,
+    limits: FetchLimits,
     jar: &Arc<reqwest::cookie::Jar>,
 ) -> Result<FetchedDocument, FetchError> {
     let mut url = start.clone();
@@ -2411,16 +2469,16 @@ async fn follow_chain(
         // Every hop is guarded: the pinned address belongs to this hop's host,
         // so the request cannot land on a blocked address after a redirect.
         let pinned = guard_url(url.as_str(), config.allow_private).await?;
-        let client = build_client(timeout, &url, pinned, Some(jar))?;
+        let client = build_client(limits.timeout, &url, pinned, Some(jar))?;
         let kept = if may_carry_credentials(start, &url) {
             headers
         } else {
             &[]
         };
-        let response = send(&client, &method, &url, kept).await?;
+        let response = send(&client, &method, &url, kept, limits.timeout).await?;
         let status = response.status();
         if !status.is_redirection() {
-            return read_document(response, status, &url).await;
+            return read_document(response, status, &url, limits).await;
         }
         if hops >= MAX_REDIRECT_HOPS {
             return Err(FetchError::RedirectLimit(MAX_REDIRECT_HOPS));
@@ -3036,7 +3094,7 @@ pub async fn sample(
         &config,
         headers,
         secret,
-        FETCH_TIMEOUT,
+        FetchLimits::for_kind(kind),
         jar.as_deref(),
     )
     .await
@@ -3092,7 +3150,7 @@ pub async fn test_connector(
         &config,
         headers,
         secret,
-        FETCH_TIMEOUT,
+        FetchLimits::for_kind(kind),
         jar.as_deref(),
     )
     .await
@@ -3217,7 +3275,7 @@ pub async fn refresh_prices(
         &config,
         headers,
         secret,
-        FETCH_TIMEOUT,
+        FetchLimits::for_kind(ConnectorKind::Catalog),
         jar.as_deref(),
     )
     .await
@@ -3452,7 +3510,7 @@ pub async fn refresh_balance(
         &config,
         &material.headers,
         Some(material.secret.as_str()),
-        FETCH_TIMEOUT,
+        FetchLimits::for_kind(ConnectorKind::Balance),
         jar.as_deref(),
     )
     .await;
@@ -3759,7 +3817,7 @@ pub async fn health_probe(
         &config,
         &material.headers,
         Some(material.secret.as_str()),
-        FETCH_TIMEOUT,
+        FetchLimits::for_kind(ConnectorKind::Health),
         jar.as_deref(),
     )
     .await;
@@ -4889,14 +4947,43 @@ mod tests {
         assert_eq!(classify_ip(mapped, false), Err(BlockReason::Private));
     }
 
+    /// A catalog document that used to fail the 1 MiB cap now arrives whole:
+    /// the cap counts upstream bytes, and a catalog grows with the provider's
+    /// model list (OpenRouter measured 984 KB on 2026-12-24, models.dev 7.4 MB).
+    #[tokio::test]
+    async fn a_catalog_larger_than_one_mib_is_fetched_whole() {
+        use crate::test_support::spawn_static_server;
+
+        let body = "x".repeat(SMALL_RESPONSE_BYTES + 4096);
+        let (addr, _) = spawn_static_server("200 OK", &body).await;
+        let config = redirect_config(format!("http://{addr}/models"), false);
+        let fetched = fetch_document(
+            &format!("http://{addr}"),
+            &config,
+            &BTreeMap::new(),
+            None,
+            FetchLimits::for_kind(ConnectorKind::Catalog),
+            None,
+        )
+        .await
+        .expect("a catalog over the small-document cap is accepted");
+        assert_eq!(fetched.body.len(), body.len());
+        assert!(
+            fetched.body.len() > SMALL_RESPONSE_BYTES,
+            "the document is larger than the balance and health cap"
+        );
+    }
+
     /// The sample endpoint returns whatever `fetch_document` hands back, so
-    /// the fetch cap is the only bound on a large document. Exactly too large
-    /// is accepted; one byte over is refused instead of being cut.
+    /// the fetch cap is the only bound on a large document. Exactly at the cap
+    /// is accepted; one byte over is refused instead of being cut, and the
+    /// error names the cap that applied (D87).
     #[tokio::test]
     async fn a_response_at_the_cap_is_accepted_and_one_byte_over_is_refused() {
         use crate::test_support::spawn_static_server;
 
-        let at_cap = "x".repeat(MAX_RESPONSE_BYTES);
+        let limits = test_limits(Duration::from_secs(10));
+        let at_cap = "x".repeat(limits.max_bytes);
         let (addr, _) = spawn_static_server("200 OK", &at_cap).await;
         let config = redirect_config(format!("http://{addr}/models"), false);
         let fetched = fetch_document(
@@ -4904,14 +4991,14 @@ mod tests {
             &config,
             &BTreeMap::new(),
             None,
-            Duration::from_secs(5),
+            limits,
             None,
         )
         .await
         .expect("a body of exactly the cap is accepted");
-        assert_eq!(fetched.body.len(), MAX_RESPONSE_BYTES);
+        assert_eq!(fetched.body.len(), limits.max_bytes);
 
-        let over_cap = "x".repeat(MAX_RESPONSE_BYTES + 1);
+        let over_cap = "x".repeat(limits.max_bytes + 1);
         let (addr, _) = spawn_static_server("200 OK", &over_cap).await;
         let config = redirect_config(format!("http://{addr}/models"), false);
         let error = fetch_document(
@@ -4919,12 +5006,34 @@ mod tests {
             &config,
             &BTreeMap::new(),
             None,
-            Duration::from_secs(5),
+            limits,
             None,
         )
         .await
         .expect_err("a body over the cap is refused");
-        assert_eq!(error, FetchError::TooLarge);
+        assert_eq!(error, FetchError::TooLarge(limits.max_bytes));
+        assert!(
+            error.to_string().contains("1 MiB cap"),
+            "the message names the cap that applied: {error}"
+        );
+    }
+
+    /// The budget is per kind: a catalog gets room for a whole model list, the
+    /// two small-document kinds keep the tight cap (D87).
+    #[test]
+    fn fetch_limits_differ_by_connector_kind() {
+        let catalog = FetchLimits::for_kind(ConnectorKind::Catalog);
+        assert_eq!(catalog.max_bytes, 64 * 1024 * 1024);
+        assert_eq!(catalog.timeout, Duration::from_secs(120));
+        for kind in [ConnectorKind::Balance, ConnectorKind::Health] {
+            let limits = FetchLimits::for_kind(kind);
+            assert_eq!(limits.max_bytes, SMALL_RESPONSE_BYTES);
+            assert_eq!(limits.timeout, FETCH_TIMEOUT);
+        }
+        assert!(
+            FetchLimits::for_kind(ConnectorKind::Catalog).max_bytes
+                > FetchLimits::for_kind(ConnectorKind::Balance).max_bytes
+        );
     }
 
     #[test]
@@ -5467,6 +5576,15 @@ mod tests {
         }
     }
 
+    /// The small-document budget with a shorter deadline, so a test that
+    /// exercises a timeout does not wait the real 15 seconds.
+    fn test_limits(timeout: Duration) -> FetchLimits {
+        FetchLimits {
+            timeout,
+            ..FetchLimits::for_kind(ConnectorKind::Balance)
+        }
+    }
+
     fn redirect_to(location: &str) -> ScriptedResponse {
         ScriptedResponse::new("307 Temporary Redirect", "").header("location", location.to_string())
     }
@@ -5486,7 +5604,7 @@ mod tests {
             &config,
             &BTreeMap::new(),
             None,
-            Duration::from_secs(5),
+            test_limits(Duration::from_secs(5)),
             None,
         )
         .await
@@ -5514,7 +5632,7 @@ mod tests {
             &config,
             &BTreeMap::new(),
             None,
-            Duration::from_secs(5),
+            test_limits(Duration::from_secs(5)),
             None,
         )
         .await
@@ -5550,7 +5668,7 @@ mod tests {
             &config,
             &BTreeMap::new(),
             None,
-            Duration::from_secs(5),
+            test_limits(Duration::from_secs(5)),
             None,
         )
         .await
@@ -5577,7 +5695,7 @@ mod tests {
             &config,
             &BTreeMap::new(),
             None,
-            Duration::from_secs(5),
+            test_limits(Duration::from_secs(5)),
             None,
         )
         .await
@@ -5610,7 +5728,7 @@ mod tests {
             &config,
             &BTreeMap::new(),
             None,
-            Duration::from_secs(5),
+            test_limits(Duration::from_secs(5)),
             Some(&key),
         )
         .await
@@ -5654,7 +5772,7 @@ mod tests {
             &config,
             &BTreeMap::new(),
             None,
-            Duration::from_secs(5),
+            test_limits(Duration::from_secs(5)),
             None,
         )
         .await
@@ -5691,7 +5809,7 @@ mod tests {
             &config,
             &BTreeMap::new(),
             None,
-            Duration::from_secs(5),
+            test_limits(Duration::from_secs(5)),
             Some(&key),
         )
         .await

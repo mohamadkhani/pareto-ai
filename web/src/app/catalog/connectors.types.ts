@@ -152,7 +152,7 @@ export interface ConnectorDraft {
   credential_id?: string;
 }
 
-/** `POST .../connectors/{kind}/sample`: the raw document, capped at 1 MiB. */
+/** `POST .../connectors/{kind}/sample`: the whole document (D83, D87). */
 export interface SampleView {
   kind: ConnectorKind;
   url: string;

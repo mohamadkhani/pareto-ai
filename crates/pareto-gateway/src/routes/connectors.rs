@@ -132,8 +132,8 @@ pub async fn put(
     Ok(Json(view))
 }
 
-/// Fetches the document and returns the raw JSON body, capped at 1 MiB so it
-/// always parses as JSON.
+/// Fetches the document and returns the whole raw JSON body, bounded by the
+/// kind's fetch budget (D83, D87) so it always parses as JSON.
 #[utoipa::path(
     post,
     path = "/api/providers/{id}/connectors/{kind}/sample",
@@ -717,6 +717,62 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(body).expect("the whole document is JSON");
         assert_eq!(parsed["data"].as_array().expect("entries").len(), 400);
+    }
+
+    /// The 1 MiB cap used to be the whole fetch limit, so a catalog grown past
+    /// it failed the sample with `body: the response exceeds the 1 MiB cap` even
+    /// though the price preview read it. A catalog now has its own budget (D87);
+    /// this one is over 1 MiB and still comes back whole. The shared `send`
+    /// helper buffers at most 1 MiB, so the response is read as a stream.
+    #[tokio::test]
+    async fn sample_returns_a_catalog_larger_than_one_mib_whole() {
+        let entries: Vec<serde_json::Value> = (0..1_400)
+            .map(|index| {
+                json!({
+                    "id": format!("vendor/model-{index}"),
+                    "display_name": format!("Model {index}"),
+                    "description": "a long model description repeated to grow the document ".repeat(12),
+                    "pricing": { "prompt": "0.000001", "completion": "0.000002" },
+                    "context_length": 128_000
+                })
+            })
+            .collect();
+        let document = json!({ "data": entries }).to_string();
+        assert!(document.len() > 1024 * 1024, "{}", document.len());
+
+        let (addr, _) = spawn_static_server("200 OK", &document).await;
+        let base = format!("http://{addr}/v1");
+        let s = seeded(&base).await;
+
+        let (status, _, body) = test_support::send_streaming(
+            s.router.clone(),
+            api_request(
+                Method::POST,
+                &format!("/api/providers/{}/connectors/catalog/sample", s.provider_id),
+                Some(json!({
+                    "config": {
+                        "url": "/models",
+                        "allow_private": true,
+                        "catalog": { "entries": "$.data", "model_id": "$.id" }
+                    }
+                })),
+                Some(&s.cookie),
+                Some(&s.csrf),
+            ),
+        )
+        .await;
+        let text = test_support::body_text(body).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let view: serde_json::Value = serde_json::from_str(&text).expect("the sample view is JSON");
+        let sample = view["body"].as_str().expect("body");
+        assert_eq!(sample.len(), document.len());
+        assert!(
+            sample.len() > 1024 * 1024,
+            "the document is larger than the old 1 MiB cap"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(sample).expect("the whole document is JSON");
+        assert_eq!(parsed["data"].as_array().expect("entries").len(), 1_400);
     }
 
     #[tokio::test]
