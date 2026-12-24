@@ -448,8 +448,10 @@ export class CatalogService {
   }
 
   /**
-   * Fetches the raw document for the draft config (capped at 1 MiB). The body
-   * is JSON text; parsing happens in the dialog. Writes nothing.
+   * Fetches the raw document for the draft config. The backend returns it
+   * whole, bounded by the per-kind fetch budget (D87: 64 MiB for a catalog,
+   * 1 MiB for balance and health). The body is JSON text; parsing happens in
+   * the dialog. Writes nothing.
    */
   sampleConnector(
     providerId: string,

@@ -2081,7 +2081,7 @@ first until the operator renames or removes it.
 
 ### D83. The sample endpoint returns the whole document, not a byte-truncated one
 
-**Decision (2026-12-16):** `POST /api/providers/{id}/connectors/{kind}/sample` returns the fetched body in full. The only bound is the existing 1 MiB fetch limit (`MAX_RESPONSE_BYTES`), which counts upstream bytes. The 200 KiB `SAMPLE_LIMIT_BYTES`, `truncate_sample`, and the `truncated` field of `SampleView` are removed. An upstream document over 1 MiB still fails the fetch with `body: the response exceeds the 1 MiB cap` and no sample is shown.
+**Decision (2026-12-16):** `POST /api/providers/{id}/connectors/{kind}/sample` returns the fetched body in full. The only bound was the existing fetch limit (`MAX_RESPONSE_BYTES`), which counts upstream bytes. The 200 KiB `SAMPLE_LIMIT_BYTES`, `truncate_sample`, and the `truncated` field of `SampleView` are removed. An upstream document over the cap still fails the fetch and no sample is shown. **Amended by D87:** the cap is no longer one flat 1 MiB; it follows the connector kind.
 
 **Why:** a cut at a fixed byte offset lands mid-string or mid-array, so the response is not a JSON document and the dialog's tree cannot parse it; the operator sees "The response is not valid JSON" for a catalog the fetcher and the price preview both read without trouble. Catalog documents grow with the number of models, so the failure arrives at a plausible size: several hundred entries. The 200 KiB cap only existed to keep a large payload out of the browser, and the fetch cap already does that.
 
@@ -2185,6 +2185,14 @@ not providers, so "2/3" means two of three tested pairs passed. A test run
 inside the dialog panel does not change a row icon until the next overview read
 (page load, filter change, or drawer close); that is accepted in exchange for
 never polling.
+
+### D87. A connector fetch budget follows the kind; a catalog gets room for a model list
+
+**Decision (2026-12-24):** `FetchLimits::for_kind` gives each connector kind its own time and size budget, and `fetch_document` takes it instead of a bare timeout. A `catalog` fetch gets 120 s and a 64 MiB body cap (`CATALOG_TIMEOUT`, `MAX_RESPONSE_BYTES`); `balance` and `health` keep 15 s and a 1 MiB cap (`FETCH_TIMEOUT`, `SMALL_RESPONSE_BYTES`). `FetchError::Timeout` and `FetchError::TooLarge` carry the budget that applied, so the message reports the real number instead of a hard-coded 15 s / 1 MiB.
+
+**Why:** one flat 1 MiB cap made the sample fail with `body: the response exceeds the 1 MiB cap` for a catalog the price refresh read fine. A model list is a whole document that grows with the provider's catalogue: OpenRouter measured 984,863 bytes and models.dev 7,457,015 bytes on 2026-12-24, so OpenRouter sat at 94% of the cap and any catalog past it broke both the sample and the background refresh. Every other whole-document fetch in this crate (`catalog::registry`, `benchmark_sync`, `pricing::openrouter`) already allows 64 MiB; the connector cap was the outlier. Raising the cap alone was not enough: the 15 s budget is a total deadline from connect to the last body byte, so a multi-megabyte catalog on a ~350 KB/s link (~20 s for 7 MB) would fail on time instead. The two small-document kinds keep the tight budget because a balance or health payload is a few KiB and a slow answer there is worth retrying on the next tick.
+
+**Consequence:** a fetch can now hold up to 64 MiB of body plus the lossy-decoded `String`, and the sample endpoint escapes it into a JSON response that can approach twice that, so the browser may receive and parse well over 100 MiB for a catalog at the cap. The dialog's tree expands the first six levels by default, which for OpenRouter's payload is 48,214 rows and for a 7 MB models.dev-shaped document would be hundreds of thousands; expansion depth is the lever if a real catalog makes the dialog slow, and that is a separate change. A hung catalog request now occupies its worker for up to 120 s instead of 15 s; the sweeps are sequential per provider, so a stuck provider delays the providers after it, not the gateway. Nothing in the composed request changes; a non-JavaScript consumer that matched on the exact `1 MiB` / `15 seconds` error text has to read the new per-kind number.
 
 ## Open questions
 
