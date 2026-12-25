@@ -167,7 +167,16 @@ const TABS: TabItem[] = [
   { id: 'reported', label: 'Reported cost' },
 ];
 
-const RESERVED_HEADERS = ['host', 'content-length', 'transfer-encoding', 'connection', 'upgrade'];
+// Mirrors the server's reserved set plus authorization (which belongs on the
+// credential, where the value is sealed rather than stored in plain text).
+const RESERVED_HEADERS = [
+  'host',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+  'upgrade',
+  'authorization',
+];
 
 /** Lines split into trimmed, non-empty entries (a path per line). */
 function linesOf(text: string): string[] {
@@ -202,10 +211,6 @@ function reportedCostFromForm(form: ReportedCostForm): ReportedCostConfig {
     paths: linesOf(form.paths),
     strip_paths: linesOf(form.strip_paths),
   };
-}
-
-function isReportedCostTab(tab: string): boolean {
-  return tab === 'reported';
 }
 
 function isValidHeaderName(name: string): boolean {
@@ -407,6 +412,9 @@ export class Connectors implements OnInit {
         issues[`header-name-${index}`] = row.value === '' ? null : 'A header name is required.';
       } else if (!isValidHeaderName(name)) {
         issues[`header-name-${index}`] = 'A header name is an HTTP token, e.g. x-api-version.';
+      } else if (name === 'authorization') {
+        issues[`header-name-${index}`] =
+          'authorization belongs on the credential, where the value is sealed; this field is stored as plain configuration.';
       } else if (RESERVED_HEADERS.includes(name)) {
         issues[`header-name-${index}`] = `${name} is set by the gateway and cannot be overridden.`;
       } else {

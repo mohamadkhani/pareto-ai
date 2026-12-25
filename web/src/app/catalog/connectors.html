@@ -653,16 +653,17 @@
         />
         @for (row of reported.request_headers; track $index; let i = $index) {
           @if (reportedIssues()['header-name-' + i]; as issue) {
-            <span class="field-error">{{ issue }}</span>
+            <p class="field-error" role="alert">Header {{ i + 1 }} name: {{ issue }}</p>
           }
           @if (reportedIssues()['header-value-' + i]; as issue) {
-            <span class="field-error">{{ issue }}</span>
+            <p class="field-error" role="alert">Header {{ i + 1 }} value: {{ issue }}</p>
           }
         }
 
         <ui-field
           label="Cost paths (one per line, in order)"
           hint='Numeric expressions evaluated against the buffered body or each SSE data payload; the first non-negative value found wins and a later payload replaces an earlier one. String amounts such as "0.012345" are accepted.'
+          [error]="reportedIssues()['paths'] ?? ''"
         >
           <ui-textarea
             [id]="'reported-cost-paths'"
@@ -672,13 +673,11 @@
             (valueChange)="setReportedPath('paths', $event)"
           />
         </ui-field>
-        @if (reportedIssues()['paths']; as issue) {
-          <span class="field-error">{{ issue }}</span>
-        }
 
         <ui-field
           label="Strip frame paths (one per line)"
           hint="Lone paths marking streaming frames the gateway consumes but does not forward to the client, such as a provider receipt frame. A frame whose payload has a non-null value at any path is withheld."
+          [error]="reportedIssues()['strip_paths'] ?? ''"
         >
           <ui-textarea
             [id]="'reported-cost-strip-paths'"
@@ -688,9 +687,6 @@
             (valueChange)="setReportedPath('strip_paths', $event)"
           />
         </ui-field>
-        @if (reportedIssues()['strip_paths']; as issue) {
-          <span class="field-error">{{ issue }}</span>
-        }
 
         @if (reportedConfigured()) {
           <p class="note">Saving with every field empty removes the mapping.</p>

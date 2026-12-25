@@ -79,6 +79,23 @@ pub async fn test_offering(
         Some(TEST_MAX_TOKENS),
         routing.as_ref(),
     );
+    // The provider's reported-cost request headers ride along, so the probe
+    // sends the same headers as real traffic (D88).
+    let compiled =
+        crate::reported_cost::parse(provider.reported_cost_json.as_deref()).and_then(|config| {
+            match crate::reported_cost::CompiledReportedCost::compile(&config) {
+                Ok(compiled) => compiled,
+                Err(error) => {
+                    tracing::warn!(
+                        provider_id = %provider.id,
+                        error = %error,
+                        "ignoring invalid reported_cost configuration"
+                    );
+                    None
+                }
+            }
+        });
+    let provider_headers = compiled.as_ref().map(|compiled| &compiled.request_headers);
     let call = match UpstreamCall::build(
         secrets,
         &UpstreamTarget {
@@ -88,7 +105,7 @@ pub async fn test_offering(
             credential_headers_json: credential.headers_json.as_deref(),
             offering_id: &offering.id,
             offering_headers_json: offering.headers_json.as_deref(),
-            provider_headers: None,
+            provider_headers,
         },
         body,
     ) {

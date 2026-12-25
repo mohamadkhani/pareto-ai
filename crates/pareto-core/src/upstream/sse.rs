@@ -85,13 +85,12 @@ pub fn usage_from_json(
             .flatten()
     });
     let Some(usage) = value.get("usage") else {
-        return configured_cost.map(|reported_cost_usd| Usage {
-            reported_cost_usd: Some(reported_cost_usd),
-            ..Usage::default()
-        });
+        return cost_only(configured_cost);
     };
     if !usage.is_object() {
-        return None;
+        // A null (or otherwise unusable) usage object is missing usage; a
+        // configured path may still find the amount in this payload.
+        return cost_only(configured_cost);
     }
     let int = |key: &str| non_negative_int(usage, key);
     let details_int = |section: &str, keys: &[&str]| {
@@ -113,6 +112,15 @@ pub fn usage_from_json(
         reported_cost_usd: configured_cost.or_else(|| {
             non_negative_amount(usage, "cost").or_else(|| non_negative_amount(usage, "cost_usd"))
         }),
+    })
+}
+
+/// A cost-only [`Usage`] for a payload without a `usage` object (D88): the
+/// token counts stay `None`, and only the configured amount is recorded.
+fn cost_only(configured_cost: Option<f64>) -> Option<Usage> {
+    configured_cost.map(|reported_cost_usd| Usage {
+        reported_cost_usd: Some(reported_cost_usd),
+        ..Usage::default()
     })
 }
 
@@ -166,22 +174,26 @@ pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// parsed once, not twice.
 #[derive(Debug, Default)]
 pub struct SseInspector {
-    /// The current, incomplete line: its short `data:` prefix, then the
-    /// payload once it has become long enough to hold back.
+    /// The current, incomplete line.
     head: Vec<u8>,
-    /// The payload of the current line once held back; together with `head`
-    /// it is the whole line so far.
-    held: Vec<u8>,
+    /// The incomplete line of the pass-through scan (no-mapping chunks): it
+    /// carries a `data:` line split across chunks to the next chunk so usage
+    /// is parsed once. Separate from `head` so the forwarded tail of a chunk
+    /// never stays buffered.
+    scan_partial: Vec<u8>,
     /// Whether the first line of the current event has been decided (a later
     /// line may not open a withheld event).
     event_seen: bool,
-    /// An oversized withheld line is being skipped up to its newline.
-    skipping_line: bool,
     /// The current event is withheld; its separator is dropped too.
     event_withheld: bool,
     mapping: Option<CompiledReportedCost>,
-    /// Last `usage` seen in a `data:` payload (the final chunk's wins).
+    /// Last `usage` seen in a `data:` payload (a later usage payload's
+    /// counts win). A configured cost (D88) is kept separately so a later
+    /// usage payload that does not carry a configured amount cannot wipe it.
     pub usage: Option<Usage>,
+    /// The amount found by the configured cost paths, and whether a later
+    /// usage payload may still replace it with a built-in `usage.cost`.
+    configured_cost: Option<f64>,
     /// `[DONE]` was received: the stream ended cleanly.
     pub saw_done: bool,
     /// A `data:` payload was not JSON, or carried a non-null `error`.
@@ -198,10 +210,6 @@ pub struct SseInspector {
     /// never scaffolding, never bytes.
     pub output_chars: usize,
 }
-
-/// The `data:` prefix with its optional single space; a line is held back
-/// only once it reaches this far and the payload cannot parse yet.
-const DATA_PREFIX: &[u8] = b"data: ";
 
 /// What the inspector decided for one line.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -229,74 +237,101 @@ impl SseInspector {
         }
     }
 
+    /// True when the provider mapping has strip paths, so a frame must be
+    /// parsed before the gateway knows whether the client may receive it.
+    fn may_withhold(&self) -> bool {
+        self.mapping
+            .as_ref()
+            .is_some_and(|mapping| mapping.strip.is_some())
+    }
+
     /// Feeds the next upstream chunk and returns the bytes to forward to the
-    /// client. Complete lines are forwarded as soon as they are decided. A
-    /// `data:` line that starts with `{` is held back only while its payload
-    /// is both incomplete and could still turn out to be a frame to withhold
-    /// (a JSON value is never a strict prefix of another, so the parse itself
-    /// says whether more is coming). This holding happens only for a provider
-    /// with strip paths; a line larger than [`MAX_LINE_BYTES`] overflows the
-    /// stream. Nothing is forwarded once [`Self::overflowed`] is set.
+    /// client. A chunk is forwarded unchanged unless a withheld frame starts
+    /// in it, so a provider without strip paths pays only the line scan. A
+    /// line split across chunks is completed before it is decided; a line
+    /// longer than [`MAX_LINE_BYTES`] overflows the stream. Nothing is
+    /// forwarded once [`Self::overflowed`] is set.
     pub fn forward(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let partial = !self.head.is_empty() || self.event_withheld;
+        if !partial && !self.may_withhold() && !self.overflowed {
+            // Nothing to withhold and nothing carried over: the chunk is
+            // forwarded as received, and the line scan runs on it so usage
+            // and error fields stay populated.
+            let pass_through = bytes.to_vec();
+            self.scan_keeping(bytes);
+            return if self.overflowed {
+                Vec::new()
+            } else {
+                pass_through
+            };
+        }
         let mut out = Vec::with_capacity(bytes.len());
         for &byte in bytes {
             if self.overflowed {
                 break;
             }
             if byte == b'\n' {
-                if self.skipping_line {
-                    self.skipping_line = false;
-                    self.head.clear();
-                    self.held.clear();
-                    continue;
-                }
                 self.finish_line(&mut out, byte);
                 continue;
             }
-            if self.skipping_line {
-                continue;
-            }
-            if self.held.is_empty() {
-                self.head.push(byte);
-                if self.head.len() >= HELD_LINE_BYTES && self.holds_payloads() {
-                    self.maybe_hold();
-                }
-                if self.head.len() > MAX_LINE_BYTES {
-                    self.overflow();
-                }
-                continue;
-            }
-            self.held.push(byte);
-            if self.held.len() > MAX_LINE_BYTES {
+            self.head.push(byte);
+            if self.head.len() > MAX_LINE_BYTES {
                 self.overflow();
             }
         }
         out
     }
 
-    /// Whether a `data:` line's JSON payload is held back until its verdict is
-    /// known (only a provider with strip paths can withhold a frame).
-    fn holds_payloads(&self) -> bool {
-        self.mapping
-            .as_ref()
-            .is_some_and(|mapping| mapping.strip.is_some())
-    }
-
-    /// Moves the current line from `head` to `held` when it is a `data:`
-    /// line whose JSON payload is still incomplete (it may become a frame to
-    /// withhold). Nothing of the line has been forwarded yet.
-    fn maybe_hold(&mut self) {
-        if self.head.starts_with(DATA_PREFIX) && payload_incomplete(&self.head[DATA_PREFIX.len()..])
-        {
-            self.held = std::mem::take(&mut self.head);
+    /// Scans a pass-through chunk line by line without withholding anything.
+    /// Only valid when the mapping has no strip paths and no withheld event
+    /// is open; `head` is empty, so a line split across chunks is completed
+    /// in `scan_partial`.
+    fn scan_keeping(&mut self, bytes: &[u8]) {
+        let mut rest = bytes;
+        if !self.scan_partial.is_empty() {
+            match rest.iter().position(|b| *b == b'\n') {
+                Some(at) => {
+                    self.scan_partial.extend_from_slice(&rest[..at]);
+                    let mut line = std::mem::take(&mut self.scan_partial);
+                    if line.len() > MAX_LINE_BYTES {
+                        self.overflow();
+                        return;
+                    }
+                    self.decide_line(&line);
+                    line.clear();
+                    rest = &rest[at + 1..];
+                }
+                None => {
+                    self.scan_partial.extend_from_slice(rest);
+                    if self.scan_partial.len() > MAX_LINE_BYTES {
+                        self.overflow();
+                    }
+                    return;
+                }
+            }
+        }
+        for line in rest.split_inclusive(|b| *b == b'\n') {
+            if self.overflowed {
+                return;
+            }
+            if line.last() == Some(&b'\n') {
+                self.decide_line(&line[..line.len() - 1]);
+            } else {
+                // The trailing unterminated fragment (possibly a lone `\r`
+                // of a split `\r\n`); it stays buffered until the next chunk.
+                self.scan_partial.extend_from_slice(line);
+                if self.scan_partial.len() > MAX_LINE_BYTES {
+                    self.overflow();
+                }
+                return;
+            }
         }
     }
 
     /// Ends the current line: decides it, inspects its payload, and appends
     /// what should reach the client (terminator included) to `out`.
     fn finish_line(&mut self, out: &mut Vec<u8>, newline: u8) {
-        let mut line = std::mem::take(&mut self.head);
-        line.append(&mut self.held);
+        let line = std::mem::take(&mut self.head);
         match self.decide_line(&line) {
             Verdict::Keep => {
                 out.extend_from_slice(&line);
@@ -366,7 +401,7 @@ impl SseInspector {
     fn overflow(&mut self) {
         self.overflowed = true;
         self.head.clear();
-        self.held.clear();
+        self.scan_partial.clear();
     }
 
     fn absorb_payload(&mut self, text: &str, first_of_event: bool) -> Verdict {
@@ -388,8 +423,19 @@ impl SseInspector {
         if !stripped {
             self.output_chars += content_chars(&payload);
         }
+        // Configured paths win wherever they match, whichever frame comes
+        // first; the built-in `usage.cost` / `usage.cost_usd` stays the
+        // fallback when no frame matched a configured path.
+        if let Some(amount) = self
+            .mapping
+            .as_ref()
+            .and_then(|mapping| mapping.cost_from_paths(&payload))
+        {
+            self.configured_cost = Some(amount);
+        }
+        let usage_frame = payload.get("usage").is_some_and(Value::is_object);
         if let Some(usage) = usage_from_json(&payload, self.mapping.as_ref()) {
-            if payload.get("usage").is_some_and(Value::is_object) {
+            if usage_frame {
                 // A usage-bearing frame replaces the counts seen so far.
                 self.usage = Some(usage);
             } else {
@@ -399,6 +445,18 @@ impl SseInspector {
                 let current = self.usage.get_or_insert_with(Usage::default);
                 current.reported_cost_usd = usage.reported_cost_usd;
             }
+        }
+        if let Some(current) = self.usage.as_mut() {
+            // A configured amount is authoritative even when a later usage
+            // frame does not carry it (or carries only a built-in cost).
+            if let Some(amount) = self.configured_cost {
+                current.reported_cost_usd = Some(amount);
+            }
+        } else if let Some(amount) = self.configured_cost {
+            self.usage = Some(Usage {
+                reported_cost_usd: Some(amount),
+                ..Usage::default()
+            });
         }
         if stripped {
             return match first_of_event {
@@ -436,16 +494,6 @@ pub fn inspect_json_body(
             crate::upstream::detail::provider_error(&payload),
         ),
     }
-}
-
-/// A `data:` line shorter than this is forwarded without waiting for its
-/// payload to be complete.
-const HELD_LINE_BYTES: usize = 256;
-
-/// True when `payload` (the text after `data: `) starts a JSON value that is
-/// not complete yet: it begins with `{` and does not parse as JSON.
-fn payload_incomplete(payload: &[u8]) -> bool {
-    payload.first() == Some(&b'{') && serde_json::from_slice::<serde_json::Value>(payload).is_err()
 }
 
 #[cfg(test)]
@@ -855,7 +903,7 @@ mod tests {
     #[test]
     fn a_long_receipt_frame_is_withheld_while_a_long_content_line_passes() {
         let mapping = mapping(&["$.receipt.route.billing.amount_usd"], &["$.receipt"]);
-        let big = "x".repeat(HELD_LINE_BYTES * 2);
+        let big = "x".repeat(64 * 1024);
         let receipt = format!(
             r#"{{"receipt":{{"route":{{"note":"{big}","billing":{{"amount_usd":"1.5"}}}}}}}}"#
         );
@@ -878,6 +926,114 @@ mod tests {
             inspector.usage.as_ref().and_then(|u| u.reported_cost_usd),
             Some(1.5)
         );
+    }
+
+    #[test]
+    fn forwarding_without_a_mapping_returns_the_input_bytes_exactly() {
+        let streams: [&[u8]; 3] = [
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\r\n\r\ndata: {\"usage\":{\"prompt_tokens\":1}}\r\n\r\ndata: [DONE]\r\n\r\n",
+            b": keep-alive\n\nevent: message\ndata: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\ndata: [DONE]\n\n",
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"c\"}}]}\n\ndata: [DONE]",
+        ];
+        for stream in streams {
+            // A line is only complete at its newline (unchanged from the
+            // original inspector): the third stream ends without one.
+            let complete = stream.ends_with(b"\n");
+            for chunk_size in [1, 2, 3, 7, 64, stream.len()] {
+                let mut inspector = SseInspector::new();
+                let mut forwarded = Vec::new();
+                for chunk in stream.chunks(chunk_size) {
+                    forwarded.extend(inspector.forward(chunk));
+                }
+                assert_eq!(
+                    forwarded, stream,
+                    "chunk size {chunk_size} must not alter the bytes"
+                );
+                assert_eq!(inspector.saw_done, complete);
+                assert!(!inspector.protocol_error);
+            }
+        }
+    }
+
+    #[test]
+    fn a_receipt_before_the_usage_frame_keeps_its_cost_beside_the_counts() {
+        let mapping = mapping(&["$.receipt.route.billing.amount_usd"], &["$.receipt"]);
+        let mut inspector = SseInspector::with_mapping(Some(mapping));
+        let stream = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"ok\"}}}}]}}\n\ndata: {RECEIPT}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":11,\"completion_tokens\":7}}}}\n\ndata: [DONE]\n\n"
+        );
+        let forwarded = String::from_utf8(feed(&mut inspector, stream.as_bytes())).expect("utf8");
+        assert!(!forwarded.contains("receipt"));
+        let usage = inspector.usage.expect("usage");
+        assert_eq!(usage.input_tokens, Some(11));
+        assert_eq!(usage.output_tokens, Some(7));
+        assert_eq!(
+            usage.reported_cost_usd,
+            Some(0.012345),
+            "a later usage frame without a configured amount does not clear the receipt's cost"
+        );
+    }
+
+    #[test]
+    fn a_configured_cost_wins_over_a_builtin_usage_cost_whichever_order() {
+        let mapping = mapping(&["$.receipt.route.billing.amount_usd"], &["$.receipt"]);
+        let mut inspector = SseInspector::with_mapping(Some(mapping));
+        let stream = format!(
+            "data: {RECEIPT}\n\ndata: {{\"usage\":{{\"prompt_tokens\":2,\"completion_tokens\":1,\"cost\":0.5}}}}\n\ndata: [DONE]\n\n"
+        );
+        feed(&mut inspector, stream.as_bytes());
+        let usage = inspector.usage.expect("usage");
+        assert_eq!(usage.input_tokens, Some(2));
+        assert_eq!(
+            usage.reported_cost_usd,
+            Some(0.012345),
+            "the configured path beats the built-in usage.cost"
+        );
+    }
+
+    #[test]
+    fn a_mapped_cost_is_read_beside_a_null_usage_object() {
+        let mapping = mapping(&["$.receipt.route.billing.amount_usd"], &["$.receipt"]);
+        let mut inspector = SseInspector::with_mapping(Some(mapping));
+        let frame = r#"{"usage":null,"receipt":{"route":{"billing":{"amount_usd":"0.25"}}}}"#;
+        feed(
+            &mut inspector,
+            format!("data: {frame}\n\ndata: [DONE]\n\n").as_bytes(),
+        );
+        assert_eq!(
+            inspector.usage.as_ref().and_then(|u| u.reported_cost_usd),
+            Some(0.25),
+            "usage: null is missing usage, not a reason to drop the configured amount"
+        );
+        assert_eq!(inspector.usage.as_ref().and_then(|u| u.input_tokens), None);
+        assert!(!inspector.protocol_error);
+    }
+
+    #[test]
+    fn a_cost_only_stream_keeps_the_amount_but_no_token_counts() {
+        // Like resolve_usage: a cost-only Usage must not look like exact usage.
+        let mapping = mapping(&["$.receipt.route.billing.amount_usd"], &["$.receipt"]);
+        let mut inspector = SseInspector::with_mapping(Some(mapping));
+        feed(
+            &mut inspector,
+            format!("data: {RECEIPT}\n\ndata: [DONE]\n\n").as_bytes(),
+        );
+        let usage = inspector.usage.expect("cost-only usage");
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.output_tokens, None);
+        assert_eq!(usage.reported_cost_usd, Some(0.012345));
+    }
+
+    #[test]
+    fn inspect_json_body_reads_a_configured_path_and_a_null_usage() {
+        let mapping = mapping(&["$.billing.charged_usd"], &[]);
+        let body = br#"{"usage":null,"choices":[{"message":{"content":"hello"}}],"billing":{"charged_usd":"0.5"}}"#;
+        let (usage, chars, error) = inspect_json_body(body, Some(&mapping));
+        assert!(error.is_none());
+        assert_eq!(chars, 5);
+        let usage = usage.expect("cost-only usage");
+        assert_eq!(usage.reported_cost_usd, Some(0.5));
+        assert_eq!(usage.input_tokens, None);
     }
 
     #[test]

@@ -762,6 +762,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reported_cost_is_validated_and_cleared_over_patch() {
+        let app = TestApp::new().await;
+        app.create_user("admin@example.com", Role::Admin, true)
+            .await;
+        let router = app.router();
+        let (cookie, csrf) = test_support::login(&router, "admin@example.com").await;
+
+        let created = create_provider_over_http(
+            &router,
+            &cookie,
+            &csrf,
+            "mapped",
+            "https://api.mapped.example/v1",
+        )
+        .await;
+        let id = created["id"].as_str().expect("provider id").to_string();
+        assert_eq!(created["reported_cost"], serde_json::Value::Null);
+
+        // Authorization is refused: it belongs on the credential, sealed.
+        let bad_auth = send(
+            router.clone(),
+            api_request(
+                Method::PATCH,
+                &format!("/api/providers/{id}"),
+                Some(json!({
+                    "reported_cost": {
+                        "request_headers": { "Authorization": "Bearer sk-leak" },
+                        "paths": [],
+                        "strip_paths": []
+                    }
+                })),
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(bad_auth.status, StatusCode::BAD_REQUEST);
+        assert!(
+            !database_contains(&app, "sk-leak"),
+            "the value was not stored"
+        );
+
+        // A bad path is refused too.
+        let bad_path = send(
+            router.clone(),
+            api_request(
+                Method::PATCH,
+                &format!("/api/providers/{id}"),
+                Some(json!({
+                    "reported_cost": {
+                        "request_headers": {},
+                        "paths": ["not a path"],
+                        "strip_paths": []
+                    }
+                })),
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(bad_path.status, StatusCode::BAD_REQUEST);
+
+        // A valid mapping is stored and read back normalized.
+        let saved = send(
+            router.clone(),
+            api_request(
+                Method::PATCH,
+                &format!("/api/providers/{id}"),
+                Some(json!({
+                    "reported_cost": {
+                        "request_headers": { "X-Receipt": "1" },
+                        "paths": ["$.receipt.amount"],
+                        "strip_paths": ["$.receipt"]
+                    }
+                })),
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+        assert_eq!(
+            saved.body["reported_cost"]["request_headers"]["x-receipt"],
+            "1"
+        );
+        assert_eq!(saved.body["reported_cost"]["paths"][0], "$.receipt.amount");
+
+        // An empty mapping clears it; a patch that omits it keeps it.
+        let kept = send(
+            router.clone(),
+            api_request(
+                Method::PATCH,
+                &format!("/api/providers/{id}"),
+                Some(json!({ "name": "mapped-2" })),
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(kept.status, StatusCode::OK);
+        assert_eq!(kept.body["reported_cost"]["strip_paths"][0], "$.receipt");
+
+        let cleared = send(
+            router.clone(),
+            api_request(
+                Method::PATCH,
+                &format!("/api/providers/{id}"),
+                Some(json!({
+                    "reported_cost": { "request_headers": {}, "paths": [], "strip_paths": [] }
+                })),
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+        assert_eq!(cleared.body["reported_cost"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
     async fn provider_mutations_require_an_admin_session_and_csrf() {
         let app = TestApp::new().await;
         app.create_user("admin@example.com", Role::Admin, true)

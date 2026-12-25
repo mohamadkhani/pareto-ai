@@ -832,6 +832,69 @@ async fn configured_reported_cost_reads_a_buffered_body_path() {
     assert_eq!(rows[0].input_tokens, Some(5));
 }
 
+/// A configured cost path with no usage frame at all still prices the
+/// request from the `chars/4` estimate and keeps the configured amount, so
+/// token caps and budgets are charged (D88).
+#[tokio::test]
+async fn configured_reported_cost_without_usage_falls_back_to_the_estimate() {
+    let stub = Stub::spawn(vec![Scenario::Stream {
+        events: vec![
+            event(0),
+            r#"{"receipt":{"route":{"billing":{"amount_usd":"0.3"}}}}"#.to_string(),
+        ],
+        usage: None,
+    }])
+    .await;
+    let s = seeded().await;
+    let provider_id = provider_with_reported_cost(
+        &s.app,
+        &s.uid,
+        "p1",
+        &stub.base_url,
+        pareto_core::reported_cost::ReportedCostConfig {
+            request_headers: BTreeMap::new(),
+            paths: vec!["$.receipt.route.billing.amount_usd".to_string()],
+            strip_paths: vec!["$.receipt".to_string()],
+        },
+    )
+    .await;
+    let model_id = model(&s.app, &s.uid, "m", None, Some(128)).await;
+    let offering_id = offering(
+        &s.app,
+        &s.uid,
+        &provider_id,
+        &model_id,
+        "test-model",
+        "2026-01-01T00:00:01.000Z",
+        None,
+    )
+    .await;
+    set_price_with_fee(&s.app, &s.uid, &offering_id, 0.001).await;
+
+    let body = json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "hello there"}],
+        "stream": true,
+    });
+    let (status, _headers, stream_body) =
+        send_streaming(s.app.router(), chat_request(&s.cookie, body)).await;
+    assert_eq!(status, StatusCode::OK);
+    let bytes = axum::body::to_bytes(stream_body, 1024 * 1024)
+        .await
+        .expect("stream body");
+    assert!(!String::from_utf8_lossy(&bytes).contains("receipt"));
+
+    let rows = usage_rows(&s.app).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].tokens_estimated, 1, "the estimate flags the row");
+    assert!(rows[0].input_tokens.is_some_and(|count| count > 0));
+    assert_eq!(rows[0].reported_cost_usd, Some(0.3));
+    assert!(
+        rows[0].cost_usd.is_some_and(|cost| cost > 0.0),
+        "the request is priced from the estimate"
+    );
+}
+
 // -----------------------------------------------------------------------
 // Raw usage lookup and the streaming usage handle
 // -----------------------------------------------------------------------

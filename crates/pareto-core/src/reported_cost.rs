@@ -71,6 +71,15 @@ impl ReportedCostConfig {
             .map(|(name, value)| (name.clone(), Value::String(value.clone())))
             .collect();
         let request_headers = headers::normalize(&header_values)?;
+        // Credentials and auth headers stay sealed and are sent by the bearer
+        // path; accepting one here would store a plaintext secret and shadow
+        // the credential's own token.
+        if request_headers.contains_key("authorization") {
+            return Err(CatalogError::Invalid(
+                "reported_cost.request_headers cannot set authorization; put auth headers on the credential instead"
+                    .to_string(),
+            ));
+        }
 
         if self.paths.len() > MAX_COST_PATHS {
             return Err(CatalogError::Invalid(format!(
@@ -226,6 +235,10 @@ impl StripPaths {
 pub struct CompiledReportedCost {
     pub paths: CostPaths,
     pub strip: Option<StripPaths>,
+    /// Extra request headers from the mapping, normalized. Carried here so
+    /// every caller that compiled the mapping (chat, offering test) sends the
+    /// same headers.
+    pub request_headers: BTreeMap<String, String>,
 }
 
 impl CompiledReportedCost {
@@ -242,7 +255,16 @@ impl CompiledReportedCost {
         Ok(Some(Self {
             paths,
             strip: (!strip.is_empty()).then_some(strip),
+            request_headers: config.request_headers.clone(),
         }))
+    }
+
+    /// True when the payload yields the cost from a configured path (not the
+    /// built-in `usage.cost` / `usage.cost_usd` keys).
+    pub fn cost_from_paths(&self, payload: &Value) -> Option<f64> {
+        (!self.paths.is_empty())
+            .then(|| self.paths.extract(payload))
+            .flatten()
     }
 }
 
@@ -282,6 +304,18 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_header.validate().is_err());
+
+        let auth = ReportedCostConfig {
+            request_headers: BTreeMap::from([(
+                "Authorization".to_string(),
+                "Bearer sk-x".to_string(),
+            )]),
+            ..Default::default()
+        };
+        assert!(
+            auth.validate().is_err(),
+            "authorization belongs on the credential"
+        );
 
         let bad_path = ReportedCostConfig {
             paths: vec!["not a path".to_string()],

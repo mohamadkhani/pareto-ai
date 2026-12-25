@@ -4437,10 +4437,21 @@ async fn observation(
 /// The token counts to store: upstream `usage` when present, else the `chars/4`
 /// content estimate (flagged) — but only when a request was actually sent
 /// upstream, never for pre-send failures (review M1/M3).
+///
+/// A usage object with no token count at all is not usable as usage: it is a
+/// cost-only frame from a configured reported-cost path (D88) or an empty
+/// `usage`. It falls through to the estimate with its reported cost kept, so
+/// token caps and budgets are still charged from the estimate.
 fn resolve_usage(settlement: &Settlement) -> (Option<Usage>, bool) {
-    if let Some(usage) = &settlement.usage {
+    if let Some(usage) = &settlement.usage
+        && has_token_counts(usage)
+    {
         return (Some(usage.clone()), false);
     }
+    let reported_cost_usd = settlement
+        .usage
+        .as_ref()
+        .and_then(|usage| usage.reported_cost_usd);
     match settlement.sent {
         true => (
             Some(Usage {
@@ -4449,12 +4460,21 @@ fn resolve_usage(settlement: &Settlement) -> (Option<Usage>, bool) {
                 cache_read_tokens: None,
                 cache_write_tokens: None,
                 reasoning_tokens: None,
-                reported_cost_usd: None,
+                reported_cost_usd,
             }),
             true,
         ),
         false => (None, false),
     }
+}
+
+/// True when a [`Usage`] carries at least one token count.
+fn has_token_counts(usage: &Usage) -> bool {
+    usage.input_tokens.is_some()
+        || usage.output_tokens.is_some()
+        || usage.cache_read_tokens.is_some()
+        || usage.cache_write_tokens.is_some()
+        || usage.reasoning_tokens.is_some()
 }
 
 /// The sample a settled request attributes its durable fields to: the last
