@@ -25,6 +25,7 @@ const provider: Provider = {
   name: 'openrouter',
   kind: 'openai_compatible',
   preset: null,
+  reported_cost: null,
   base_url: 'https://openrouter.ai/api/v1',
   enabled: true,
   created_at: '2026-01-01T00:00:00.000Z',

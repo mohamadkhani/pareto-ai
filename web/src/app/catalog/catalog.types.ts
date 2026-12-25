@@ -61,6 +61,21 @@ export interface ProviderConnectorInputs {
   health?: ConnectorConfig;
 }
 
+/**
+ * Per-provider reported-cost mapping (D88): extra headers sent on inference
+ * calls, ordered numeric expressions locating the provider's own cost in a
+ * response payload, and lone paths marking SSE frames consumed by the gateway
+ * but not forwarded to the client.
+ */
+export interface ReportedCostConfig {
+  /** Header name -> value; plain configuration, returned as stored. */
+  request_headers: Record<string, string>;
+  /** Ordered numeric expressions; the first value found wins. */
+  paths: string[];
+  /** Lone paths; a payload with a non-null value at any of them is withheld. */
+  strip_paths: string[];
+}
+
 /** One registered upstream provider. */
 export interface Provider {
   id: string;
@@ -85,6 +100,11 @@ export interface Provider {
   last_discovery_unchanged: number | null;
   /** Configured connectors, one entry per saved kind (D42). */
   connectors: ConnectorSummary[];
+  /**
+   * The reported-cost mapping (D88), or null when the built-in
+   * `usage.cost` / `usage.cost_usd` parser applies.
+   */
+  reported_cost: ReportedCostConfig | null;
 }
 
 /** `POST /api/providers`. */
@@ -103,12 +123,14 @@ export interface ProviderInput {
 
 /**
  * `PATCH /api/providers/{id}`: only the fields the admin changed. The wire
- * patch cannot change `kind` (only `name`, `base_url`, `enabled`).
+ * patch cannot change `kind` (only `name`, `base_url`, `enabled`, and the
+ * reported-cost mapping, where an empty mapping clears it).
  */
 export interface ProviderPatch {
   name?: string;
   base_url?: string;
   enabled?: boolean;
+  reported_cost?: ReportedCostConfig;
 }
 
 /** How the recorded balance was obtained. */

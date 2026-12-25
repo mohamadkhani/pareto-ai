@@ -12,7 +12,7 @@ import {
 import { NgTemplateOutlet } from '@angular/common';
 import { BalanceCache } from './balance-cache';
 import { CatalogService } from './catalog.service';
-import type { BalanceGate, Credential, Provider } from './catalog.types';
+import type { BalanceGate, Credential, Provider, ReportedCostConfig } from './catalog.types';
 import {
   type BalancePointerField,
   type CatalogPointerField,
@@ -49,7 +49,7 @@ import {
 } from './connectors.types';
 import { describeError } from './errors';
 import { formatAge, formatTime } from './format';
-import { type HeaderRow, headerMapOf } from './headers-editor';
+import { HeadersEditor, type HeaderRow, headerMapOf } from './headers-editor';
 import { JsonTree } from './json-tree';
 import { UiBadge } from '../ui/badge';
 import { UiBanner } from '../ui/banner';
@@ -60,6 +60,7 @@ import { UiInput } from '../ui/input';
 import { UiSelect } from '../ui/select';
 import { UiSwitch } from '../ui/switch';
 import { UiTable } from '../ui/table';
+import { UiTextarea } from '../ui/textarea';
 import { UiTabs, type TabItem } from '../ui/tabs';
 
 type Busy = 'sample' | 'test' | 'save' | 'refresh';
@@ -131,6 +132,15 @@ interface Forms {
   health: KindForm;
 }
 
+/** The reported-cost tab's editable state (D88). */
+interface ReportedCostForm {
+  request_headers: HeaderRow[];
+  /** One path per line; blank lines are dropped. */
+  paths: string;
+  /** One strip path per line; blank lines are dropped. */
+  strip_paths: string;
+}
+
 interface SampleState {
   url: string;
   status: number;
@@ -154,7 +164,53 @@ const TABS: TabItem[] = [
   { id: 'catalog', label: 'Prices' },
   { id: 'balance', label: 'Balance' },
   { id: 'health', label: 'Health' },
+  { id: 'reported', label: 'Reported cost' },
 ];
+
+const RESERVED_HEADERS = ['host', 'content-length', 'transfer-encoding', 'connection', 'upgrade'];
+
+/** Lines split into trimmed, non-empty entries (a path per line). */
+function linesOf(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+}
+
+function reportedCostForm(reported: ReportedCostConfig | null): ReportedCostForm {
+  return {
+    request_headers: Object.entries(reported?.request_headers ?? {}).map(([name, value]) => ({
+      name,
+      value,
+    })),
+    paths: (reported?.paths ?? []).join('\n'),
+    strip_paths: (reported?.strip_paths ?? []).join('\n'),
+  };
+}
+
+/** Headers for the wire; names lowercase, blank rows dropped. */
+function reportedCostFromForm(form: ReportedCostForm): ReportedCostConfig {
+  const headers: Record<string, string> = {};
+  for (const row of form.request_headers) {
+    const name = row.name.trim().toLowerCase();
+    if (name !== '' && row.value !== '') {
+      headers[name] = row.value;
+    }
+  }
+  return {
+    request_headers: headers,
+    paths: linesOf(form.paths),
+    strip_paths: linesOf(form.strip_paths),
+  };
+}
+
+function isReportedCostTab(tab: string): boolean {
+  return tab === 'reported';
+}
+
+function isValidHeaderName(name: string): boolean {
+  return /^[!#$%&'*+\-.^_`|~0-9a-z]+$/.test(name);
+}
 
 function emptyCatalogForm(): CatalogForm {
   return {
@@ -236,7 +292,7 @@ function kindOfTab(tab: string): ConnectorKind {
 
 /** Accepts both the URL spelling (`prices`) and the tab id (`catalog`). */
 function normalizeTab(tab: string): string {
-  return tab === 'balance' || tab === 'health' ? tab : 'catalog';
+  return tab === 'balance' || tab === 'health' || tab === 'reported' ? tab : 'catalog';
 }
 
 /**
@@ -250,6 +306,7 @@ function normalizeTab(tab: string): string {
 @Component({
   selector: 'app-connectors',
   imports: [
+    HeadersEditor,
     JsonTree,
     NgTemplateOutlet,
     UiBadge,
@@ -262,6 +319,7 @@ function normalizeTab(tab: string): string {
     UiSwitch,
     UiTable,
     UiTabs,
+    UiTextarea,
   ],
   templateUrl: './connectors.html',
   styleUrl: './connectors.sass',
@@ -271,6 +329,11 @@ export class Connectors implements OnInit {
   private readonly catalog = inject(CatalogService);
   private readonly balanceCache = inject(BalanceCache);
 
+  /**
+   * The provider whose setup is open. The parent re-supplies it after a save
+   * reloads the list, so the reported-cost draft follows the saved provider
+   * row; the connector tabs keep their unsaved drafts.
+   */
   readonly provider = input.required<Provider>();
   /**
    * The tab the deep link asked for (`catalog` for Prices). Following it is
@@ -304,6 +367,7 @@ export class Connectors implements OnInit {
   ];
   protected readonly tab = signal<string>(normalizeTab(this.initialTab()));
   protected readonly kind = computed<ConnectorKind>(() => kindOfTab(this.tab()));
+  protected readonly reported = signal<ReportedCostForm>(reportedCostForm(null));
 
   protected readonly forms = signal<Forms>(emptyForms());
   protected readonly templates = signal<ConnectorTemplate[]>([]);
@@ -333,6 +397,44 @@ export class Connectors implements OnInit {
   protected readonly formatTime = formatTime;
 
   protected readonly currentForm = computed<KindForm>(() => this.forms()[this.kind()]);
+  /** Per-row issues of the reported-cost tab, keyed by field or header index. */
+  protected readonly reportedIssues = computed<Record<string, string | null>>(() => {
+    const form = this.reported();
+    const issues: Record<string, string | null> = {};
+    for (const [index, row] of form.request_headers.entries()) {
+      const name = row.name.trim().toLowerCase();
+      if (name === '') {
+        issues[`header-name-${index}`] = row.value === '' ? null : 'A header name is required.';
+      } else if (!isValidHeaderName(name)) {
+        issues[`header-name-${index}`] = 'A header name is an HTTP token, e.g. x-api-version.';
+      } else if (RESERVED_HEADERS.includes(name)) {
+        issues[`header-name-${index}`] = `${name} is set by the gateway and cannot be overridden.`;
+      } else {
+        issues[`header-name-${index}`] = null;
+      }
+      issues[`header-value-${index}`] =
+        /[\u0000-\u001f\u007f]/.test(row.value) || row.value.length > 4096
+          ? 'A header value cannot contain control characters or exceed 4096 bytes.'
+          : null;
+    }
+    const pathIssues = linesOf(form.paths).map((path) => expressionIssue(path, false));
+    issues['paths'] = pathIssues.find((issue) => issue !== null) ?? null;
+    const stripIssues = linesOf(form.strip_paths).map((path) => expressionIssue(path, true));
+    issues['strip_paths'] = stripIssues.find((issue) => issue !== null) ?? null;
+    return issues;
+  });
+
+  protected readonly reportedForm = computed<ReportedCostForm>(() => this.reported());
+
+  protected readonly reportedConfigured = computed(() => {
+    const form = this.reported();
+    return (
+      form.request_headers.length > 0 ||
+      linesOf(form.paths).length > 0 ||
+      linesOf(form.strip_paths).length > 0
+    );
+  });
+
   protected readonly currentSample = computed<SampleState | null>(
     () => this.samples()[this.kind()],
   );
@@ -507,6 +609,12 @@ export class Connectors implements OnInit {
     effect(() => {
       this.tab.set(normalizeTab(this.initialTab()));
     });
+    // A fresh provider row carries the saved reported-cost mapping; when the
+    // dialog first loads, the form is seeded from it so the edit and preview
+    // are one step.
+    effect(() => {
+      this.reported.set(reportedCostForm(this.provider().reported_cost));
+    });
   }
 
   ngOnInit(): void {
@@ -519,6 +627,42 @@ export class Connectors implements OnInit {
 
   protected close(): void {
     this.closed.emit();
+  }
+
+  // --- reported-cost tab (D88) ---------------------------------------------
+
+  protected setReportedHeaders(rows: HeaderRow[]): void {
+    this.reported.update((form) => ({ ...form, request_headers: rows }));
+  }
+
+  protected setReportedPath(field: 'paths' | 'strip_paths', value: string): void {
+    this.reported.update((form) => ({ ...form, [field]: value }));
+  }
+
+  protected async saveReportedCost(): Promise<void> {
+    if (this.busy() !== null) {
+      return;
+    }
+    const issue = Object.values(this.reportedIssues()).find((value) => value !== null);
+    if (issue !== undefined) {
+      this.error.set(issue);
+      return;
+    }
+    this.busy.set('save');
+    this.error.set(null);
+    this.notice.set(null);
+    try {
+      const updated = await this.catalog.updateProvider(this.provider().id, {
+        reported_cost: reportedCostFromForm(this.reported()),
+      });
+      this.reported.set(reportedCostForm(updated.reported_cost));
+      this.notice.set('Reported cost mapping saved.');
+      this.changed.emit();
+    } catch (err) {
+      this.error.set(describeError(err, 'Saving the reported-cost mapping failed.'));
+    } finally {
+      this.busy.set(null);
+    }
   }
 
   protected setTab(tab: string): void {

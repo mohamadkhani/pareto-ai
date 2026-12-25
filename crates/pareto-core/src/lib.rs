@@ -42,6 +42,7 @@ pub mod probe;
 pub mod protocol;
 pub mod quota;
 pub mod rate_card;
+pub mod reported_cost;
 pub mod reports;
 pub mod routing;
 pub mod secrets;

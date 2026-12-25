@@ -398,6 +398,11 @@ pub struct Candidate {
     /// filter. Unknown modalities pass every requirement.
     pub modalities_input: Option<String>,
     pub offering_headers_json: Option<String>,
+    /// The provider's reported-cost mapping (D88), compiled once per
+    /// candidate: the request headers sent on inference calls and the cost
+    /// and frame-strip paths applied to responses. `None` keeps the built-in
+    /// `usage.cost` / `usage.cost_usd` parser.
+    pub reported_cost: Option<Arc<CandidateReportedCost>>,
     /// The credential that will serve the next attempt for this offering.
     /// Rotated in-request on a credential-attributable failure (see
     /// [`credential_attributable`]).
@@ -425,6 +430,8 @@ struct OfferingJoin {
     context_override: Option<i64>,
     max_output_override: Option<i64>,
     offering_headers_json: Option<String>,
+    /// The provider's stored reported-cost mapping (`providers.reported_cost_json`).
+    provider_reported_cost_json: Option<String>,
     canonical_name: String,
     context_length: Option<i64>,
     max_output_tokens: Option<i64>,
@@ -443,6 +450,7 @@ const OFFERING_JOIN_COLUMNS: &str = "o.id AS offering_id, o.model_id, o.upstream
      o.context_override, o.max_output_override, o.headers_json AS offering_headers_json, \
      m.canonical_name, m.context_length, m.max_output_tokens, m.modalities_input, \
      pr.id AS provider_id, pr.name AS provider_name, pr.base_url, \
+     pr.reported_cost_json AS provider_reported_cost_json, \
      o.enabled AS offering_enabled, pr.enabled AS provider_enabled, \
      m.enabled AS model_enabled \
      FROM offerings o \
@@ -483,6 +491,8 @@ fn build_candidate(
         breaker,
     );
     let credential = credentials.first().cloned();
+    let reported_cost =
+        compile_reported_cost(&row.provider_id, row.provider_reported_cost_json.as_deref());
     Candidate {
         offering_id: row.offering_id,
         model_id: row.model_id,
@@ -502,9 +512,39 @@ fn build_candidate(
         max_output_tokens: row.max_output_override.or(row.max_output_tokens),
         modalities_input: row.modalities_input,
         offering_headers_json: row.offering_headers_json,
+        reported_cost,
         credential,
         credentials,
     }
+}
+
+/// Compiles a provider's stored reported-cost mapping (D88). Corrupt or
+/// invalid storage is logged and ignored: the provider falls back to the
+/// built-in parser instead of failing requests.
+fn compile_reported_cost(
+    provider_id: &str,
+    raw: Option<&str>,
+) -> Option<Arc<CandidateReportedCost>> {
+    let config = crate::reported_cost::parse(raw)?;
+    match crate::reported_cost::CompiledReportedCost::compile(&config) {
+        Ok(compiled) => Some(Arc::new(CandidateReportedCost {
+            request_headers: config.request_headers,
+            compiled: compiled.map(Arc::new),
+        })),
+        Err(error) => {
+            tracing::warn!(provider_id, error = %error, "ignoring invalid reported_cost configuration");
+            None
+        }
+    }
+}
+
+/// A candidate's compiled reported-cost mapping (D88): the plain request
+/// headers sent on every inference call, and the cost/strip paths when the
+/// provider configured any. The headers alone still need the candidate entry.
+#[derive(Debug)]
+pub struct CandidateReportedCost {
+    pub request_headers: BTreeMap<String, String>,
+    pub compiled: Option<Arc<crate::reported_cost::CompiledReportedCost>>,
 }
 
 impl Candidate {
@@ -3175,6 +3215,11 @@ async fn start_attempt(
             credential_headers_json: credential.headers_json.as_deref(),
             offering_id: &attempt.candidate.offering_id,
             offering_headers_json: attempt.candidate.offering_headers_json.as_deref(),
+            provider_headers: attempt
+                .candidate
+                .reported_cost
+                .as_deref()
+                .map(|mapping| &mapping.request_headers),
         },
         attempt.body.clone(),
     ) {
@@ -3337,8 +3382,14 @@ async fn run_streaming(
 
         // The first chunk decides the boundary: inspect before forwarding, so
         // a protocol error on the very first chunk can still fail over.
-        let mut inspector = SseInspector::new();
-        inspector.push(&first);
+        let mut inspector = SseInspector::with_mapping(
+            candidate
+                .reported_cost
+                .as_ref()
+                .and_then(|mapping| mapping.compiled.as_deref())
+                .cloned(),
+        );
+        let first = Bytes::from(inspector.forward(&first));
         if inspector.overflowed {
             // Line-cap overflow is terminal even here: retrying could just
             // buffer the cap again per candidate (review M2).
@@ -3708,7 +3759,13 @@ async fn run_buffered(
                 (None, 0, Some(e), detail)
             }
             None => {
-                let (usage, output_chars, provider_error) = sse::inspect_json_body(&buffer);
+                let (usage, output_chars, provider_error) = sse::inspect_json_body(
+                    &buffer,
+                    candidate
+                        .reported_cost
+                        .as_ref()
+                        .and_then(|mapping| mapping.compiled.as_deref()),
+                );
                 let error_detail = provider_error.map(|error| error.detail(&redactor));
                 let failure = error_detail
                     .as_ref()
@@ -3885,7 +3942,7 @@ async fn pump(
                 };
             }
             Ok(Some(bytes)) => {
-                inspector.push(&bytes);
+                let bytes = Bytes::from(inspector.forward(&bytes));
                 if inspector.failed() {
                     // A malformed payload or a line-buffer overflow (review
                     // M2): both end the stream in-band, never fail over.
@@ -3905,7 +3962,8 @@ async fn pump(
                         failure: failure_from_class_with_detail(&class, detail.as_ref()),
                         detail,
                     };
-                } else {
+                } else if !bytes.is_empty() {
+                    // Withheld frames leave nothing to send for this chunk.
                     let len = bytes.len() as u64;
                     match send_item(cancel, tx, total, Ok(bytes)).await {
                         Sent::Ok => *bytes_out += len,
@@ -5109,6 +5167,7 @@ mod tests {
             context_override: None,
             max_output_override: None,
             offering_headers_json: None,
+            provider_reported_cost_json: None,
             canonical_name: upstream.to_string(),
             context_length: None,
             max_output_tokens: None,

@@ -53,6 +53,9 @@ pub struct ProviderRow {
     pub last_discovery_created: Option<i64>,
     /// Offerings the last applied discovery found already matching.
     pub last_discovery_unchanged: Option<i64>,
+    /// Per-provider reported-cost mapping (D88), or `None` for the built-in
+    /// `usage.cost` / `usage.cost_usd` parser.
+    pub reported_cost_json: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -334,6 +337,8 @@ pub struct ProviderInput {
     /// Explicit connector documents; each one wins over the preset's default
     /// for that kind.
     pub connectors: Option<ProviderConnectorInputs>,
+    /// Optional reported-cost mapping (D88).
+    pub reported_cost: Option<crate::reported_cost::ReportedCostConfig>,
 }
 
 /// Per-kind connector documents accepted by `POST /api/providers`.
@@ -349,6 +354,8 @@ pub struct ProviderPatch {
     pub name: Option<String>,
     pub base_url: Option<String>,
     pub enabled: Option<bool>,
+    /// Replaces the reported-cost mapping; an empty document clears it.
+    pub reported_cost: Option<crate::reported_cost::ReportedCostConfig>,
 }
 
 #[derive(Deserialize, ToSchema)]

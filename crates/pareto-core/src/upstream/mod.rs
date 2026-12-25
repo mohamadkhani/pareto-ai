@@ -282,11 +282,16 @@ pub struct UpstreamTarget<'a> {
     pub credential_headers_json: Option<&'a str>,
     pub offering_id: &'a str,
     pub offering_headers_json: Option<&'a str>,
+    /// Plain configuration headers from the provider's reported-cost mapping
+    /// (D88), already normalized (lowercase names). They rank below the
+    /// credential and offering headers, which win on a name conflict.
+    pub provider_headers: Option<&'a BTreeMap<String, String>>,
 }
 
 impl UpstreamCall {
     /// Builds `POST {base_url}/chat/completions` with the merged headers
-    /// ([`merge_headers`], offering wins) and the decrypted secret as bearer
+    /// ([`merge_headers`], offering wins; provider configuration headers come
+    /// first and lose every conflict) and the decrypted secret as bearer
     /// auth. Fails when the stored credential material does not decrypt or the
     /// merged headers are not valid HTTP header material.
     pub fn build(
@@ -294,7 +299,7 @@ impl UpstreamCall {
         target: &UpstreamTarget<'_>,
         body: serde_json::Value,
     ) -> Result<Self, UpstreamError> {
-        let headers = merge_headers(
+        let mut headers = merge_headers(
             secrets,
             target
                 .credential_headers_json
@@ -304,6 +309,11 @@ impl UpstreamCall {
                 .map(|raw| (raw, target.offering_id)),
         )
         .map_err(|e| UpstreamError::Credential(e.to_string()))?;
+        if let Some(provider_headers) = target.provider_headers {
+            for (name, value) in provider_headers {
+                headers.entry(name.clone()).or_insert_with(|| value.clone());
+            }
+        }
         let secret = Zeroizing::new(
             secrets
                 .decrypt(target.secret_cipher, target.credential_id)

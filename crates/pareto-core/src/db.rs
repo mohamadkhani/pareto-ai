@@ -356,7 +356,7 @@ mod tests {
         );
         assert_eq!(
             versions.last(),
-            Some(&1007),
+            Some(&1008),
             "the engine range ends at the newest refinement: {versions:?}"
         );
         assert!(
@@ -366,6 +366,14 @@ mod tests {
         assert!(
             versions.contains(&1006),
             "the credential attribution migration is applied: {versions:?}"
+        );
+        assert!(
+            versions.contains(&1007),
+            "the offering-test migration is applied: {versions:?}"
+        );
+        assert!(
+            versions.contains(&1008),
+            "the provider reported-cost migration is applied: {versions:?}"
         );
         assert!(
             versions

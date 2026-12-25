@@ -167,6 +167,7 @@ use utoipa::OpenApi;
         crate::routes::providers::ProviderView,
         pareto_core::catalog::ProviderInput,
         pareto_core::catalog::ProviderConnectorInputs,
+        pareto_core::reported_cost::ReportedCostConfig,
         pareto_core::presets::ProviderPreset,
         pareto_core::presets::PresetFlags,
         pareto_core::presets::ApplyPresetView,
@@ -500,6 +501,7 @@ mod tests {
                     "last_discovery_created",
                     "last_discovery_unchanged",
                     "connectors",
+                    "reported_cost",
                 ],
             ),
             (

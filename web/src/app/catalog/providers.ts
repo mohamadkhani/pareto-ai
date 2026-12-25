@@ -32,8 +32,11 @@ import { UiSelect } from '../ui/select';
 import { UiSwitch } from '../ui/switch';
 import type { BadgeTone } from '../ui/badge';
 
-/** A connector tab: the Prices tab is the `catalog` connector. */
-type SetupTab = 'catalog' | 'balance' | 'health';
+/**
+ * A setup tab: the Prices tab is the `catalog` connector; `reported` is the
+ * provider-level reported-cost mapping (D88).
+ */
+type SetupTab = 'catalog' | 'balance' | 'health' | 'reported';
 
 /** One provider-row connector badge; clicking it opens that setup tab. */
 interface ConnectorBadge {
@@ -90,7 +93,7 @@ function emptyDraft(): ProviderDraft {
 
 /** The URL tab names accepted by `/providers?setup=<id>&tab=...`. */
 function setupTabFromParam(raw: string | null): SetupTab {
-  if (raw === 'balance' || raw === 'health') {
+  if (raw === 'balance' || raw === 'health' || raw === 'reported') {
     return raw;
   }
   return 'catalog';
@@ -299,6 +302,16 @@ export class Providers {
         const pending = this.pendingSetupId;
         this.pendingSetupId = null;
         this.syncSetupFromQuery(pending, this.route.snapshot.queryParamMap.get('tab'));
+      } else if (this.connectorProvider() !== null) {
+        // Keep an open setup dialog pointed at the fresh provider row, so its
+        // inputs reflect a save that triggered this reload.
+        const openId = this.connectorProvider()?.id;
+        const fresh = providers.find((provider) => provider.id === openId);
+        if (fresh === undefined) {
+          this.connectorProvider.set(null);
+        } else if (fresh !== this.connectorProvider()) {
+          this.connectorProvider.set(fresh);
+        }
       }
     } catch (err) {
       this.handleError(err);

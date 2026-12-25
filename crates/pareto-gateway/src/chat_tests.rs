@@ -96,6 +96,7 @@ pub(crate) async fn provider_with_credential(
             enabled: None,
             preset: None,
             connectors: None,
+            reported_cost: None,
         },
     )
     .await
@@ -624,6 +625,211 @@ async fn non_streaming_without_usage_estimates_content_chars() {
         Some(1),
         "\"hello\" = 5 content chars / 4, not the ~130-char body"
     );
+}
+
+// -----------------------------------------------------------------------
+// Provider-configured reported cost (D88)
+// -----------------------------------------------------------------------
+
+async fn provider_with_reported_cost(
+    app: &TestApp,
+    uid: &str,
+    name: &str,
+    base_url: &str,
+    reported_cost: pareto_core::reported_cost::ReportedCostConfig,
+) -> String {
+    let actor = Actor {
+        user_id: uid,
+        ip: "127.0.0.1",
+        audit: &crate::test_support::TestAudit,
+    };
+    let provider = catalog::create_provider(
+        &app.state.pool,
+        &actor,
+        &ProviderInput {
+            name: name.to_string(),
+            base_url: base_url.to_string(),
+            kind: None,
+            enabled: None,
+            preset: None,
+            connectors: None,
+            reported_cost: Some(reported_cost),
+        },
+    )
+    .await
+    .expect("provider");
+    catalog::create_credential(
+        &app.state.pool,
+        &app.state.secrets,
+        &actor,
+        &provider.id,
+        &CredentialInput {
+            label: format!("{name}-key"),
+            secret: "sk-stub-secret".to_string(),
+            headers: None,
+            max_concurrency: None,
+            balance_usd: None,
+            balance_source: None,
+            balance_low_threshold: None,
+            balance_gate: None,
+        },
+    )
+    .await
+    .expect("credential");
+    provider.id
+}
+
+fn receipt_config() -> pareto_core::reported_cost::ReportedCostConfig {
+    pareto_core::reported_cost::ReportedCostConfig {
+        request_headers: BTreeMap::from([("x-receipt".to_string(), "1".to_string())]),
+        paths: vec!["$.receipt.route.billing.amount_usd".to_string()],
+        strip_paths: vec!["$.receipt".to_string()],
+    }
+}
+
+const RECEIPT_FRAME: &str = r#"{"type":"response.vendor.receipt","object":"chat.completion","receipt":{"route":{"billing":{"amount_usd":"0.012345","status":"final"}}}}"#;
+const OPENING_FRAME: &str = r#"{"type":"response.vendor.request","receipt":{"request_id":"r1"}}"#;
+
+/// A streaming request to a provider with a reported-cost mapping sends the
+/// configured request header, records the receipt's cost, and withholds the
+/// receipt frames from the client.
+#[tokio::test]
+async fn configured_reported_cost_reads_a_streaming_receipt_and_strips_it() {
+    // The receipt arrives after the usage chunk, as the provider sends it.
+    // The stub appends its own usage chunk after `events`, so the usage chunk
+    // is part of `events` and the receipt can follow it.
+    let stub = Stub::spawn(vec![Scenario::Stream {
+        events: vec![
+            OPENING_FRAME.to_string(),
+            event(0),
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7}}"#.to_string(),
+            RECEIPT_FRAME.to_string(),
+        ],
+        usage: None,
+    }])
+    .await;
+    let s = seeded().await;
+    let provider_id =
+        provider_with_reported_cost(&s.app, &s.uid, "p1", &stub.base_url, receipt_config()).await;
+    let model_id = model(&s.app, &s.uid, "m", None, Some(128)).await;
+    let offering_id = offering(
+        &s.app,
+        &s.uid,
+        &provider_id,
+        &model_id,
+        "test-model",
+        "2026-01-01T00:00:01.000Z",
+        None,
+    )
+    .await;
+    set_price_with_fee(&s.app, &s.uid, &offering_id, 0.001).await;
+
+    let (status, _headers, body) = send_streaming(
+        s.app.router(),
+        chat_request(&s.cookie, chat_body("m", true)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let bytes = axum::body::to_bytes(body, 1024 * 1024)
+        .await
+        .expect("stream body");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.contains("\"content\":\"c0\""),
+        "content reaches the client: {text}"
+    );
+    assert!(text.contains("[DONE]"));
+    assert!(
+        !text.contains("receipt"),
+        "receipt frames are withheld from the client: {text}"
+    );
+    assert!(
+        !text.contains("\n\n\n"),
+        "no empty event left behind: {text:?}"
+    );
+
+    let recorded = stub.requests();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].headers.get("x-receipt").map(String::as_str),
+        Some("1"),
+        "the configured request header reaches the upstream"
+    );
+    assert_eq!(
+        recorded[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-stub-secret"),
+        "the bearer secret is still sent"
+    );
+
+    let rows = usage_rows(&s.app).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].input_tokens, Some(11));
+    assert_eq!(rows[0].output_tokens, Some(7));
+    assert_eq!(
+        rows[0].reported_cost_usd,
+        Some(0.012345),
+        "the provider-reported receipt cost is settled"
+    );
+    assert_eq!(
+        rows[0].reported_cost_usd.map(|value| (value * 1e6).round()),
+        Some(12345.0)
+    );
+    let _ = stub;
+}
+
+/// A buffered response whose cost sits outside `usage` is read through the
+/// configured paths; the built-in parser stays the fallback.
+#[tokio::test]
+async fn configured_reported_cost_reads_a_buffered_body_path() {
+    let upstream_body = json!({
+        "id": "cmpl-1",
+        "object": "chat.completion",
+        "model": "test-model",
+        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+        "billing": {"charged_usd": "0.0125"},
+    })
+    .to_string();
+    let stub = Stub::spawn(vec![Scenario::Json {
+        body: upstream_body,
+    }])
+    .await;
+    let s = seeded().await;
+    let provider_id = provider_with_reported_cost(
+        &s.app,
+        &s.uid,
+        "p1",
+        &stub.base_url,
+        pareto_core::reported_cost::ReportedCostConfig {
+            request_headers: BTreeMap::new(),
+            paths: vec!["$.billing.charged_usd".to_string()],
+            strip_paths: Vec::new(),
+        },
+    )
+    .await;
+    let model_id = model(&s.app, &s.uid, "m", None, Some(128)).await;
+    let offering_id = offering(
+        &s.app,
+        &s.uid,
+        &provider_id,
+        &model_id,
+        "test-model",
+        "2026-01-01T00:00:01.000Z",
+        None,
+    )
+    .await;
+    set_price_with_fee(&s.app, &s.uid, &offering_id, 0.001).await;
+
+    let response = send(
+        s.app.router(),
+        chat_request(&s.cookie, chat_body("m", false)),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let rows = usage_rows(&s.app).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].reported_cost_usd, Some(0.0125));
+    assert_eq!(rows[0].input_tokens, Some(5));
 }
 
 // -----------------------------------------------------------------------
@@ -5700,6 +5906,7 @@ fn unit_candidate(offering_id: &str, model_id: &str) -> Candidate {
         max_output_tokens: None,
         modalities_input: None,
         offering_headers_json: None,
+        reported_cost: None,
         credential: Some(credential.clone()),
         credentials: vec![credential],
     }

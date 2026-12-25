@@ -315,7 +315,7 @@ impl Translator {
 
     /// Consumes one parsed OpenAI chunk.
     fn handle_chunk(&mut self, value: &Value, out: &mut Vec<Bytes>) {
-        if let Some(usage) = usage_from_json(value) {
+        if let Some(usage) = usage_from_json(value, None) {
             self.usage = Some(usage);
         }
         let Some(choice) = value

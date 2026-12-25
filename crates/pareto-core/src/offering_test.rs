@@ -88,6 +88,7 @@ pub async fn test_offering(
             credential_headers_json: credential.headers_json.as_deref(),
             offering_id: &offering.id,
             offering_headers_json: offering.headers_json.as_deref(),
+            provider_headers: None,
         },
         body,
     ) {

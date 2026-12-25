@@ -254,6 +254,7 @@ async fn seed(app: &TestApp, base_url: &str) -> Bench {
             enabled: None,
             preset: None,
             connectors: None,
+            reported_cost: None,
         },
     )
     .await
@@ -594,6 +595,7 @@ async fn hot_path_performance_probe() {
                 credential_headers_json: None,
                 offering_id: &bench.offering_id,
                 offering_headers_json: None,
+                provider_headers: None,
             },
             json!({"model": "bench-model"}),
         )
@@ -674,6 +676,7 @@ async fn hot_path_performance_probe() {
                 credential_headers_json: None,
                 offering_id: &bench.offering_id,
                 offering_headers_json: None,
+                provider_headers: None,
             },
             json!({
                 "model": "bench-model",

@@ -31,6 +31,7 @@ const provider: Provider = {
   name: 'acme',
   kind: 'openai_compatible',
   preset: null,
+  reported_cost: null,
   base_url: 'https://api.example.com/v1',
   enabled: true,
   created_at: '2026-01-01T00:00:00.000Z',
@@ -227,7 +228,7 @@ function refreshView(overrides: Partial<PriceRefreshView> = {}): PriceRefreshVie
 
 function typeInto(root: HTMLElement, selector: string, value: string): void {
   const input = root.querySelector(selector);
-  if (!(input instanceof HTMLInputElement)) {
+  if (!(input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement)) {
     throw new Error(`no input matching ${selector}`);
   }
   input.value = value;
@@ -313,6 +314,111 @@ describe('Connectors', () => {
     await fixture.whenStable();
     fixture.detectChanges();
   }
+
+  it('opens the Reported cost tab from the deep link and saves the mapping over PATCH', async () => {
+    fetchMock.respond(jsonResponse(200, [sampleTemplate]));
+    fetchMock.respond(jsonResponse(200, catalogView()));
+    fetchMock.respond(jsonResponse(200, emptyView('balance')));
+    fetchMock.respond(jsonResponse(200, emptyView('health')));
+    fetchMock.respond(jsonResponse(200, [credentialFixture()]));
+    await TestBed.compileComponents();
+    const fixture = TestBed.createComponent(Connectors);
+    fixture.componentRef.setInput('provider', {
+      ...provider,
+      reported_cost: {
+        request_headers: { 'x-receipt': '1' },
+        paths: ['$.receipt.route.billing.amount_usd'],
+        strip_paths: ['$.receipt'],
+      },
+    });
+    fixture.componentRef.setInput('initialTab', 'reported');
+    await settle(fixture);
+    const root = fixture.nativeElement as HTMLElement;
+
+    expect(tabByText(root, 'Reported cost').getAttribute('aria-selected')).toBe('true');
+    const headerName = root.querySelector<HTMLInputElement>('input[aria-label="Header name 1"]');
+    expect(headerName?.value).toBe('x-receipt');
+    expect(root.querySelector<HTMLTextAreaElement>('#reported-cost-paths')?.value).toBe(
+      '$.receipt.route.billing.amount_usd',
+    );
+
+    // A reserved header is refused before any request is sent.
+    headerName!.value = 'Host';
+    headerName!.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+    buttonByText(root, 'Save reported cost').click();
+    fixture.detectChanges();
+    expect(root.textContent).toContain('host is set by the gateway');
+    expect(fetchMock.requests.length).toBe(5);
+
+    headerName!.value = 'X-Trace';
+    headerName!.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+    typeInto(root, '#reported-cost-paths', '$.billing.charged_usd\n$.usage.cost');
+    fixture.detectChanges();
+    fetchMock.respond(
+      jsonResponse(200, {
+        ...provider,
+        reported_cost: {
+          request_headers: { 'x-trace': '1' },
+          paths: ['$.billing.charged_usd', '$.usage.cost'],
+          strip_paths: ['$.receipt'],
+        },
+      }),
+    );
+    buttonByText(root, 'Save reported cost').click();
+    await settle(fixture);
+
+    const call = fetchMock.requests[5];
+    expect(call.method).toBe('PATCH');
+    expect(call.url).toBe('/api/providers/p1');
+    expect(call.headers.get('X-CSRF-Token')).toBe('csrf-1');
+    expect(call.body).toEqual({
+      reported_cost: {
+        request_headers: { 'x-trace': '1' },
+        paths: ['$.billing.charged_usd', '$.usage.cost'],
+        strip_paths: ['$.receipt'],
+      },
+    });
+    expect(root.textContent).toContain('Reported cost mapping saved.');
+  });
+
+  it('refuses a malformed strip path and clears an empty mapping', async () => {
+    queueLoad();
+    await TestBed.compileComponents();
+    const fixture = TestBed.createComponent(Connectors);
+    fixture.componentRef.setInput('provider', {
+      ...provider,
+      reported_cost: {
+        request_headers: {},
+        paths: ['$.usage.cost'],
+        strip_paths: ['$.receipt'],
+      },
+    });
+    fixture.componentRef.setInput('initialTab', 'reported');
+    await settle(fixture);
+    const root = fixture.nativeElement as HTMLElement;
+
+    typeInto(root, '#reported-cost-strip-paths', '$.a + 1');
+    fixture.detectChanges();
+    buttonByText(root, 'Save reported cost').click();
+    fixture.detectChanges();
+    expect(root.textContent).toContain('This field takes one path only');
+    expect(fetchMock.requests.length).toBe(5);
+
+    typeInto(root, '#reported-cost-strip-paths', '');
+    typeInto(root, '#reported-cost-paths', '');
+    fixture.detectChanges();
+    fetchMock.respond(jsonResponse(200, { ...provider, reported_cost: null }));
+    buttonByText(root, 'Save reported cost').click();
+    await settle(fixture);
+
+    const call = fetchMock.requests[5];
+    expect(call.method).toBe('PATCH');
+    expect(call.body).toEqual({
+      reported_cost: { request_headers: {}, paths: [], strip_paths: [] },
+    });
+  });
 
   it('opens on Prices and lists the templates for the active kind', async () => {
     const fixture = await create();

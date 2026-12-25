@@ -135,6 +135,7 @@ fn provider_views() {
         last_discovery_created: Some(2),
         last_discovery_unchanged: None,
         connectors: Vec::new(),
+        reported_cost: None,
     };
     // `connectors` is skipped when empty; every other optional field is null.
     assert_json(
@@ -150,7 +151,8 @@ fn provider_views() {
             "updated_at": "u",
             "last_discovery_at": null,
             "last_discovery_created": 2,
-            "last_discovery_unchanged": null
+            "last_discovery_unchanged": null,
+            "reported_cost": null
         }),
     );
     let connected = ProviderView {

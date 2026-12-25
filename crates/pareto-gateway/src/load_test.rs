@@ -133,6 +133,7 @@ async fn seed(app: &TestApp, uid: &str, base_url: &str) {
             enabled: None,
             preset: None,
             connectors: None,
+            reported_cost: None,
         },
     )
     .await

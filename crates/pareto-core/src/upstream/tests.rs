@@ -48,6 +48,7 @@ fn build_target<'a>(
         credential_headers_json,
         offering_id: "off-1",
         offering_headers_json,
+        provider_headers: None,
     }
 }
 
@@ -81,6 +82,40 @@ fn build_merges_headers_offering_wins_and_never_debugs_secrets() {
     let debug = format!("{call:?}");
     assert!(!debug.contains("sk-live-secret"), "{debug}");
     assert!(!debug.contains("team-a"), "{debug}");
+}
+
+#[test]
+fn build_provider_headers_rank_below_credential_and_offering_headers() {
+    let boxx = secrets();
+    let secret_cipher = boxx.encrypt("sk-live-secret", "cred-1").expect("seal");
+    let cred_headers = sealed(&[("x-region", "eu")], "cred-1");
+    let off_headers = sealed(&[("x-region", "us")], "off-1");
+    let provider_headers = BTreeMap::from([
+        ("x-receipt".to_string(), "1".to_string()),
+        ("x-region".to_string(), "provider".to_string()),
+    ]);
+
+    let target = UpstreamTarget {
+        base_url: "http://upstream.example/v1",
+        credential_id: "cred-1",
+        secret_cipher: &secret_cipher,
+        credential_headers_json: Some(&cred_headers),
+        offering_id: "off-1",
+        offering_headers_json: Some(&off_headers),
+        provider_headers: Some(&provider_headers),
+    };
+    let call =
+        UpstreamCall::build(&boxx, &target, serde_json::json!({"model": "m"})).expect("build");
+    assert_eq!(
+        call.headers.get("x-receipt").map(String::as_str),
+        Some("1"),
+        "a provider-only header is sent"
+    );
+    assert_eq!(
+        call.headers.get("x-region").map(String::as_str),
+        Some("us"),
+        "the offering header still wins over the provider configuration"
+    );
 }
 
 #[test]

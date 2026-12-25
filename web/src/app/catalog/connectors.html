@@ -630,6 +630,73 @@
         }
       </div>
     }
+
+    @if (tab() === 'reported') {
+      @let reported = reportedForm();
+
+      <div class="form-stack">
+        <p class="note">
+          Map this provider's own reported cost onto our usage records. Without a mapping the
+          built-in <code>usage.cost</code> / <code>usage.cost_usd</code> parser applies. The
+          extracted amount is observational only and never drives budgets or routing.
+        </p>
+
+        <h3 class="section-title">Request headers</h3>
+        <p class="note">
+          Extra headers sent on every inference request to this provider, for example one that asks
+          the provider to include its cost in a streaming response. They are plain configuration and
+          rank below the credential and offering headers.
+        </p>
+        <app-headers-editor
+          [rows]="reported.request_headers"
+          (rowsChange)="setReportedHeaders($event)"
+        />
+        @for (row of reported.request_headers; track $index; let i = $index) {
+          @if (reportedIssues()['header-name-' + i]; as issue) {
+            <span class="field-error">{{ issue }}</span>
+          }
+          @if (reportedIssues()['header-value-' + i]; as issue) {
+            <span class="field-error">{{ issue }}</span>
+          }
+        }
+
+        <ui-field
+          label="Cost paths (one per line, in order)"
+          hint='Numeric expressions evaluated against the buffered body or each SSE data payload; the first non-negative value found wins and a later payload replaces an earlier one. String amounts such as "0.012345" are accepted.'
+        >
+          <ui-textarea
+            [id]="'reported-cost-paths'"
+            [rows]="4"
+            [value]="reported.paths"
+            placeholder="$.usage.cost&#10;$.billing.charged_usd"
+            (valueChange)="setReportedPath('paths', $event)"
+          />
+        </ui-field>
+        @if (reportedIssues()['paths']; as issue) {
+          <span class="field-error">{{ issue }}</span>
+        }
+
+        <ui-field
+          label="Strip frame paths (one per line)"
+          hint="Lone paths marking streaming frames the gateway consumes but does not forward to the client, such as a provider receipt frame. A frame whose payload has a non-null value at any path is withheld."
+        >
+          <ui-textarea
+            [id]="'reported-cost-strip-paths'"
+            [rows]="3"
+            [value]="reported.strip_paths"
+            placeholder="$.provider_receipt"
+            (valueChange)="setReportedPath('strip_paths', $event)"
+          />
+        </ui-field>
+        @if (reportedIssues()['strip_paths']; as issue) {
+          <span class="field-error">{{ issue }}</span>
+        }
+
+        @if (reportedConfigured()) {
+          <p class="note">Saving with every field empty removes the mapping.</p>
+        }
+      </div>
+    }
   </ui-tabs>
 
   <div ui-dialog-actions>
@@ -643,9 +710,15 @@
         Refresh prices
       </ui-button>
     }
-    <ui-button variant="primary" [loading]="isBusy('save')" (clicked)="save()">
-      Save {{ tab() === 'catalog' ? 'prices' : tab() }} connector
-    </ui-button>
+    @if (tab() === 'reported') {
+      <ui-button variant="primary" [loading]="isBusy('save')" (clicked)="saveReportedCost()">
+        Save reported cost
+      </ui-button>
+    } @else {
+      <ui-button variant="primary" [loading]="isBusy('save')" (clicked)="save()">
+        Save {{ tab() === 'catalog' ? 'prices' : tab() }} connector
+      </ui-button>
+    }
   </div>
 </ui-dialog>
 

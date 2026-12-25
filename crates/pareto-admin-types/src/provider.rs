@@ -2,6 +2,7 @@
 
 use pareto_core::catalog::{CredentialRow, ProviderRow, headers};
 use pareto_core::connectors::ConnectorSummary;
+use pareto_core::reported_cost::ReportedCostConfig;
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -27,6 +28,10 @@ pub struct ProviderView {
     /// `health`). Empty when none is configured; additive field for D42.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connectors: Vec<ConnectorSummary>,
+    /// Per-provider reported-cost mapping (D88); `null` uses the built-in
+    /// `usage.cost` / `usage.cost_usd` parser.
+    #[serde(default)]
+    pub reported_cost: Option<ReportedCostConfig>,
 }
 
 impl ProviderView {
@@ -52,6 +57,7 @@ impl From<&ProviderRow> for ProviderView {
             last_discovery_created: row.last_discovery_created,
             last_discovery_unchanged: row.last_discovery_unchanged,
             connectors: Vec::new(),
+            reported_cost: pareto_core::reported_cost::parse(row.reported_cost_json.as_deref()),
         }
     }
 }

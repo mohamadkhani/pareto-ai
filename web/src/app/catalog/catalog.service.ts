@@ -59,6 +59,7 @@ function toProvider(raw: Provider): Provider {
     last_discovery_created: raw.last_discovery_created ?? null,
     last_discovery_unchanged: raw.last_discovery_unchanged ?? null,
     connectors: raw.connectors ?? [],
+    reported_cost: raw.reported_cost ?? null,
   };
 }
 

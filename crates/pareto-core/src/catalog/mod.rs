@@ -114,7 +114,7 @@ pub enum SyncPriceOutcome {
 }
 
 const SELECT_PROVIDER_COLUMNS: &str = "id, name, kind, base_url, enabled, preset, created_at, updated_at, \
-     last_discovery_at, last_discovery_created, last_discovery_unchanged";
+     last_discovery_at, last_discovery_created, last_discovery_unchanged, reported_cost_json";
 const SELECT_CREDENTIAL_COLUMNS: &str = "id, provider_id, label, secret_cipher, headers_json, \
      max_concurrency, balance_usd, balance_source, balance_updated_at, balance_updated_by, \
      balance_low_threshold, balance_available, balance_currency, balance_error, \
@@ -438,19 +438,25 @@ pub async fn create_provider(
             .validate(*kind)
             .map_err(|e| CatalogError::Invalid(e.to_string()))?;
     }
+    let reported_cost_json = match input.reported_cost.as_ref() {
+        Some(config) => crate::reported_cost::to_stored(&config.validate()?)?,
+        None => None,
+    };
 
     let id = crate::ulid::new_id();
     let now = now_ts();
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "INSERT INTO providers (id, name, kind, base_url, enabled, preset, created_at, updated_at) \
-         VALUES (?, ?, 'openai_compatible', ?, ?, ?, ?, ?)",
+        "INSERT INTO providers \
+           (id, name, kind, base_url, enabled, preset, reported_cost_json, created_at, updated_at) \
+         VALUES (?, ?, 'openai_compatible', ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&name)
     .bind(&base_url)
     .bind(i64::from(input.enabled.unwrap_or(true)))
     .bind(preset.as_ref().map(|preset| preset.id))
+    .bind(&reported_cost_json)
     .bind(&now)
     .bind(&now)
     .execute(&mut *tx)
@@ -476,6 +482,7 @@ pub async fn create_provider(
             "enabled": input.enabled.unwrap_or(true),
             "preset": preset.as_ref().map(|preset| preset.id),
             "connectors": seeded,
+            "reported_cost": reported_cost_json.is_some(),
         }),
     )
     .await?;
@@ -496,9 +503,14 @@ pub async fn update_provider(
     id: &str,
     patch: &ProviderPatch,
 ) -> Result<ProviderRow, CatalogError> {
-    if patch.name.is_none() && patch.base_url.is_none() && patch.enabled.is_none() {
+    if patch.name.is_none()
+        && patch.base_url.is_none()
+        && patch.enabled.is_none()
+        && patch.reported_cost.is_none()
+    {
         return Err(CatalogError::Invalid(
-            "no fields to update; send at least one of name, base_url, enabled".to_string(),
+            "no fields to update; send at least one of name, base_url, enabled, reported_cost"
+                .to_string(),
         ));
     }
     let name = patch
@@ -511,6 +523,12 @@ pub async fn update_provider(
         .as_deref()
         .map(validate_base_url)
         .transpose()?;
+    // A supplied document replaces the mapping; an empty document clears it
+    // to NULL. Absent keeps the stored value.
+    let reported_cost_update = match patch.reported_cost.as_ref() {
+        Some(config) => Some(crate::reported_cost::to_stored(&config.validate()?)?),
+        None => None,
+    };
 
     let now = now_ts();
     let mut tx = pool.begin().await?;
@@ -519,12 +537,15 @@ pub async fn update_provider(
            name = COALESCE(?, name), \
            base_url = COALESCE(?, base_url), \
            enabled = COALESCE(?, enabled), \
+           reported_cost_json = CASE WHEN ? THEN ? ELSE reported_cost_json END, \
            updated_at = ? \
          WHERE id = ?",
     )
     .bind(&name)
     .bind(&base_url)
     .bind(patch.enabled.map(i64::from))
+    .bind(patch.reported_cost.is_some())
+    .bind(&reported_cost_update)
     .bind(&now)
     .bind(id)
     .execute(&mut *tx)
@@ -540,7 +561,12 @@ pub async fn update_provider(
         "provider.update",
         "provider",
         id,
-        &json!({ "name": name, "base_url": base_url, "enabled": patch.enabled }),
+        &json!({
+            "name": name,
+            "base_url": base_url,
+            "enabled": patch.enabled,
+            "reported_cost": patch.reported_cost.is_some(),
+        }),
     )
     .await?;
     tx.commit().await?;

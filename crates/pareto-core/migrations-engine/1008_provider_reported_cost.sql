@@ -1,0 +1,11 @@
+-- 1008_provider_reported_cost: per-provider mapping for the provider's own
+-- reported cost (D88).
+--
+-- The mapping is a JSON document on the provider row:
+--   {"request_headers": {name: value}, "paths": [expr], "strip_paths": [path]}
+-- `request_headers` are added to inference requests, `paths` locate the cost
+-- amount in buffered bodies and SSE data payloads, and `strip_paths` mark SSE
+-- frames that are consumed but not forwarded to the client. NULL means no
+-- mapping: the built-in `usage.cost` / `usage.cost_usd` parser (D79/D82) is
+-- used unchanged.
+ALTER TABLE providers ADD COLUMN reported_cost_json TEXT;

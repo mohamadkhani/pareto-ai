@@ -422,6 +422,7 @@ mod tests {
                 enabled: None,
                 preset: None,
                 connectors: None,
+                reported_cost: None,
             },
         )
         .await

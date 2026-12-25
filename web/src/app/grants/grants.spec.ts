@@ -60,6 +60,7 @@ function providerFixture(): Provider {
     base_url: 'https://api.openai.com/v1',
     enabled: true,
     preset: null,
+    reported_cost: null,
     last_discovery_at: null,
     last_discovery_created: null,
     last_discovery_unchanged: null,
